@@ -129,8 +129,11 @@
         <p id="delivery-status" class="delivery-status" role="status" hidden></p>
         <p id="comment-error" class="inline-error" role="alert" hidden></p>
         <form id="comment-form" class="panel">
-          <div class="section-heading"><h2>Draft comments</h2><p id="comment-count" class="muted"></p></div>
-          <div id="comment-list"></div>
+          <details id="comment-drafts" open>
+            <summary>Draft comments</summary>
+            <div id="comment-list"></div>
+          </details>
+          <p id="comment-count" class="muted"></p>
           <div class="actions panel-actions">
             <button id="copy-batch" type="button">Copy kept comments</button>
             <button id="preview-post" class="primary">Preview GitHub review</button>

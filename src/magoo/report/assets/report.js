@@ -38,6 +38,20 @@ for (const details of document.querySelectorAll("details[data-turn]")) {
   });
 }
 
+for (const button of document.querySelectorAll("[data-post-finding]")) {
+  if (window.parent !== window) {
+    button.hidden = false;
+    button.addEventListener("click", () => {
+      // The workspace owns the authenticated preview and confirmation.
+      window.parent.postMessage({
+        type: "magoo-preview-finding",
+        run: Number(document.body.dataset.run),
+        id: button.dataset.postFinding,
+      }, "*");
+    });
+  }
+}
+
 const filters = document.getElementById("filters");
 const search = document.getElementById("search");
 const priority = document.getElementById("priority");
@@ -104,6 +118,9 @@ function followFragment() {
     return;
   }
   const target = document.getElementById(id);
+  for (let ancestor = target?.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    if (ancestor.tagName === "DETAILS") ancestor.open = true;
+  }
   if (target?.classList.contains("finding")) {
     clearFilters();
     showHistory(historyView.contains(target));
@@ -116,11 +133,17 @@ function followFragment() {
     target.querySelector("summary").focus({preventScroll: true});
     target.scrollIntoView();
   }
-  const section = target?.closest("main section")?.id || "findings";
+  const section = target?.closest(".report-section")?.id || "findings";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.hash === "#" + section) link.setAttribute("aria-current", "location");
     else link.removeAttribute("aria-current");
   }
+}
+
+for (const link of document.querySelectorAll("nav a")) {
+  link.addEventListener("click", () => {
+    if (link.hash === location.hash) followFragment();
+  });
 }
 
 window.addEventListener("hashchange", followFragment);

@@ -106,12 +106,16 @@ nav a {
 nav a:hover, nav a[aria-current="location"] { background: var(--accent-bg); color: var(--accent); }
 nav span { font: .8rem var(--mono); align-self: center; }
 main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; min-width: 0; }
-.overview, #review-evidence, #draft-comments {
+.overview, .report-section {
   background: var(--surface);
   border: 1px solid var(--edge);
   border-radius: 12px;
   padding: clamp(.9rem, 3vw, 1.55rem);
 }
+.report-section > summary { font-size: 1.08rem; font-weight: 700; }
+.section-count { color: var(--muted); font-size: .82rem; font-weight: 500; margin-left: .45rem; }
+.section-content { padding-top: .45rem; min-width: 0; }
+.section-content > * + * { margin-top: .6rem; }
 .overview > * + * { margin-top: .55rem; }
 .counts { color: var(--muted); font-family: var(--mono); font-size: .87rem; }
 .gate { display: inline-block; border-radius: 4px; padding: .15rem .5rem; }
@@ -165,7 +169,7 @@ summary { cursor: pointer; }
 .location { display: block; font-size: .82rem; margin: .14rem 0 0 1rem; }
 .row-action { position: absolute; top: .62rem; right: .65rem; }
 .finding-body { border-top: 1px solid var(--edge); padding: 1rem; }
-.finding-body > * + *, section > details, section > h3, section > h2 + p { margin-top: .65rem; }
+.finding-body > * + * { margin-top: .65rem; }
 .finding-body p { white-space: pre-wrap; }
 #review-evidence details, #draft-comments details, .verdict details {
   padding: .52rem .65rem;

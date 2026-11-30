@@ -199,8 +199,12 @@ def test_browser_recipe_review_and_exact_post_workflow(
         server, embedded["url"], token=False, response_headers=embedded_headers
     )
     assert status == 200
-    assert "Use Post to GitHub above the report" in report
+    assert "Post an individual draft here" in report
     assert "Copy walk command" not in report
+    assert "<details id='findings' class='report-section' open>" in report
+    assert "<details id='review-evidence' class='report-section'>" in report
+    assert "<details id='draft-comments' class='report-section'>" in report
+    assert "data-post-finding='F1'" in report
     assert embedded_headers["X-Frame-Options"] == "SAMEORIGIN"
     assert (
         embedded_headers["Content-Security-Policy"]
@@ -265,7 +269,9 @@ def test_browser_recipe_review_and_exact_post_workflow(
 
 def test_browser_offers_inline_drafts_for_findings_beyond_the_saved_cap(
     server: ReviewServer,
+    services: tuple[dict[str, str], list[dict[str, object]]],
 ) -> None:
+    _, posted = services
     assert _request(server, "/api/preview", {"tab": 1, "target": "123", "tool": "claude"})[0] == 202
     _wait_for_worker(server)
     job = server.workspace.review_tabs()[0]
@@ -296,6 +302,24 @@ def test_browser_offers_inline_drafts_for_findings_beyond_the_saved_cap(
     assert status == 200, preview
     assert "#### `util.py:2` (RIGHT)" in preview["markdown"]
     assert "    return None" in preview["markdown"]
+    assert "#### `app.py:6`" not in preview["markdown"]
+    assert not posted
+    assert _request(server, "/api/post", {"run": run_id, "approval": preview["approval"]})[1][
+        "posted"
+    ]
+
+    status, preview = _request(
+        server,
+        "/api/preview-post",
+        {"run": run_id, "bodies": {"F1": drafts["comments"][0]["body"]}},
+    )
+    assert status == 200, preview
+    assert "#### `app.py:6` (RIGHT)" in preview["markdown"]
+    assert "#### `util.py:2`" not in preview["markdown"]
+    assert _request(server, "/api/post", {"run": run_id, "approval": preview["approval"]})[1][
+        "posted"
+    ]
+    assert len(posted) == 2
 
 
 def test_review_tabs_run_concurrently_with_separate_cancellation_and_previews(

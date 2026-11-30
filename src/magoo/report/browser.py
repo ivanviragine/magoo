@@ -23,6 +23,7 @@ from magoo.engine.receipts import (
     ReviewerReceipt,
     RunReceipts,
 )
+from magoo.findings.evidence import FindingError
 from magoo.findings.models import Finding, RunOutcome, TurnRef
 from magoo.method.schemas import FinalChallengeVerdict
 from magoo.report import post, walk
@@ -230,7 +231,11 @@ def _finding(
 def _review_evidence(
     run: store.RunFolder, receipts: RunReceipts | None, outcome: RunOutcome | None
 ) -> str:
-    parts = ["<section id='review-evidence'><h2>Review evidence</h2>"]
+    open_attr = " open" if outcome is None else ""
+    parts = [
+        f"<details id='review-evidence' class='report-section'{open_attr}>"
+        "<summary>Review evidence</summary><div class='section-content'>"
+    ]
     if receipts is None:
         parts.append("<p>Stage receipts unavailable.</p>")
     else:
@@ -333,7 +338,7 @@ def _review_evidence(
         run.final_challenge_md,
     ):
         parts.append(_artifact(path))
-    parts.append("</section>")
+    parts.append("</div></details>")
     return "".join(parts)
 
 
@@ -345,7 +350,10 @@ def _draft_section(
     *,
     embedded: bool,
 ) -> str:
-    parts = ["<section id='draft-comments'><h2>Draft comments</h2>"]
+    parts = [
+        "<details id='draft-comments' class='report-section'>"
+        "<summary>Draft comments</summary><div class='section-content'>"
+    ]
     state = run.read_state()
     delivery = state.get("delivery")
     if isinstance(delivery, dict) and delivery.get("status") and delivery.get("at"):
@@ -360,41 +368,52 @@ def _draft_section(
     if pr and pr.comparison_base_sha is not None:
         parts.append("<p>This review used a different base. Review the PR again to post.</p>")
     elif pr and embedded and findings:
-        parts.append(
-            "<p>Use Post to GitHub above the report to review and submit your comments.</p>"
-        )
+        parts.append("<p>Post an individual draft here or use the toolbar to review a batch.</p>")
     elif pr:
         parts.append(
             "<p>Saved preview. The terminal walk prepares the current draft for approval.</p>"
         )
-    draft_text = _read(run.comments_draft_md)
-    if not draft_text:
-        parts.append("<p>No saved comment drafts.</p></section>")
-        return "".join(parts)
-    raw, _ = walk.parse_drafts(draft_text)
-    saved_ids = walk.draft_finding_ids(draft_text)
-    selected = [f for f in findings if f.id.upper() in saved_ids]
-    if not selected:
+    items: list[tuple[Finding, walk.DraftComment | walk.BodyNote]]
+    if embedded and pr:
+        try:
+            _, items = post.load_draft_review(run)
+        except (FindingError, post.PostServiceError, store.StoreError, ValueError) as exc:
+            parts.append(f"<p>{_esc(exc)}</p></div></details>")
+            return "".join(parts)
+    else:
+        draft_text = _read(run.comments_draft_md)
+        raw, _ = walk.parse_drafts(draft_text)
+        saved_ids = walk.draft_finding_ids(draft_text)
+        selected = [f for f in findings if f.id.upper() in saved_ids]
+        items = list(zip(selected, post.review_items(raw, selected, index), strict=True))
+    if not items:
         parts.append("<p>No drafts for current open findings.</p>")
-    for finding, item in zip(selected, post.review_items(raw, selected, index), strict=True):
+    for finding, item in items:
         if isinstance(item, walk.DraftComment):
             placement = f"Inline candidate · {item.path}:{item.line}"
         else:
             placement = "Review body note"
         command = ""
-        if not embedded and pr_url(pr) and pr and pr.comparison_base_sha is None:
-            command = f"<span class='muted'>Run in {_esc(pr.base_nwo)}</span> " + _copy(
-                "Copy walk command",
-                shlex.join(["magoo", "post", str(run.id), "--walk", f"--finding={finding.id}"]),
-                finding.id,
-            )
+        if pr and pr_url(pr) and pr.comparison_base_sha is None:
+            if embedded:
+                fid = _esc(finding.id)
+                command = (
+                    f"<button type='button' data-post-finding='{fid}' hidden "
+                    f"aria-label='Post {fid} to GitHub'>Post to GitHub</button>"
+                )
+            else:
+                command = f"<span class='muted'>Run in {_esc(pr.base_nwo)}</span> " + _copy(
+                    "Copy walk command",
+                    shlex.join(["magoo", "post", str(run.id), "--walk", f"--finding={finding.id}"]),
+                    finding.id,
+                )
         parts.append(
             f"<details><summary><code>{_esc(finding.id)}</code> {_esc(finding.title)}"
             f"</summary><p>{_esc(placement)}</p><pre>{_esc(item.body)}</pre>"
             f"<div class='item-actions'>{_copy('Copy draft', item.body, finding.id)}"
             f"{command}</div></details>"
         )
-    parts.append("</section>")
+    parts.append("</div></details>")
     return "".join(parts)
 
 
@@ -452,8 +471,10 @@ def render_html(
         "<meta name='referrer' content='no-referrer'>",
         f'<meta http-equiv="Content-Security-Policy" content="{policy}">',
         f"<title>Magoo PR · Run {run.id} · {_esc(title)}</title><style>{style}</style></head>",
-        f"<body{' class=embedded' if embedded else ''}>"
-        "<a class='skip' href='#findings'>Skip to findings</a>",
+        f"<body class='embedded' data-run='{run.id}'>" if embedded else "<body>",
+        "<a class='skip' href='#findings'>Skip to findings</a>"
+        if trusted
+        else "<a class='skip' href='#review-evidence'>Skip to review evidence</a>",
         "<header class='topbar'><div class='brand'><span aria-hidden='true'>◉</span> Magoo PR"
         f"</div><span class='project'>{_esc(project)}</span>{pr_link}</header>"
         if not embedded
@@ -466,7 +487,7 @@ def render_html(
         "<a href='#review-evidence'>Review evidence</a>",
         "<a href='#draft-comments'>Draft comments</a>" if show_drafts else "",
         "</nav></aside><main>",
-        f"<section id='findings'><div class='overview'><h1>{heading}</h1>",
+        f"<div class='overview'><h1>{heading}</h1>",
         f"<p class='counts'>{count_labels}</p>" if count_labels else "",
         f"<p class='gate'>{badge}</p>" if badge else "",
         f"<p class='incomplete'>{_esc(incomplete_reason)}</p>" if incomplete_reason else "",
@@ -479,6 +500,12 @@ def render_html(
             f"{_esc(usage['session_seconds'])}s model time{cost_text}</p>"
         )
     parts.append("</div>")
+    if trusted:
+        parts.append(
+            "<details id='findings' class='report-section' open><summary>Findings "
+            f"<span class='section-count'>{open_count} open</span></summary>"
+            "<div class='section-content'>"
+        )
     diff_bytes = run.diff.read_bytes() if trusted and run.diff.is_file() else b""
     diff = diff_bytes.decode("utf-8", errors="replace")
     if store.sha256(diff_bytes) != plan.target.diff_sha256:
@@ -538,7 +565,10 @@ def render_html(
                     )
                 )
         parts.append("</div>")
-    parts.append("</section>")
+    elif trusted:
+        parts.append("<p class='muted'>No open findings reported.</p>")
+    if trusted:
+        parts.append("</div></details>")
     parts.append(_review_evidence(run, receipts, outcome))
     if show_drafts:
         parts.append(_draft_section(run, index, open_findings, pr, embedded=embedded))
