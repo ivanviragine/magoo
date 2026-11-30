@@ -404,6 +404,25 @@ command($("report-popout"), async () => {
 
 command($("report-post"), () => openComments(reportRun));
 
+window.addEventListener("message", async event => {
+  const message = event.data;
+  if (event.source !== $("report-frame").contentWindow || event.origin !== "null" ||
+      $("report").hidden || $("report-post").hidden ||
+      message?.type !== "magoo-preview-finding" || message.run !== reportRun ||
+      typeof message.id !== "string") return;
+  try {
+    const rows = await openComments(reportRun);
+    const draft = rows?.find(row => row.id === message.id);
+    if (!draft) return;
+    $("comment-drafts").open = true;
+    draft.disclosure.open = true;
+    draft.post.focus();
+    await previewPost({[draft.id]: draft.editor.value});
+  } catch (error) {
+    notify(error.message);
+  }
+});
+
 function runActions(run) {
   const completed = run.status === "done";
   const allowPost = completed && run.target.startsWith("pr:");
@@ -522,6 +541,9 @@ function updateCommentCount() {
   const cap = comments.cap;
   $("comment-count").textContent = `${count} selected · ${cap} maximum`;
   $("copy-batch").disabled = !count;
+  for (const row of draftRows) {
+    row.post.disabled = preparingPreview || !comments.posting_available || !row.editor.value.trim();
+  }
   $("preview-post").disabled = preparingPreview || !comments.posting_available ||
     !count || count > cap || blank;
   const reason = count > cap ? `Select up to ${cap} comments.`
@@ -556,13 +578,13 @@ async function openComments(id) {
   const request = ++navigation;
   if (commentRun === id && comments) {
     page("comments");
-    return;
+    return draftRows;
   }
   const result = await api("drafts?run=" + id);
   if (request !== navigation) return;
   if (commentRun !== undefined) {
     commentEdits.set(commentRun, new Map(draftRows.map(row => [
-      row.id, {keep: row.keep.checked, text: row.editor.value},
+      row.id, {keep: row.keep.checked, text: row.editor.value, open: row.disclosure.open},
     ])));
   }
   const edits = commentEdits.get(id);
@@ -575,6 +597,7 @@ async function openComments(id) {
   setPRLink($("comment-pr"), "Open pull request ↗");
   commentError();
   showDelivery();
+  $("comment-drafts").open = true;
   const container = $("comment-list");
   container.replaceChildren();
   if (!comments.comments.length) container.textContent = "No open findings to post.";
@@ -595,7 +618,12 @@ async function openComments(id) {
     keep.addEventListener("change", updateCommentCount);
     const label = document.createElement("label");
     label.className = "keep";
-    label.append(keep, `Keep ${item.priority} ${item.id} · ${item.title}`);
+    keep.setAttribute("aria-label", "Keep " + item.id + " in batch");
+    label.append(keep, "Keep in batch");
+    const disclosure = document.createElement("details");
+    disclosure.open = edited?.open ?? index === 0;
+    const summary = document.createElement("summary");
+    summary.textContent = `${item.priority} ${item.id} · ${item.title}`;
     const editor = document.createElement("textarea");
     editor.setAttribute("aria-label", "Draft " + item.id);
     editor.value = edited?.text ?? item.body;
@@ -604,32 +632,47 @@ async function openComments(id) {
     editor.addEventListener("input", updateCommentCount);
     const copyButton = makeButton("Copy", () => copy(editor.value));
     copyButton.setAttribute("aria-label", "Copy draft " + item.id);
-    header.append(label, copyButton);
-    const placement = document.createElement("p");
-    placement.className = "muted";
+    const post = document.createElement("button");
+    post.type = "button";
+    post.textContent = "Post to GitHub";
+    post.onclick = () => previewPost({[item.id]: editor.value});
+    post.setAttribute("aria-label", `Post ${item.id} to GitHub`);
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    actions.append(copyButton, post);
+    header.append(label, actions);
+    const placement = document.createElement("span");
+    placement.className = "muted draft-placement";
     placement.textContent = item.placement;
-    article.append(header, placement, editor);
+    summary.append(placement);
+    disclosure.append(summary, editor);
+    article.append(disclosure, header);
     container.append(article);
-    draftRows.push({id: item.id, keep, editor});
+    draftRows.push({id: item.id, keep, editor, disclosure, post});
   }
   updateCommentCount();
   page("comments");
+  return draftRows;
 }
 
 command($("comment-report"), () => readReport(commentRun, true));
 command($("copy-batch"), () => copy(Object.values(keptBodies()).join("\n\n---\n\n")));
 
-$("comment-form").addEventListener("submit", async event => {
+$("comment-form").addEventListener("submit", event => {
   event.preventDefault();
-  const bodies = keptBodies();
-  if ($("preview-post").disabled) return;
+  if (!$("preview-post").disabled) previewPost(keptBodies());
+});
+
+async function previewPost(bodies) {
+  if (preparingPreview || !comments.posting_available ||
+      Object.values(bodies).some(body => !body.trim())) return;
   preparingPreview = true;
-  $("preview-post").disabled = true;
   $("preview-post").textContent = "Preparing preview…";
+  updateCommentCount();
   commentError();
+  const run = commentRun;
+  const request = navigation;
   try {
-    const run = commentRun;
-    const request = navigation;
     const result = await api("preview-post", {run, bodies});
     if (request !== navigation) {
       if (result.approval) await api("cancel-post", {run, approval: result.approval});
@@ -639,7 +682,7 @@ $("comment-form").addEventListener("submit", async event => {
       commentError(result.message || "No comments are ready to post.");
       return;
     }
-    approval = {run, approval: result.approval};
+    approval = {run, token: result.approval, bodies};
     $("payload").textContent = result.markdown;
     setPRLink($("confirm-pr"), comments.destination + " ↗");
     const noun = result.items === 1 ? "comment" : "comments";
@@ -649,20 +692,23 @@ $("comment-form").addEventListener("submit", async event => {
     $("send-review").disabled = false;
     $("confirm-post").showModal();
   } catch (error) {
-    commentError(error.message);
+    if (request === navigation) commentError(error.message);
   } finally {
     preparingPreview = false;
     $("preview-post").textContent = "Preview GitHub review";
     updateCommentCount();
   }
-});
+}
 
 command($("copy-preview"), () => copy($("payload").textContent));
 $("cancel-post").onclick = () => $("confirm-post").close();
 $("confirm-post").addEventListener("close", () => {
   const batch = approval;
   approval = undefined;
-  if (batch) api("cancel-post", batch).catch(error => notify(error.message));
+  if (batch) {
+    api("cancel-post", {run: batch.run, approval: batch.token})
+      .catch(error => notify(error.message));
+  }
 });
 $("confirm-post").addEventListener("cancel", event => {
   if ($("cancel-post").disabled) event.preventDefault();
@@ -675,18 +721,20 @@ $("send-review").onclick = async () => {
   try {
     const batch = approval;
     approval = undefined;
-    const result = await api("post", batch);
+    const result = await api("post", {run: batch.run, approval: batch.token});
     $("confirm-post").close();
-    if (result.posted || result.status === "unconfirmed" || result.status === "duplicate") {
-      comments.posting_available = false;
-      updateCommentCount();
-    }
     if (result.posted) {
+      for (const row of draftRows) {
+        if (batch.bodies[row.id] === row.editor.value) row.keep.checked = false;
+      }
+      updateCommentCount();
       comments.posted_at = result.posted_at;
       comments.warning = "";
       showDelivery();
       if (result.audit_error) commentError(result.audit_error);
     } else if (result.status === "unconfirmed") {
+      comments.posting_available = false;
+      updateCommentCount();
       comments.warning = result.message;
       showDelivery();
     } else {

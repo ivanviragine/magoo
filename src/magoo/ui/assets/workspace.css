@@ -254,6 +254,8 @@ button.primary:hover:not(:disabled) { background: var(--primary-hover); }
   box-shadow: var(--shadow);
 }
 #comment-list { display: grid; gap: .75rem; }
+#comment-drafts > summary { font-size: 1.14rem; }
+#comment-drafts[open] > summary, .draft > details[open] > summary { margin-bottom: .65rem; }
 .draft {
   min-width: 0;
   display: grid;
@@ -266,6 +268,7 @@ button.primary:hover:not(:disabled) { background: var(--primary-hover); }
 label.keep { display: flex; align-items: start; gap: .5rem; overflow-wrap: anywhere; }
 label.keep input { margin: .24rem 0 0; }
 .draft .muted { font-family: var(--mono); overflow-wrap: anywhere; }
+.draft-placement { display: block; margin: .25rem 0 0 1rem; }
 .delivery-status, .inline-error {
   margin-bottom: .85rem;
   padding: .72rem .95rem;

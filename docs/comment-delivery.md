@@ -14,6 +14,10 @@ anchors, and exact text. **Post review to GitHub** sends that batch after
 rechecking the reviewed refs and existing comments. After GitHub accepts the
 review, the comment editor shows the delivery time and a link to the pull request.
 
+For a single comment, use **Post to GitHub** on that draft in the report or
+comment editor. Confirm the one-comment preview to submit it. Other drafts
+remain available for individual or batch delivery.
+
 ```bash
 magoo post last --markdown
 magoo post last --walk
