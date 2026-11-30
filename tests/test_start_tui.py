@@ -238,3 +238,21 @@ def test_start_accepts_a_pr_link_and_exposes_tool_model_and_effort(
         "high",
     )
     assert delegated["plan_id"]
+
+
+def test_start_offers_project_draft_by_explicit_path(
+    repo: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ".magoo/recipes/local-only.yaml"
+    draft = repo / path
+    draft.parent.mkdir(parents=True)
+    draft.write_text("description: Working tree recipe\n", encoding="utf-8")
+
+    def select(_title: str, choices: list[str], *, default: int, hints: list[str]) -> int:
+        index = choices.index(path)
+        assert choices[default] == "standard"
+        assert "Local draft" in hints[index]
+        return index
+
+    monkeypatch.setattr(crossby_prompts, "select", select)
+    assert start_cli._prompt_recipe(repo) == path
