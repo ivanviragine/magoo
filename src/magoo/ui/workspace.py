@@ -20,7 +20,7 @@ from magoo.findings.evidence import FindingError, load_completed_outcome
 from magoo.recipes import loader
 from magoo.recipes.models import ResolvedRunConfig
 from magoo.report import post, walk
-from magoo.report.browser import render_html
+from magoo.report.browser import pr_url, render_html
 from magoo.targets import pr
 from magoo.targets.base import ReviewTarget
 
@@ -324,7 +324,7 @@ class Workspace:
         with self.delivery_lock:
             self.pending.clear()
 
-    def report(self, run_id: int) -> str:
+    def report(self, run_id: int, *, embedded: bool = False) -> str:
         run = self._run(run_id)
         plan = Plan.model_validate(store.read_json(run.plan))
         receipts = None
@@ -335,9 +335,21 @@ class Workspace:
             outcome = load_completed_outcome(run)
         except FindingError as exc:
             return render_html(
-                run, plan, receipts, None, incomplete_reason=str(state.get("reason") or exc)
+                run,
+                plan,
+                receipts,
+                None,
+                incomplete_reason=str(state.get("reason") or exc),
+                embedded=embedded,
             )
-        return render_html(run, plan, receipts, outcome, usage=pipeline.session_usage_summary(run))
+        return render_html(
+            run,
+            plan,
+            receipts,
+            outcome,
+            usage=pipeline.session_usage_summary(run),
+            embedded=embedded,
+        )
 
     def drafts(self, run_id: int) -> dict[str, Any]:
         run = self._run(run_id)
@@ -345,6 +357,16 @@ class Workspace:
         identity = post.pr_identity_from_run(run)
         assert identity is not None
         delivery = run.read_state().get("delivery")
+        recorded = delivery if isinstance(delivery, dict) else {}
+        last_post = next(
+            (
+                entry
+                for entry in reversed(post.previous_posts(run))
+                if (entry.get("base_nwo"), entry.get("pr"), entry.get("hostname", "github.com"))
+                == (identity.base_nwo, identity.number, identity.hostname)
+            ),
+            {},
+        )
         warning = (
             "A submission could not be confirmed. Check the PR before retrying."
             if isinstance(delivery, dict) and delivery.get("status") == "unconfirmed"
@@ -353,9 +375,13 @@ class Workspace:
         return {
             "cap": cap,
             "destination": f"{identity.base_nwo}#{identity.number}",
+            "url": pr_url(identity),
             "head": identity.reviewed_head_sha,
             "posting_available": identity.comparison_base_sha is None,
             "warning": warning,
+            "posted_at": recorded.get("at")
+            if recorded.get("status") == "posted"
+            else last_post.get("at"),
             "comments": [
                 {
                     "id": finding.id,
@@ -417,15 +443,18 @@ class Workspace:
                 confirm_digest=confirm_digest,
             )
             if result.get("posted"):
+                posted_at = store.now()
                 with contextlib.suppress(OSError, store.StoreError):
                     run.update_state(
                         delivery={
-                            "at": store.now(),
+                            "at": posted_at,
                             "mode": "browser",
                             "status": "posted",
+                            "items": result["items"],
                             "audit_error": result.get("audit_error"),
                         }
                     )
+                result["posted_at"] = posted_at
             return result
         except post.PostServiceError as exc:
             if exc.status == "unconfirmed":

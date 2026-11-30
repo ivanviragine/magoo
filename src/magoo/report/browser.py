@@ -44,7 +44,7 @@ def _hash(source: str) -> str:
     return base64.b64encode(hashlib.sha256(source.encode()).digest()).decode()
 
 
-def _pr_url(pr: PullRequestIdentity | None) -> str:
+def pr_url(pr: PullRequestIdentity | None) -> str:
     if (
         pr is not None
         and re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", pr.hostname)
@@ -338,7 +338,12 @@ def _review_evidence(
 
 
 def _draft_section(
-    run: store.RunFolder, index: DiffIndex, findings: list[Finding], pr: PullRequestIdentity | None
+    run: store.RunFolder,
+    index: DiffIndex,
+    findings: list[Finding],
+    pr: PullRequestIdentity | None,
+    *,
+    embedded: bool,
 ) -> str:
     parts = ["<section id='draft-comments'><h2>Draft comments</h2>"]
     state = run.read_state()
@@ -354,6 +359,10 @@ def _draft_section(
             parts.append(f"<p>Submitted a GitHub review · {_esc(entry['at'])}</p>")
     if pr and pr.comparison_base_sha is not None:
         parts.append("<p>This review used a different base. Review the PR again to post.</p>")
+    elif pr and embedded and findings:
+        parts.append(
+            "<p>Use Post to GitHub above the report to review and submit your comments.</p>"
+        )
     elif pr:
         parts.append(
             "<p>Saved preview. The terminal walk prepares the current draft for approval.</p>"
@@ -373,7 +382,7 @@ def _draft_section(
         else:
             placement = "Review body note"
         command = ""
-        if _pr_url(pr) and pr and pr.comparison_base_sha is None:
+        if not embedded and pr_url(pr) and pr and pr.comparison_base_sha is None:
             command = f"<span class='muted'>Run in {_esc(pr.base_nwo)}</span> " + _copy(
                 "Copy walk command",
                 shlex.join(["magoo", "post", str(run.id), "--walk", f"--finding={finding.id}"]),
@@ -397,6 +406,7 @@ def render_html(
     *,
     usage: dict[str, Any] | None = None,
     incomplete_reason: str = "",
+    embedded: bool = False,
 ) -> str:
     """Build one offline HTML file, with viewing controls enabled by local JavaScript."""
     assets = resources.files("magoo.report").joinpath("assets")
@@ -412,7 +422,7 @@ def render_html(
     if plan.target.kind == "pr":
         with contextlib.suppress(store.StoreError, KeyError, TypeError, ValueError):
             pr = post.pr_identity_from_run(run)
-    url = _pr_url(pr)
+    url = pr_url(pr)
     title = plan.target.label
     project = pr.base_nwo if pr and url else run.root.name
     revision = pr.reviewed_head_sha if pr else plan.target.checkout_revision or ""
@@ -442,9 +452,12 @@ def render_html(
         "<meta name='referrer' content='no-referrer'>",
         f'<meta http-equiv="Content-Security-Policy" content="{policy}">',
         f"<title>Magoo PR · Run {run.id} · {_esc(title)}</title><style>{style}</style></head>",
-        "<body><a class='skip' href='#findings'>Skip to findings</a>",
+        f"<body{' class=embedded' if embedded else ''}>"
+        "<a class='skip' href='#findings'>Skip to findings</a>",
         "<header class='topbar'><div class='brand'><span aria-hidden='true'>◉</span> Magoo PR"
-        f"</div><span class='project'>{_esc(project)}</span>{pr_link}</header>",
+        f"</div><span class='project'>{_esc(project)}</span>{pr_link}</header>"
+        if not embedded
+        else "",
         "<div class='layout'><aside class='rail'>",
         f"<p class='run'>Run {run.id}{head}</p><p class='muted'>{_esc(title)}</p>",
         f"<p class='recipe'>Recipe <code>{_esc(plan.recipe)}</code></p>",
@@ -528,7 +541,7 @@ def render_html(
     parts.append("</section>")
     parts.append(_review_evidence(run, receipts, outcome))
     if show_drafts:
-        parts.append(_draft_section(run, index, open_findings, pr))
+        parts.append(_draft_section(run, index, open_findings, pr, embedded=embedded))
     parts.extend(
         [
             "</main></div>",
