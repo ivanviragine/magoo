@@ -10,11 +10,22 @@
 ## Review a pull request
 
 You’ll need Python 3.11+, Git, a supported AI CLI signed in to its provider,
-and the GitHub CLI signed in with `gh auth login`. From the repository’s Git
-checkout, install Magoo and pass your pull request URL.
+and the GitHub CLI signed in with `gh auth login`. To review in your browser, run
+these commands from the repository’s Git checkout.
 
 ```bash
 uv tool install magoo-pr
+magoo ui
+```
+
+Paste a PR link or enter its number, choose a recipe, preview the plan, and
+start the review. After it finishes, open the report or walk through the
+draft comments. You can edit and copy comments, then confirm one GitHub review.
+Use **Recipes** to read existing YAML or save a project draft from a template.
+
+To review from the terminal, pass your PR URL.
+
+```bash
 magoo pr https://github.com/OWNER/REPO/pull/123 --post draft
 ```
 

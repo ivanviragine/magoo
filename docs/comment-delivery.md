@@ -8,6 +8,11 @@ Use `--post walk` to review the comments interactively, or explicitly pass
 
 ## Preview and post a completed review
 
+In `magoo ui`, open a completed run and choose **Review comments**. Keep, edit,
+or copy any draft, then choose **Preview GitHub review** to check the destination,
+anchors, and exact text. **Post review to GitHub** sends that batch after
+rechecking the reviewed refs and existing comments.
+
 ```bash
 magoo post last --markdown
 magoo post last --walk

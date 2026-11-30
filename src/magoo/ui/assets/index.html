@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Magoo PR</title>
+  <link rel="stylesheet" href="/workspace.css">
+  <script src="/workspace.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <strong class="brand"><span aria-hidden="true">◉</span> Magoo PR</strong>
+    <span id="project"></span>
+  </header>
+  <div class="layout">
+    <aside>
+      <nav aria-label="Workspace">
+        <button type="button" data-page="review" aria-current="page">Review a PR</button>
+        <button type="button" data-page="runs">Runs</button>
+        <button type="button" data-page="recipes">Recipes</button>
+      </nav>
+    </aside>
+    <main id="main" hidden>
+      <section id="review">
+        <h1>Review a pull request</h1>
+        <form id="launch" class="panel">
+          <label>Pull request
+            <input name="target" placeholder="https://github.com/owner/repo/pull/123 or 123"
+                   required maxlength="512" autocomplete="off">
+          </label>
+          <div class="field">
+            <label for="review-recipe">Recipe</label>
+            <select id="review-recipe" name="recipe"></select>
+          </div>
+          <details id="customize">
+            <summary>Customize tool, model, and effort</summary>
+            <div class="fields">
+              <div class="field">
+                <label for="tool">AI tool</label><select id="tool" name="tool"></select>
+              </div>
+              <label id="model-field" hidden>Model
+                <input id="model" name="model" list="models" placeholder="Recipe default"
+                       maxlength="256" autocomplete="off">
+                <datalist id="models"></datalist>
+              </label>
+              <div class="field" id="effort-field" hidden>
+                <label for="effort">Effort</label><select id="effort" name="effort"></select>
+              </div>
+            </div>
+          </details>
+          <div class="actions">
+            <button id="preview" class="primary">Preview plan</button>
+            <button id="start" type="button" disabled>Start review</button>
+          </div>
+        </form>
+        <section id="job" class="panel" hidden aria-labelledby="job-status">
+          <div class="section-heading">
+            <h2 id="job-status" aria-live="polite"></h2>
+            <button id="stop" type="button" hidden>Stop review</button>
+          </div>
+          <p id="progress"></p>
+          <pre id="plan" hidden tabindex="0"></pre>
+          <div id="job-actions" class="actions"></div>
+        </section>
+      </section>
+      <section id="runs" hidden>
+        <h1>Recent runs</h1>
+        <div id="run-list" class="panel"></div>
+      </section>
+      <section id="recipes" hidden>
+        <h1>Recipes</h1>
+        <div class="panel">
+          <div class="field">
+            <label for="read-recipe">Recipe</label><select id="read-recipe"></select>
+          </div>
+          <div class="actions">
+            <button id="open-recipe" type="button">Read recipe</button>
+            <button id="new-recipe" type="button">Use as template</button>
+          </div>
+        </div>
+        <form id="recipe-editor" class="panel" hidden>
+          <h2 id="recipe-heading"></h2>
+          <p id="recipe-source" class="muted"></p>
+          <label id="recipe-name-field">Draft name
+            <input id="recipe-name" maxlength="32" pattern="[a-z0-9][a-z0-9_\-]{0,31}" required>
+          </label>
+          <label>Recipe YAML
+            <textarea id="recipe-yaml" rows="17" spellcheck="false"></textarea>
+          </label>
+          <div class="actions">
+            <button id="save-recipe" class="primary">Save project draft</button>
+            <button id="use-recipe" type="button" hidden>Use in review</button>
+          </div>
+        </form>
+      </section>
+      <section id="comments" hidden>
+        <div class="section-heading">
+          <h1>Draft comments</h1>
+          <button id="comment-report" type="button">Read report</button>
+        </div>
+        <form id="comment-form" class="panel">
+          <p id="comment-target"></p>
+          <p id="comment-count" class="muted"></p>
+          <div id="comment-list"></div>
+          <div class="actions">
+            <button id="copy-batch" type="button">Copy kept comments</button>
+            <button id="preview-post" class="primary">Preview GitHub review</button>
+          </div>
+        </form>
+      </section>
+    </main>
+    <p id="startup" role="status">Connecting to Magoo…</p>
+  </div>
+  <p id="notice" role="status" hidden></p>
+  <dialog id="confirm-post" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">Confirm GitHub review</h2>
+    <p id="confirm-target"></p>
+    <pre id="payload" tabindex="0"></pre>
+    <p id="confirm-error" role="alert"></p>
+    <div class="actions">
+      <button id="copy-preview" type="button">Copy review</button>
+      <button id="cancel-post" type="button">Cancel</button>
+      <button id="send-review" class="primary" type="button">Post review to GitHub</button>
+    </div>
+  </dialog>
+  <dialog id="copy-fallback" aria-labelledby="copy-title">
+    <h2 id="copy-title">Copy text</h2>
+    <p>Press Ctrl+C or ⌘C to copy the selected text.</p>
+    <textarea readonly aria-label="Text to copy" rows="8"></textarea>
+    <button id="close-copy" type="button">Close</button>
+  </dialog>
+</body>
+</html>

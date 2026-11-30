@@ -7,7 +7,7 @@ import json
 import shlex
 import sys
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -194,6 +194,68 @@ def _render_markdown_preview(payload: dict[str, object]) -> str:
     return "\n\n".join(p for p in parts if p) + "\n"
 
 
+def prepared_drafts(
+    run: store.RunFolder,
+    findings: list[Finding],
+    *,
+    cap: int,
+    saved_cap: int,
+    use_saved: bool,
+    supplement_unsaved: bool = False,
+    expected_diff_sha256: str | None = None,
+) -> list[walk_mod.DraftComment | walk_mod.BodyNote]:
+    """Read the saved drafts or regenerate the selected subset for review."""
+    has_saved_drafts = use_saved and run.comments_draft_md.is_file()
+    draft_text = (
+        run.comments_draft_md.read_text(encoding="utf-8")
+        if has_saved_drafts
+        else render_comments_draft_md(findings, max_comments=cap)
+    )
+    raw_drafts, _ = walk_mod.parse_drafts(draft_text)
+    if has_saved_drafts and (supplement_unsaved or cap > saved_cap):
+        saved_ids = walk_mod.draft_finding_ids(draft_text)
+        additional = [f for f in findings if f.id.upper() not in saved_ids]
+        extra_drafts, _ = walk_mod.parse_drafts(
+            render_comments_draft_md(additional, max_comments=cap)
+        )
+        raw_drafts.extend(extra_drafts)
+    diff = run.diff.read_text(encoding="utf-8") if run.diff.is_file() else ""
+    if expected_diff_sha256 is not None and store.sha256(diff.encode()) != expected_diff_sha256:
+        raise PostServiceError("The saved diff differs from the reviewed snapshot.")
+    return review_items(raw_drafts, findings, DiffIndex.parse(diff))
+
+
+def _check_browser_destination(plan: Plan, identity: PullRequestIdentity | None) -> None:
+    if identity is None:
+        raise PostServiceError("This run has no GitHub pull request.")
+    planned = plan.target.pull_request
+    if planned is not None:
+        actual = asdict(identity)
+        if any(actual.get(key) != value for key, value in planned.items()):
+            raise PostServiceError("The saved PR destination differs from the review plan.")
+
+
+def load_draft_review(
+    run: store.RunFolder,
+) -> tuple[int, list[tuple[Finding, walk_mod.DraftComment | walk_mod.BodyNote]]]:
+    """List editable drafts for a completed PR review, using the delivery path's anchors."""
+    plan = Plan.model_validate(store.read_json(run.plan))
+    outcome = load_completed_outcome(run)
+    _check_browser_destination(plan, pr_identity_from_run(run))
+    cap = int(plan.reporting.get("max_comments") or 10)
+    findings = _select_findings(outcome, None)
+    drafts = prepared_drafts(
+        run,
+        findings,
+        cap=max(cap, len(findings)),
+        saved_cap=cap,
+        use_saved=True,
+        supplement_unsaved=True,
+        expected_diff_sha256=plan.target.diff_sha256,
+    )
+    return cap, list(zip(findings, drafts, strict=True))
+
+
 def execute_post(
     run: store.RunFolder,
     *,
@@ -205,6 +267,8 @@ def execute_post(
     auto: bool = False,
     max_comments: int | None = None,
     dig_fn: Any = None,
+    edited_bodies: dict[str, str] | None = None,
+    preview_only: bool = False,
 ) -> dict[str, Any]:
     """Preview, optionally walk, and post a completed run's findings as ONE batched PR review."""
     plan = Plan.model_validate(store.read_json(run.plan))
@@ -225,25 +289,31 @@ def execute_post(
             "message": "No open findings to post.",
         }
 
-    # Use existing comments-draft.md when no subset requested; regenerate cleanly if subset given.
-    has_saved_drafts = not finding_ids and run.comments_draft_md.is_file()
-    if has_saved_drafts:
-        draft_text = run.comments_draft_md.read_text(encoding="utf-8")
-    else:
-        draft_text = render_comments_draft_md(selected, max_comments=cap)
-
-    raw_drafts, _raw_unanchored = walk_mod.parse_drafts(draft_text)
-    if has_saved_drafts and cap > saved_cap:
-        saved_ids = walk_mod.draft_finding_ids(draft_text)
-        additional = [f for f in selected if f.id.upper() not in saved_ids]
-        supplement = render_comments_draft_md(additional, max_comments=cap)
-        extra_drafts, _ = walk_mod.parse_drafts(supplement)
-        raw_drafts.extend(extra_drafts)
     findings_by_id = {f.id: f for f in selected}
-    diff_text = run.diff.read_text(encoding="utf-8") if run.diff.is_file() else ""
-    items = review_items(raw_drafts, selected, DiffIndex.parse(diff_text))
+    items = prepared_drafts(
+        run,
+        selected,
+        cap=cap,
+        saved_cap=saved_cap,
+        use_saved=not finding_ids or edited_bodies is not None,
+        supplement_unsaved=edited_bodies is not None,
+        expected_diff_sha256=plan.target.diff_sha256 if edited_bodies is not None else None,
+    )
+    if edited_bodies is not None:
+        if not finding_ids or set(edited_bodies) != set(findings_by_id):
+            raise PostServiceError("Select the exact open findings to include.")
+        if len(edited_bodies) > cap or any(not body.strip() for body in edited_bodies.values()):
+            raise PostServiceError(f"Select up to {cap} findings with nonempty comments.")
+        if not preview_only and confirm_digest is None:
+            raise PostServiceError("Preview the edited review before posting.")
+        items = [
+            replace(item, body=edited_bodies[finding.id])
+            for finding, item in zip(selected, items, strict=True)
+        ]
 
     identity = pr_identity_from_run(run)
+    if edited_bodies is not None:
+        _check_browser_destination(plan, identity)
     warnings: list[str] = []
     for prev in previous_posts(run):
         warnings.append(
@@ -382,22 +452,39 @@ def execute_post(
     destination = f"https://{identity.hostname}/{identity.base_nwo}/pull/{identity.number}"
     md_preview = f"Review for {destination}\n\n{_render_markdown_preview(payload)}"
 
-    # Explicit confirmation boundary (simple & safe):
-    # - `--auto` posts unattended (CI).
-    # - `--confirm <digest>` posts non-interactively ONLY if digest matches exact payload!
-    # - Interactive TTY prompts [y/N] after showing preview + digest.
-    # - Non-TTY without matching `--confirm` or `--auto` refuses and prints digest.
-    approved = False
-    if auto:
-        approved = True
-    elif confirm_digest is not None:
+    tty_confirm = not auto and confirm_digest is None and sys.stdin.isatty()
+    if preview_only or (not auto and confirm_digest is None and not tty_confirm):
+        confirmation = {
+            "run": run.id,
+            "posted": False,
+            "needs_confirmation": True,
+            "status": "needs_confirmation",
+            "digest": digest,
+            "items": walk_res.kept_count,
+            "warnings": warnings,
+            "payload_path": str(payload_path),
+            "markdown": md_preview,
+            "destination": destination,
+        }
+        if not preview_only:
+            command = ["magoo", "post", str(run.id), "-C", str(repo_root)]
+            for fid in finding_ids or []:
+                command.extend(("--finding", fid))
+            if max_comments is not None:
+                command.extend(("--max-comments", str(max_comments)))
+            command.extend(("--confirm", digest))
+            confirmation["confirm_command"] = shlex.join(command)
+        return confirmation
+
+    approved = auto
+    if not auto and confirm_digest is not None:
         if confirm_digest.strip() != digest:
             raise PostServiceError(
                 f"Confirmation digest mismatch: got `{confirm_digest}`, expected `{digest}`. "
                 "Preview the review again before confirming."
             )
         approved = True
-    elif sys.stdin.isatty():
+    elif tty_confirm:
         for w in warnings:
             console.warn(w)
         console.untrusted(md_preview)
@@ -414,26 +501,6 @@ def execute_post(
         except (EOFError, KeyboardInterrupt):
             ans = "n"
         approved = ans in {"y", "yes"}
-    else:
-        command = ["magoo", "post", str(run.id), "-C", str(repo_root)]
-        for fid in finding_ids or []:
-            command.extend(("--finding", fid))
-        if max_comments is not None:
-            command.extend(("--max-comments", str(max_comments)))
-        command.extend(("--confirm", digest))
-        return {
-            "run": run.id,
-            "posted": False,
-            "needs_confirmation": True,
-            "status": "needs_confirmation",
-            "digest": digest,
-            "items": walk_res.kept_count,
-            "warnings": warnings,
-            "payload_path": str(payload_path),
-            "markdown": md_preview,
-            "destination": destination,
-            "confirm_command": shlex.join(command),
-        }
 
     if not approved:
         return {
