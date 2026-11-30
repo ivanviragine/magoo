@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import shlex
 import webbrowser
 from importlib import resources
 from pathlib import Path
@@ -301,7 +302,7 @@ def recipe_list(
     repo: opt.RepoOpt = Path("."),
     as_json: opt.Json = False,
 ) -> None:
-    """List project, personal, and built-in starter recipes."""
+    """List committed project recipes, local drafts, personal recipes, and starters."""
     from magoo.recipes.loader import list_recipes, trusted_tree_for_head
 
     root = _repo_root(repo)
@@ -312,7 +313,9 @@ def recipe_list(
     console.rule("Recipes")
     console.kv("starters", ", ".join(grouped["starters"]) or "(none)")
     console.kv("user (~/.magoo)", ", ".join(grouped["user"]) or "(none)")
-    console.kv("project (.magoo)", ", ".join(grouped["project"]) or "(none)")
+    console.kv("project recipes (committed)", ", ".join(grouped["project"]) or "(none)")
+    if grouped["drafts"]:
+        console.kv("project recipe drafts (use path with -r)", ", ".join(grouped["drafts"]))
 
 
 @recipe_app.command("show")
@@ -364,7 +367,7 @@ def recipe_new(
         console.error(str(exc))
         raise typer.Exit(1) from exc
     console.success(f"Created recipe: {written}")
-    console.hint(f"Inspect resolved seats with: magoo explain -r {written}")
+    console.hint(f"Inspect resolved seats with: magoo explain -r {shlex.quote(str(written))}")
 
 
 def cmd_tools(as_json: opt.Json = False) -> None:

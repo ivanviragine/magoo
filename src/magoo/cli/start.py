@@ -421,7 +421,8 @@ def _prompt_recipe(repo_root: Path, *, current: str | None = None) -> str:
 
     tree = trusted_tree_for_head(repo_root)
     grouped = list_recipes(repo_root, trusted_tree=tree)
-    all_recipes = list(dict.fromkeys([*grouped["starters"], *grouped["user"], *grouped["project"]]))
+    named_recipes = [*grouped["starters"], *grouped["user"], *grouped["project"]]
+    all_recipes = list(dict.fromkeys(named_recipes))
     hints: list[str] = []
     for name in all_recipes:
         try:
@@ -429,6 +430,8 @@ def _prompt_recipe(repo_root: Path, *, current: str | None = None) -> str:
             hints.append(loaded.recipe.description or loaded.source)
         except RecipeError:
             hints.append("")
+    all_recipes.extend(grouped["drafts"])
+    hints.extend("Local draft from the working tree" for _ in grouped["drafts"])
     default_name = current if current in all_recipes else "standard"
     default_idx = all_recipes.index(default_name) if default_name in all_recipes else 0
     idx = int(prompts.select("Select review recipe", all_recipes, default=default_idx, hints=hints))

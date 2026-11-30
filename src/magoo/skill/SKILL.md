@@ -19,7 +19,8 @@ The live working tree, index, branch, and stash stay in place.
 
 ## Recipes (Profiles)
 
-Run `magoo recipe list` to see available recipes:
+Run `magoo recipe list` to see available recipes. Use the displayed YAML path
+with `-r` to select a local project draft.
 
 - `quick` — Full review sequence with medium effort and concise reporting.
 - `standard` *(default)* — Full review-skill method: blind baseline ‖ 9-lens reviewer →

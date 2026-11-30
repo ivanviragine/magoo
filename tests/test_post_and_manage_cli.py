@@ -204,6 +204,25 @@ def test_resume_completed_review_keeps_saved_blocking_exit_code(
     assert folder.events.read_bytes() == events
 
 
+def test_recipe_list_exposes_a_new_project_recipe_by_path(repo: Path, magoo_home: Path) -> None:
+    runner = CliRunner()
+    created = runner.invoke(app, ["recipe", "new", "triage", "--from", "ci", "-C", str(repo)])
+    assert created.exit_code == 0, created.output
+
+    recipe_path = ".magoo/recipes/triage.yml"
+    listed = runner.invoke(app, ["recipe", "list", "-C", str(repo), "--json"])
+    assert listed.exit_code == 0, listed.output
+    assert json.loads(listed.stdout)["drafts"] == [recipe_path]
+
+    human = runner.invoke(app, ["recipe", "list", "-C", str(repo)])
+    assert human.exit_code == 0, human.output
+    assert "project recipe drafts" in human.stdout and recipe_path in human.stdout
+
+    shown = runner.invoke(app, ["recipe", "show", recipe_path, "-C", str(repo)])
+    assert shown.exit_code == 0, shown.output
+    assert "name: ci" in shown.stdout
+
+
 def test_runs_report_note_dismiss_explain_recipe_and_setup(
     repo_with_branch: Path, magoo_home: Path, tmp_path: Path
 ) -> None:

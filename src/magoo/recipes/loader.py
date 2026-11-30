@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -239,23 +240,16 @@ def list_recipes(
     trusted_tree: TrustedTree | None = None,
     user_home: Path | None = None,
 ) -> dict[str, list[str]]:
-    """Return available recipes grouped by source: project, user, starters."""
+    """List named recipes and explicit paths for local project drafts."""
     home_dir = user_home or magoo_home()
-    project_names: list[str] = []
+    project_paths: set[str] = set()
     if trusted_tree is not None:
-        try:
-            for path_str in trusted_tree.list_files(PROJECT_RECIPES_DIR):
-                p = Path(path_str)
-                if p.suffix in {".yml", ".yaml"}:
-                    project_names.append(p.stem)
-        except TrustedTreeError:
-            pass
-    else:
-        folder = repo_root / PROJECT_RECIPES_DIR
-        if folder.is_dir():
-            project_names = sorted(
-                p.stem for p in folder.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
-            )
+        with contextlib.suppress(TrustedTreeError):
+            project_paths = {
+                path
+                for path in trusted_tree.list_files(PROJECT_RECIPES_DIR)
+                if Path(path).suffix in {".yml", ".yaml"}
+            }
     user_dir = home_dir / "recipes"
     user_names = (
         sorted(p.stem for p in user_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"})
@@ -263,10 +257,46 @@ def list_recipes(
         else []
     )
     return {
-        "project": sorted(dict.fromkeys(project_names)),
+        "project": sorted({Path(path).stem for path in project_paths}),
+        "drafts": _project_recipe_drafts(repo_root, trusted_tree, project_paths),
         "user": user_names,
         "starters": starter_names(),
     }
+
+
+def _project_recipe_drafts(
+    repo_root: Path, trusted_tree: TrustedTree | None, project_paths: set[str]
+) -> list[str]:
+    """List new or edited recipe files without parsing their YAML."""
+    folder = repo_root / PROJECT_RECIPES_DIR
+    if folder.is_symlink() or folder.parent.is_symlink():
+        return []
+    try:
+        candidates = sorted(folder.iterdir())
+    except OSError:
+        return []
+
+    drafts: list[str] = []
+    for candidate in candidates:
+        try:
+            if (
+                candidate.suffix not in {".yml", ".yaml"}
+                or candidate.is_symlink()
+                or not candidate.is_file()
+            ):
+                continue
+            path = candidate.relative_to(repo_root).as_posix()
+            if trusted_tree is not None and path in project_paths:
+                pinned = trusted_tree.read_bytes(path)
+                # A checkout may have converted the line endings of the same YAML.
+                if pinned is not None and candidate.read_bytes().replace(
+                    b"\r\n", b"\n"
+                ) == pinned.replace(b"\r\n", b"\n"):
+                    continue
+            drafts.append(path)
+        except (OSError, TrustedTreeError, git.GitError):
+            continue
+    return drafts
 
 
 def new_recipe(

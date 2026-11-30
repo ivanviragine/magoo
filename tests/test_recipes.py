@@ -182,6 +182,26 @@ def test_custom_recipes_from_user_home_and_uncommitted_repo_warning(
     grouped = list_recipes(repo, trusted_tree=tree, user_home=magoo_home)
     assert "my-team" in grouped["user"]
     assert set(starters()).issubset(set(grouped["starters"]))
+    assert grouped["project"] == []
+    assert grouped["drafts"] == [".magoo/recipes/local-only.yml"]
+
+    git("add", ".magoo/recipes/local-only.yml", cwd=repo)
+    git("commit", "-qm", "commit the project recipe", cwd=repo)
+    pinned = git("rev-parse", "HEAD", cwd=repo).strip()
+    tree = TrustedTree(repo_root=repo, source=TrustedSource(revision=pinned, description="HEAD"))
+    committed = list_recipes(repo, trusted_tree=tree, user_home=magoo_home)
+    assert committed["project"] == ["local-only"]
+    assert committed["drafts"] == []
+
+    uncommitted.write_bytes(explicit.text.replace("\n", "\r\n").encode("utf-8"))
+    assert list_recipes(repo, trusted_tree=tree, user_home=magoo_home)["drafts"] == []
+
+    uncommitted.write_text("description: Local edits\n", encoding="utf-8")
+    updated = list_recipes(repo, trusted_tree=tree, user_home=magoo_home)
+    assert updated["project"] == ["local-only"]
+    assert updated["drafts"] == [".magoo/recipes/local-only.yml"]
+    assert load_recipe(repo, "local-only", trusted_tree=tree).text == explicit.text
+    assert load_recipe(repo, updated["drafts"][0]).recipe.description == "Local edits"
 
 
 def test_parse_seat_spec_and_cli_seat_synthesizer_and_provider_overrides(repo: Path) -> None:
