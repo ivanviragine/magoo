@@ -90,7 +90,14 @@ Clone a starter into `~/.magoo/recipes/` with
 `magoo recipe new my-team --from deep --user`, commit a recipe under
 `.magoo/recipes/` in your base branch, or pass a local YAML file via `-r`.
 `magoo recipe new my-team --interactive --user` opens a terminal recipe builder.
-`magoo start` lets you edit run options and preview the plan before launching.
+`magoo start` prompts for your tool, model, and effort after you select a recipe.
+Choose the recipe settings to keep its mix of tools and models. You can also
+seed those options with `magoo start --tool codex --model gpt-6.2 --effort high`
+and edit them on the confirmation screen.
+
+Run from a Git checkout or point to one with `-C /path/to/repo`. The `pr`,
+`check pr`, and `start` commands accept PR numbers and full HTTPS GitHub
+pull request links.
 
 ```yaml
 name: multi-model

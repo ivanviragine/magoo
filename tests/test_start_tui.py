@@ -16,12 +16,14 @@ from crossby.api import (
 )
 from crossby.services import confirm as crossby_confirm
 from crossby.ui import prompts as crossby_prompts
+from tests.conftest import git
 from typer.testing import CliRunner
 
 from magoo.cli import review as review_cli
 from magoo.cli import start as start_cli
 from magoo.cli.main import app
 from magoo.engine import catalog
+from magoo.targets import pr as pr_target
 
 
 def _fake_preflight(request: api.AskRequest, **_kwargs: object) -> PreflightReport:
@@ -63,8 +65,8 @@ def test_start_tui_editable_defaults_previews_plan_and_delegates_all_options(
     monkeypatch.setattr(catalog, "tools", _fake_tools)
     monkeypatch.setattr(api, "preflight", _fake_preflight)
 
-    # Initial 2 picks: target = Branch ("feature", base=""), recipe = "standard" (index 1).
-    selects = iter([2, 1])
+    # Choose Branch, standard, and the recipe tool settings.
+    selects = iter([2, 1, 0])
     inputs = iter(["feature", ""])
     monkeypatch.setattr(crossby_prompts, "select", lambda *_a, **_k: next(selects))
     monkeypatch.setattr(crossby_prompts, "input_prompt", lambda *_a, **_k: next(inputs))
@@ -159,7 +161,7 @@ def test_start_tui_blocks_launch_when_preflight_refuses_plan(
     monkeypatch.setattr(catalog, "tools", _fake_tools)
     monkeypatch.setattr(api, "preflight", _fake_preflight)
 
-    selects = iter([2, 1])
+    selects = iter([2, 1, 0])
     inputs = iter(["feature", ""])
     monkeypatch.setattr(crossby_prompts, "select", lambda *_a, **_k: next(selects))
     monkeypatch.setattr(crossby_prompts, "input_prompt", lambda *_a, **_k: next(inputs))
@@ -176,3 +178,63 @@ def test_start_tui_blocks_launch_when_preflight_refuses_plan(
     runner = CliRunner()
     res = runner.invoke(app, ["start", "-C", str(repo_with_branch)])
     assert res.exit_code == 2
+
+
+@pytest.mark.parametrize("seed_with_flags", [False, True])
+def test_start_accepts_a_pr_link_and_exposes_tool_model_and_effort(
+    repo_with_branch: Path,
+    magoo_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    seed_with_flags: bool,
+) -> None:
+    root = repo_with_branch
+    url = "https://github.com/acme/demo/pull/42"
+    arguments = ["start", "-C", str(root)]
+    if seed_with_flags:
+        arguments += ["--tool", "codex", "--model", "gpt-6.2", "--effort", "high"]
+    selects = iter([1, 1] if seed_with_flags else [1, 1, 2, 1, 2])
+    inputs = iter(["https://github.com/acme/demo/issues/42", f"{url}/files#diff-abc", ""])
+    monkeypatch.setattr(crossby_prompts, "is_tty", lambda: True)
+    monkeypatch.setattr(crossby_prompts, "select", lambda *_a, **_k: next(selects))
+    monkeypatch.setattr(crossby_prompts, "input_prompt", lambda *_a, **_k: next(inputs))
+    monkeypatch.setattr(crossby_prompts, "confirm", lambda *_a, **_k: True)
+    monkeypatch.setattr(catalog, "tools", _fake_tools)
+    monkeypatch.setattr(api, "preflight", _fake_preflight)
+
+    def fetch_metadata(repo_root: Path, number: str | int) -> pr_target.PullRequest:
+        assert number == url and repo_root == root
+        return pr_target.PullRequest(
+            number=42,
+            title="Add div",
+            body="",
+            base_ref="main",
+            head_ref="feature",
+            head_sha=git("rev-parse", "feature", cwd=root).strip(),
+            base_sha=git("rev-parse", "main", cwd=root).strip(),
+            base_nwo="acme/demo",
+        )
+
+    monkeypatch.setattr(pr_target, "fetch_metadata", fetch_metadata)
+
+    def confirm_defaults(fields: list[Any], *, title: str = "") -> dict[str, Any]:
+        global_field = next(f for f in fields if f.name == "global_override")
+        assert global_field.label == "Global tool / model / effort"
+        assert global_field.current_value == start_cli.GlobalToolOverride(
+            tool="codex", model="gpt-6.2", effort="high"
+        )
+        return {f.name: f.current_value for f in fields}
+
+    monkeypatch.setattr(crossby_confirm, "confirm_defaults", confirm_defaults)
+    delegated: dict[str, Any] = {}
+    monkeypatch.setattr(review_cli, "review_pr", lambda **kwargs: delegated.update(kwargs))
+
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    assert "positive PR number or an HTTPS GitHub PR link" in result.output
+    assert delegated["number"] == url
+    assert (delegated["tool"], delegated["model"], delegated["effort"]) == (
+        "codex",
+        "gpt-6.2",
+        "high",
+    )
+    assert delegated["plan_id"]

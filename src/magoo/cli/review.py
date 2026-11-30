@@ -404,7 +404,7 @@ def review_branch(
 
 @review_app.command("pr")
 def review_pr(
-    number: Annotated[int, typer.Argument(help="Pull request number.")],
+    number: opt.PullRequestRef,
     base: Annotated[
         str | None,
         typer.Option("--base", "-b", help="Compare against this ref instead of the PR's base."),

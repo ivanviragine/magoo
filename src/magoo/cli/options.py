@@ -15,6 +15,22 @@ RepoOpt = Annotated[
     typer.Option("--repo-path", "-C", help="Repository to read from. Never written to."),
 ]
 
+
+def _pr_reference(value: str) -> str:
+    from magoo.targets.pr import GhError, normalize_pr_reference
+
+    try:
+        return normalize_pr_reference(value)
+    except GhError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+PullRequestRef = Annotated[
+    str,
+    typer.Argument(metavar="PR", help="PR number or full GitHub PR URL.", callback=_pr_reference),
+]
+
+
 # --- Recipe & Seat Overrides ----------------------------------------------
 
 RecipeOpt = Annotated[
