@@ -38,7 +38,7 @@ Run `magoo recipe list` to see available recipes:
 1. **Pick target & recipe.**
    - Local uncommitted changes: `local` (or `local --staged`)
    - Branch: `branch <name> [--base <ref>]`
-   - Pull request: `pr <number> [--base <ref>]`
+   - Pull request: `pr <number-or-url> [--base <ref>]`
    - Stash: `stash [stash@{0}]`
    - Ad-hoc overrides work on any recipe without writing YAML: `--tool`, `--model`,
      `--effort`, `--baseline-tool/model/effort`,

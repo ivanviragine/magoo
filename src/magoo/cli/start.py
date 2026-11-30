@@ -25,12 +25,13 @@ _KNOWN_COMPANIES: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class PullRequestTarget:
-    number: int
+    reference: str
     base: str | None
 
     def display(self) -> str:
         suffix = f" against {self.base}" if self.base else ""
-        return f"Pull request #{self.number}{suffix}"
+        label = f"#{self.reference}" if self.reference.isdigit() else self.reference
+        return f"Pull request {label}{suffix}"
 
 
 @dataclass(frozen=True)
@@ -190,7 +191,12 @@ class DeliveryOptions:
         return ", ".join(bits) if bits else "Inherit (draft)"
 
 
-def start(repo: opt.RepoOpt = Path(".")) -> None:
+def start(
+    repo: opt.RepoOpt = Path("."),
+    tool: opt.Tool = None,
+    model: opt.Model = None,
+    effort: opt.Effort = None,
+) -> None:
     """Interactively choose a target, recipe, seats, and options, preview the plan, then run."""
     from crossby.services.confirm import ConfirmField, confirm_defaults
     from crossby.ui import prompts
@@ -224,6 +230,11 @@ def start(repo: opt.RepoOpt = Path(".")) -> None:
 
     target = _prompt_target()
     recipe = _prompt_recipe(repo_root)
+    global_override = (
+        GlobalToolOverride(tool=tool, model=model, effort=effort)
+        if any((tool, model, effort))
+        else _prompt_global_override(installed)
+    )
     past_runs = store.run_ids(repo_root)
 
     fields = [
@@ -245,8 +256,8 @@ def start(repo: opt.RepoOpt = Path(".")) -> None:
         ),
         ConfirmField(
             name="global_override",
-            label="Global tool / model",
-            current_value=GlobalToolOverride(),
+            label="Global tool / model / effort",
+            current_value=global_override,
             explicit=False,
             change_fn=lambda _cur, _st: {"global_override": _prompt_global_override(installed)},
             render_value=lambda val: val.display(),
@@ -381,12 +392,17 @@ def _prompt_target() -> SelectedTarget:
         mode = prompts.select("Select local changes", ["All changes", "Staged only"])
         return LocalTarget(staged=mode == 1)
     if selected == 1:
+        from magoo.targets.pr import GhError, normalize_pr_reference
+
         while True:
-            raw = prompts.input_prompt("Pull request number").strip()
-            if raw.isdigit() and int(raw) > 0:
-                base = prompts.input_prompt("Base ref (optional)", allow_empty=True).strip() or None
-                return PullRequestTarget(number=int(raw), base=base)
-            console.error("Pull request number must be a positive integer.")
+            raw = prompts.input_prompt("Pull request number or GitHub URL")
+            try:
+                reference = normalize_pr_reference(raw)
+            except GhError as exc:
+                console.error(str(exc))
+                continue
+            base = prompts.input_prompt("Base ref (optional)", allow_empty=True).strip() or None
+            return PullRequestTarget(reference=reference, base=base)
     if selected == 2:
         while True:
             ref = prompts.input_prompt("Branch or commit-ish").strip()
@@ -429,7 +445,7 @@ def _pick_tool_model_effort(
 
     choices = [f"{t['name']} ({t['id']})" for t in installed]
     if allow_unset:
-        choices.insert(0, "Inherit / recipe default")
+        choices.insert(0, "Use recipe tool, model, and effort")
     idx = prompts.select(f"{title_prefix}: AI tool", choices, default=0)
     if allow_unset and idx == 0:
         return None, None, None
@@ -439,7 +455,7 @@ def _pick_tool_model_effort(
     model_id: str | None = None
     models = list(tool_info.get("models") or [])
     if models:
-        m_choices = ["Tool default model", *[str(m["id"]) for m in models], "Custom model ID..."]
+        m_choices = ["Inherit model", *[str(m["id"]) for m in models], "Custom model ID..."]
         m_idx = prompts.select(f"{title_prefix}: model for {tool_info['name']}", m_choices)
         if m_idx == len(m_choices) - 1:
             model_id = prompts.input_prompt("Model ID", allow_empty=True).strip() or None
@@ -465,9 +481,7 @@ def _pick_tool_model_effort(
 
 
 def _prompt_global_override(installed: list[dict[str, Any]]) -> GlobalToolOverride:
-    tool_id, model_id, effort_val = _pick_tool_model_effort(
-        "Global override", installed, allow_unset=True
-    )
+    tool_id, model_id, effort_val = _pick_tool_model_effort("Review", installed, allow_unset=True)
     return GlobalToolOverride(tool=tool_id, model=model_id, effort=effort_val)
 
 
@@ -739,7 +753,7 @@ def _resolve_target_obj(repo_root: Path, target: SelectedTarget) -> Any:
     if isinstance(target, PullRequestTarget):
         from magoo.targets import pr as pr_target
 
-        return pr_target.resolve(repo_root, target.number, target.base)
+        return pr_target.resolve(repo_root, target.reference, target.base)
     if isinstance(target, LocalTarget):
         from magoo.targets import local as local_target
 
@@ -826,7 +840,7 @@ def _delegate(
     )
     common.update(repo=repo, recipe=recipe, plan_id=plan_id, prior=prior)
     if isinstance(target, PullRequestTarget):
-        review_pr(number=target.number, base=target.base, **common)
+        review_pr(number=target.reference, base=target.base, **common)
     elif isinstance(target, LocalTarget):
         review_local(staged=target.staged, **common)
     elif isinstance(target, BranchTarget):

@@ -47,9 +47,13 @@ sequence. `quick` uses medium effort and a concise reporting policy.
 | --- | --- |
 | Uncommitted changes | `magoo local` or `magoo local --staged` |
 | A branch against a base | `magoo branch feat/retry-backoff --base main` |
-| A GitHub pull request | `magoo pr 2469` |
+| A GitHub pull request | `magoo pr 2469` or `magoo pr https://github.com/OWNER/REPO/pull/2469` |
 | A stashed change | `magoo stash 'stash@{0}'` |
 | Guided launcher | `magoo start` |
+
+`magoo start` accepts a PR number or GitHub link, then lets you choose the
+tool, model, and effort after selecting a recipe. Run from a Git checkout or
+point to one with `-C`.
 
 ## Preview and tune a review
 

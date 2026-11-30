@@ -30,6 +30,11 @@ from magoo.targets.base import PullRequestIdentity, ReviewTarget, TrustedSource
 
 log = structlog.get_logger(__name__)
 
+_PR_LINK_PATH = re.compile(
+    r"/(?P<repository>[A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/(?P<number>[1-9][0-9]*)"
+    r"(?:/(?:files|commits|checks|changes)(?:/[^/]+)?)?/?"
+)
+
 
 class GhError(RuntimeError):
     """The GitHub CLI is unavailable or a call failed."""
@@ -85,8 +90,32 @@ def _gh_json(binary: str, args: list[str], cwd: Path) -> dict[str, Any]:
     return data
 
 
-def fetch_metadata(repo_root: Path, number: int) -> PullRequest:
+def normalize_pr_reference(reference: int | str) -> str:
+    """Accept a positive PR number or an HTTPS GitHub pull request link."""
+    value = str(reference).strip()
+    if re.fullmatch(r"[0-9]+", value) and (number := value.lstrip("0")):
+        return number
+
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        parsed = None
+    if (
+        parsed is not None
+        and parsed.scheme == "https"
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", parsed.netloc)
+        and (match := _PR_LINK_PATH.fullmatch(parsed.path))
+    ):
+        return f"https://{parsed.hostname}/{match['repository']}/pull/{match['number']}"
+    raise GhError(
+        "Enter a positive PR number or an HTTPS GitHub PR link "
+        "(https://github.com/OWNER/REPO/pull/123)."
+    )
+
+
+def fetch_metadata(repo_root: Path, number: int | str) -> PullRequest:
     """Read the PR's metadata via ``gh``."""
+    reference = normalize_pr_reference(number)
     binary = require_gh()
     fields = ",".join(
         (
@@ -102,7 +131,7 @@ def fetch_metadata(repo_root: Path, number: int) -> PullRequest:
             "url",
         )
     )
-    data = _gh_json(binary, ["pr", "view", str(number), "--json", fields], repo_root)
+    data = _gh_json(binary, ["pr", "view", reference, "--json", fields], repo_root)
 
     pr_number = int(data["number"])
     hostname, base_nwo = _base_identity_from_url(data.get("url", ""), pr_number)
@@ -138,10 +167,11 @@ def _base_identity_from_url(url: object, number: int) -> tuple[str, str]:
     return hostname, f"{owner}/{repo}"
 
 
-def resolve(repo_root: Path, number: int, base: str | None = None) -> ReviewTarget:
+def resolve(repo_root: Path, number: int | str, base: str | None = None) -> ReviewTarget:
     """Resolve a PR into a reviewable target.
 
     Args:
+        number: A PR number or its full GitHub URL.
         base: Override the comparison base. The target's diff always comes
             from immutable, locally-resolved commits (``git diff
             <base>...<head>``), never from a second live GitHub query. That

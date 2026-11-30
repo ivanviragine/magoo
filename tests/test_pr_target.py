@@ -64,6 +64,41 @@ def test_metadata_uses_the_repository_that_owns_the_pr_number(
     assert metadata.hostname == expected_host
 
 
+def test_fetch_metadata_passes_the_pr_link_to_gh(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canonical_url = "https://git.acme.test/acme/demo/pull/7"
+    monkeypatch.setattr(pr_target, "require_gh", lambda: "gh")
+
+    def fake_gh(binary: str, args: list[str], cwd: Path) -> dict[str, object]:
+        assert binary == "gh" and cwd == repo
+        assert args[:4] == ["pr", "view", canonical_url, "--json"]
+        return {"number": 7, "url": canonical_url}
+
+    monkeypatch.setattr(pr_target, "_gh_json", fake_gh)
+    metadata = pr_target.fetch_metadata(repo, f"{canonical_url}/files?diff=unified#diff-abc")
+    assert (metadata.hostname, metadata.base_nwo, metadata.number) == (
+        "git.acme.test",
+        "acme/demo",
+        7,
+    )
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "0",
+        "main",
+        "http://github.com/acme/demo/pull/7",
+        "https://github.com/acme/demo/issues/7",
+        "https://name@github.com/acme/demo/pull/7",
+    ],
+)
+def test_invalid_pr_references_are_rejected(reference: str) -> None:
+    with pytest.raises(pr_target.GhError, match="positive PR number or an HTTPS GitHub PR link"):
+        pr_target.normalize_pr_reference(reference)
+
+
 @pytest.fixture
 def repo_with_remote_develop(repo: Path, tmp_path: Path) -> Path:
     """`repo`, with an `origin` remote carrying a `develop` branch not yet fetched.

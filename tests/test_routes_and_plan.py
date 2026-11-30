@@ -28,6 +28,7 @@ from magoo.engine.runner import cleanup_workspace, provision_seat_workspace
 from magoo.recipes.loader import resolve_run_config
 from magoo.targets import branch as branch_target
 from magoo.targets import local as local_target
+from magoo.targets import pr as pr_target
 
 
 def fake_preflight(request: api.AskRequest, **_kwargs: object) -> PreflightReport:
@@ -397,6 +398,60 @@ def test_cli_check_run_command_preserves_all_flags_and_matches_plan_id(
     assert res2.exit_code == 0, res2.output
     data2 = json.loads(res2.stdout)
     assert data2["plan_id"] == data["plan_id"]
+
+
+def test_check_and_review_share_the_canonical_pr_link(
+    repo_with_branch: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = repo_with_branch
+    canonical_url = "https://github.com/acme/demo/pull/42"
+    seen: list[str | int] = []
+
+    def fetch_metadata(repo_root: Path, number: str | int) -> pr_target.PullRequest:
+        assert repo_root == root
+        seen.append(number)
+        return pr_target.PullRequest(
+            number=42,
+            title="Add div",
+            body="",
+            base_ref="main",
+            head_ref="feature",
+            head_sha=git("rev-parse", "feature", cwd=root).strip(),
+            base_sha=git("rev-parse", "main", cwd=root).strip(),
+            base_nwo="acme/demo",
+        )
+
+    monkeypatch.setattr(api, "preflight", fake_preflight)
+    monkeypatch.setattr(pr_target, "fetch_metadata", fetch_metadata)
+    runner = CliRunner()
+    preview = runner.invoke(
+        app,
+        [
+            "check",
+            "pr",
+            f"{canonical_url}/files#diff-abc",
+            "-C",
+            str(root),
+            "--tool",
+            "claude",
+            "--json",
+        ],
+    )
+    assert preview.exit_code == 0, preview.output
+    planned = json.loads(preview.stdout)
+    assert planned["target"]["pull_request"]["number"] == 42
+    command = shlex.split(planned["run_command"])[1:]
+    assert command[:2] == ["pr", canonical_url]
+
+    def stop_before_model(*, plan: plan_mod.Plan, **_kwargs: object) -> None:
+        assert plan.plan_id == planned["plan_id"]
+        raise plan_mod.PlanError("Approved PR link reached execution.")
+
+    monkeypatch.setattr(pipeline, "prepare_run", stop_before_model)
+    run = runner.invoke(app, command)
+    assert run.exit_code == 3
+    assert "Approved PR link reached execution." in run.output
+    assert seen == [canonical_url, canonical_url]
 
 
 @pytest.mark.parametrize("target", ["branch", "local", "pr", "stash"])

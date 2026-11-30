@@ -253,7 +253,7 @@ def check_local(
 
 @check_app.command("pr")
 def check_pr(
-    number: Annotated[int, typer.Argument(help="Pull request number.")],
+    number: opt.PullRequestRef,
     base: Annotated[str | None, typer.Option("--base", "-b")] = None,
     repo: opt.RepoOpt = Path("."),
     recipe: opt.RecipeOpt = None,
