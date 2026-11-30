@@ -1,0 +1,66 @@
+# Trust, isolation, and known limits
+
+Magoo captures the target and materializes it in a disposable Git worktree. Your
+working tree, index, current branch, and stashes stay in place. Untracked local
+files are captured separately from the Git patch. Files over 2 MiB and symbolic
+links among those untracked inputs are omitted and listed in the review context
+and diff.
+
+Model turns run through Crossby with file edits and shell writes required to be
+blocked. Magoo checks the backend before the run and requires those protections
+for the actual turn. Search access is opt-in per seat and requires a backend
+that can keep shell writes blocked. Magoo's review method does not run the
+repository's test suite.
+
+## Trusted configuration boundary
+
+Each target pins a Git tree for project configuration, named repository recipes,
+and discovered review context.
+
+| Target | Trusted tree |
+| --- | --- |
+| `branch` | Resolved comparison-base commit |
+| `pr` | PR base commit, or the pinned commit selected by `--base` |
+| `local` | `HEAD` captured with the local snapshot |
+| `stash` | Stash parent commit |
+
+Diffs, candidate files, PR metadata, and tool output are untrusted review
+material. The pinned project configuration can guide review focus and reporting.
+User authorization governs automatic posting, MCP access, and additional
+repository snapshots. [Configuration and recipes](configuration.md)
+
+## Workspace and provider access
+
+`--repo` takes the root of a sibling Git repository and pins its `HEAD`. Magoo
+exports committed Git blobs into a temporary read-only snapshot and supplies
+that path to Crossby through `readable_dirs`. Snapshots honor the committed
+contents even for files marked for export filtering or substitution. Omission
+warnings identify entries such as submodules and links with absolute or
+parent-directory targets. `readable_dirs` grants access to those snapshots.
+Outside-workspace read enforcement depends on the backend.
+
+`magoo check` lists the resolved provider companies, tool versions, and
+restrictions for each seat, including the final challenger. Use
+`--providers openai,anthropic` or a recipe allowlist to refuse any route outside
+those companies. Provider routing and restrictions are recorded in `plan.json`.
+
+## What the receipts verify
+
+| Phase | Check |
+| --- | --- |
+| 0 | A separate, diff-only baseline completes and its output is sealed with SHA-256. |
+| 1 | The review context is prepared and hashed. |
+| 2–4 | Every planned reviewer completes a separate turn and accounts for all assigned lenses. |
+| 5–6 | The draft challenge gives each candidate an evidence-backed disposition. It can confirm, leave unconfirmed, or drop a draft. |
+| 7–8 | The reconciler accounts for both witnesses and classifies the proposed findings. The baseline seal is checked. |
+| 9 | A fresh turn checks the proposed report, including baseline promotions. Every open candidate gets a confirmed, refuted, or unconfirmed verdict. Incomplete review or an unresolved P0/P1 blocks publication. |
+
+The baseline firewall is `confirmed` when the seal matches and the backend
+verifies outside-workspace read isolation. With backends where Magoo cannot
+verify that isolation, the baseline runs before the reviewers and reports
+`unverified`. A broken seal fails the gate.
+
+Receipts verify completion, schema, and evidence accounting. A completed review
+can still miss a regression or misjudge its evidence. Warnings such as zero
+recorded tool steps help you decide when to inspect a finding more closely.
+[Artifacts and exit codes](artifacts-and-exit-codes.md)

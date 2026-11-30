@@ -1,0 +1,85 @@
+# Artifacts, receipts, and exit codes
+
+Every run is stored sequentially per repository under
+`$MAGOO_HOME/projects/<repo>-<hash>/runs/<N>/` (defaulting to
+`~/.magoo/projects/...`). Runs can be listed with `magoo runs`, inspected with
+`magoo report <N|last>`, resumed with `magoo resume <N>`, and referenced as
+follow-up baselines via `--prior <N|last>`.
+
+## Run directory layout
+
+| File | Purpose |
+| --- | --- |
+| `plan.json` | Deterministic execution plan, seat assignments, routes, and `plan_id` |
+| `state.json` | Run status, timestamps, exit code, and failure reason |
+| `target-meta.json` / `target.diff` | Target identity and material used to recreate the reviewed checkout |
+| `inputs.json` / `context.md` | Captured plan inputs and prepared review context |
+| `events.jsonl` | Append-only event stream (stage start/finish, tool steps, retries) enabling `magoo resume` |
+| `receipts.json` | Machine-verifiable stage receipts: context hash, baseline seal, lens coverage, reconciliation, and final challenge decisions |
+| `baseline-review.md` | Blind first-impressions pass, present when the baseline completes |
+| `findings-draft.md` | All candidate findings from every reviewer seat |
+| `findings-final.md` | Candidates that passed the draft challenge, with its verdicts and refutation notes |
+| `reconciliation.md` | Baseline vs. method witness-by-witness reconciliation |
+| `classification.md` | Human-readable defects, release checks, and dropped items |
+| `final-challenge.md` | Phase 9 evidence and verdicts for the proposed final report |
+| `classification.json` | Versioned canonical machine result (`schema_version: 2`) |
+| `comments-draft.md` | Ready-to-post PR comment drafts (generated for PR targets) |
+| `report.md` | Full self-contained Markdown report |
+| `report.html` | Self-contained dark/light interactive HTML report (no server required) |
+| `report.json` | Machine-readable run summary including usage and filtered and held-back findings |
+| `posts.jsonl` | Audit trail of GitHub PR review submissions made by `magoo post` |
+
+## Validation and deterministic filtering
+
+Every structured stage output is validated against strict Pydantic schemas (with
+native `response_schema` where supported by CROSSBY, or JSON-from-text with
+automatic repair retry). New plans require the full sequence.
+
+1. Every review that starts the pipeline runs the baseline, lens review, draft challenge, reconciliation,
+   classification, and final challenge, even when a candidate list is empty.
+2. The final challenge tries to refute the proposed report, including baseline
+   promotions. It gives one evidence-backed verdict per finding and checks the
+   whole report against both witnesses. Missing receipts, an incomplete final
+   challenge, or an unresolved P0/P1 fail the gate (exit code `4`).
+3. After Phase 9, Magoo applies `min_priority`, `confidence`, and `max_findings` to confirmed
+   findings. P0 findings are exempt from `max_findings`. Refuted or unconfirmed
+   candidates remain in the audit history with their disposition.
+4. Terminal output, `report.md`, `report.html`, `--json`, and `magoo post`
+   use the same gated findings. Inspect `final-challenge.md` and `receipts.json`
+   for Phase 9 verdicts and gate failure reasons.
+
+## Follow-up runs and annotations
+
+- `--prior <N|last>` passes findings from an earlier run to the classifier.
+  Magoo checks the classifier's proposed resolution evidence against the saved
+  file snapshots before marking an earlier finding resolved. An earlier finding
+  stays open if either snapshot is unavailable or predates snapshot verification.
+- `magoo note <finding-id> --text <text> [--run <N|last>]` attaches a durable
+  annotation.
+- `magoo dismiss <finding-id> --note <reason> [--run <N|last>]` marks an open
+  finding dismissed in subsequent reports while keeping full audit history.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Empty target, or completed review with no reported open P0/P1 findings |
+| `1` | One or more reported open P1 findings and no P0 |
+| `2` | One or more reported open P0 findings, or a refused plan or plan ID |
+| `3` | Configuration, target, or execution harness error |
+| `4` | Method gate failed, including missing or invalid stage output after retry |
+| `5` | Unattended GitHub delivery failed or could not be confirmed |
+
+A completed, trustworthy review with open findings records its `--post auto`
+or `--post walk` attempt in `state.json` under `delivery`. Read the original
+review exit code from `state.json` and the findings from `magoo report`.
+If GitHub accepted the post and the local audit write failed, the delivery
+remains `posted` and includes an `audit_error`. Check the pull request
+before retrying an `unconfirmed` submission. Magoo reports an error if it
+cannot save the delivery state.
+
+With `--json`, review results and run errors are printed as one JSON document.
+Use `outcome`, `trustworthy`, and `gate_passed` alongside the exit code to
+distinguish reported findings, plan refusals, and failed gates. CLI argument
+errors can occur before JSON output is set up. Standalone commands such as
+`magoo check` and `magoo post` have their own exit conventions.

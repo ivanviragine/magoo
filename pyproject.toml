@@ -1,0 +1,106 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "magoo"
+version = "0.1.0"
+description = "Repeatable, adversarial AI code review that refuses incomplete method runs"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Ivan Viragine" },
+]
+keywords = ["adversarial", "ai", "automation", "code-review", "git", "pull-request"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = [
+    "crossby>=0.63.2,<0.64.0",
+    "typer>=0.12,<0.26",
+    "pydantic>=2.0",
+    "pyyaml>=6.0",
+    "rich>=13.0",
+    "structlog>=24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "mypy>=1.14",
+    "ruff>=0.4",
+    "pre-commit>=3.7",
+    "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+magoo = "magoo.cli.main:cli_main"
+
+[project.urls]
+Homepage = "https://github.com/ivanviragine/magoo"
+Repository = "https://github.com/ivanviragine/magoo"
+Documentation = "https://github.com/ivanviragine/magoo#readme"
+Issues = "https://github.com/ivanviragine/magoo/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/magoo"]
+
+[tool.ruff]
+target-version = "py311"
+src = ["src"]
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "N",    # pep8-naming
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "RUF",  # ruff-specific rules
+]
+ignore = [
+    "B008",  # typer.Argument/Option in function defaults (standard Typer pattern)
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["crossby", "crossby.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# "." (repo root) is required, not just "src": test_isolation.py and
+# test_targets.py import fixtures across test modules via `from tests.conftest
+# import git`, which needs `tests` importable as a package. `python -m pytest`
+# masked this by accident (it puts cwd on sys.path); `uv run pytest` / bare
+# `pytest` do not, and failed collection outright without this entry.
+pythonpath = ["src", "."]
+addopts = "-v --tb=short"
+markers = [
+    "live_ai: manual live tests requiring real AI provider credentials",
+    "live_gh: manual live tests requiring gh auth and network access",
+]
+
+[tool.coverage.run]
+source = ["magoo"]
+omit = ["tests/*"]

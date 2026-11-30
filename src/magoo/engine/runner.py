@@ -1,0 +1,433 @@
+"""Crossby ``ask`` turn runner with native schema detection, repair retries, and journaling."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import shutil
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypeVar
+
+from crossby import api
+from crossby.api import (
+    AIToolID,
+    AskRequest,
+    AskResult,
+    AskStatus,
+    CliBackend,
+    EffortLevel,
+    EventType,
+    MCPServerConfig,
+    RestrictionChannel,
+)
+from pydantic import BaseModel, ValidationError
+
+from magoo import store
+from magoo.engine import routes
+from magoo.engine.plan import ATTEMPTS_PER_TURN, READ_ONLY, PlanError, PlanInputs, PlanSeat
+from magoo.method.prompts import repair_prompt
+from magoo.method.schemas import JsonParseError, extract_json_object, strict_json_schema
+
+T = TypeVar("T", bound=BaseModel)
+AskFn = Callable[..., AskResult]
+
+# Tools confirmed by Crossby 0.63 to support native JSON response schemas.
+_DEFAULT_SCHEMA_TOOLS = frozenset(
+    {
+        AIToolID.CLAUDE.value,
+        AIToolID.CODEX.value,
+        AIToolID.ANTIGRAVITY_CLI.value,
+    }
+)
+# Headless tools that lack built-in grep/glob search under strict read-only.
+CANNOT_SEARCH_TOOLS = frozenset({AIToolID.ANTIGRAVITY_CLI.value})
+
+
+class StoppedError(Exception):
+    """The run was cancelled before completion."""
+
+
+@dataclass(frozen=True, slots=True)
+class TurnOutcome:
+    """Result of one executed (or resumed) stage turn."""
+
+    turn_id: str | None
+    parsed: Any | None
+    raw_text: str | None
+    error: str | None
+    tool: str
+    model: str
+    version: str
+    duration_s: float
+    tool_steps: int | None
+    reused: bool = False
+    isolated: bool = False
+
+
+def supports_response_schema(tool: str) -> bool:
+    """Whether ``tool`` supports native ``response_schema`` in ``crossby.api.ask``."""
+    try:
+        from crossby.ai_tools import AbstractAITool
+        from crossby.models.ai import HeadlessInteractionMode
+
+        adapter = AbstractAITool.get(AIToolID(tool))
+        profile = adapter.capabilities().headless.profile_for(HeadlessInteractionMode.UNATTENDED)
+        return bool(profile.supports_response_schema)
+    except Exception:
+        return tool in _DEFAULT_SCHEMA_TOOLS
+
+
+def provision_seat_workspace(
+    seat: PlanSeat,
+    *,
+    worktree: Path,
+    own_root: Path,
+    inputs: PlanInputs,
+) -> tuple[Any, bool]:
+    """Build either a ``ProjectWorkspace`` or an ``OwnedWorkspace`` for ``seat``."""
+    has_own = bool(seat.skills or seat.mcp)
+    if not has_own:
+        return (
+            api.ProjectWorkspace(
+                path=worktree,
+                instructions=inputs.instructions.get(seat.id),
+            ),
+            False,
+        )
+    skills_stage = own_root.parent / f".skills-{seat.id}"
+    shutil.rmtree(skills_stage, ignore_errors=True)
+    skill_dirs: list[Path] = []
+    executable_files: dict[Path, int] = {}
+    for name, files in inputs.skills.get(seat.id, {}).items():
+        for rel, resource in files.items():
+            relative_path = Path(name) / rel
+            dest = skills_stage / relative_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(
+                resource.encode("utf-8") if isinstance(resource, str) else resource.to_bytes()
+            )
+            if not isinstance(resource, str) and (execute_bits := resource.execute_bits & 0o111):
+                dest.chmod(dest.stat().st_mode | execute_bits)
+                executable_files[relative_path] = execute_bits
+        skill_dirs.append(skills_stage / name)
+
+    mcp_servers = {
+        name: MCPServerConfig(**entry) for name, entry in inputs.mcp_defs.get(seat.id, {}).items()
+    }
+    owned = api.provision(
+        api.OwnedWorkspaceSpec(
+            path=own_root,
+            tool=AIToolID(seat.tool),
+            instructions=inputs.instructions.get(seat.id),
+            skills=tuple(skill_dirs),
+            mcp_servers=mcp_servers,
+        )
+    )
+    # Crossby 0.63 copies skill contents with fixed file permissions.
+    try:
+        for relative_path, execute_bits in executable_files.items():
+            dest = owned.path / owned.layout.skills / relative_path
+            dest.chmod(dest.stat().st_mode | execute_bits)
+    except OSError:
+        cleanup_workspace(owned, True)
+        raise
+    return owned, True
+
+
+def cleanup_workspace(workspace: Any, owned: bool) -> None:
+    if owned:
+        with contextlib.suppress(api.WorkspaceError):
+            api.cleanup(workspace)
+
+
+class TurnRunner:
+    """Executes structured-JSON turns via ``crossby.api.ask`` and journals every event."""
+
+    def __init__(
+        self,
+        *,
+        log: store.EventLog,
+        ask_fn: AskFn,
+        cancel: threading.Event,
+        turn_timeout: float,
+        initial_turn_counter: int = 0,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> None:
+        self.log = log
+        self.ask_fn = ask_fn
+        self.cancel = cancel
+        self.turn_timeout = turn_timeout
+        self.on_progress = on_progress
+        self._turns = initial_turn_counter
+        self._lock = threading.Lock()
+
+    def emit_progress(self, message: str) -> None:
+        """Forward a thread-safe single-line progress message if a callback is set."""
+        if self.on_progress is None:
+            return
+        with self._lock, contextlib.suppress(Exception):
+            self.on_progress(message)
+
+    def _next_turn_id(self) -> str:
+        with self._lock:
+            self._turns += 1
+            return f"t{self._turns}"
+
+    def run_project_turn(
+        self,
+        *,
+        seat: PlanSeat,
+        phase: str,
+        prompt: str,
+        worktree: Path,
+        own_root: Path,
+        inputs: PlanInputs,
+        model_cls: type[T],
+        validate_extra: Callable[[T], list[str]] | None = None,
+        readable_dirs: Sequence[Path] = (),
+    ) -> TurnOutcome:
+        workspace, owned = provision_seat_workspace(
+            seat, worktree=worktree, own_root=own_root, inputs=inputs
+        )
+        try:
+            return self.run_turn(
+                seat=seat,
+                phase=phase,
+                prompt=prompt,
+                workspace=workspace,
+                model_cls=model_cls,
+                validate_extra=validate_extra,
+                readable_dirs=(worktree, *readable_dirs) if owned else readable_dirs,
+            )
+        finally:
+            cleanup_workspace(workspace, owned)
+
+    def run_turn(
+        self,
+        *,
+        seat: PlanSeat,
+        phase: str,
+        prompt: str,
+        workspace: Any,
+        model_cls: type[T],
+        validate_extra: Callable[[T], list[str]] | None = None,
+        readable_dirs: Sequence[Path] = (),
+    ) -> TurnOutcome:
+        """Execute one seat turn with up to 2 attempts (repairing schema/receipt errors)."""
+        tool_id = AIToolID(seat.tool)
+        effort = EffortLevel(seat.effort) if seat.effort else None
+        schema = strict_json_schema(model_cls) if supports_response_schema(seat.tool) else None
+        isolated = seat.stage == "baseline" and tool_id is AIToolID.CLAUDE
+        required = (
+            READ_ONLY | {RestrictionChannel.READS_OUTSIDE_WORKSPACE} if isolated else READ_ONLY
+        )
+
+        sent = prompt
+        last_error = "no attempt was made"
+        last_model = seat.model or ""
+        last_version = seat.version or ""
+        total_duration = 0.0
+        last_tool_steps: int | None = None
+
+        for attempt in range(1, ATTEMPTS_PER_TURN + 1):
+            if self.cancel.is_set():
+                raise StoppedError
+            try:
+                actual = routes.route(tool_id, seat.model, project=workspace.path)
+            except routes.RouteError as exc:
+                raise PlanError(f"{seat.id}: route cannot be verified at launch: {exc}") from exc
+            if set(actual.companies) != set(seat.companies):
+                raise PlanError(
+                    f"{seat.id}: provider route changed from {', '.join(seat.companies)} to "
+                    f"{', '.join(actual.companies)}. Start a new review plan."
+                )
+            turn_id = self._next_turn_id()
+            if attempt == 1:
+                self.emit_progress(
+                    f"[{phase}] {seat.id} ({seat.tool}/{seat.model or 'default'}) starting..."
+                )
+            else:
+                self.emit_progress(
+                    f"[{phase}] {seat.id} retrying ({attempt}/{ATTEMPTS_PER_TURN}): {last_error}"
+                )
+            self.log.emit(
+                EventType.TURN_STARTED,
+                turn=turn_id,
+                participant=seat.id,
+                phase=phase,
+                attempt=attempt,
+            )
+            request = AskRequest(
+                backend=CliBackend(tool=tool_id, model=seat.model, effort=effort),
+                prompt=sent,
+                workspace=workspace,
+                timeout_seconds=self.turn_timeout,
+                response_schema=schema,
+                require_blocked=required,
+                readable_dirs=tuple(p.resolve() for p in readable_dirs),
+                allow_search_commands=seat.search_commands,
+            )
+            try:
+                result = self.ask_fn(request, cancel=self.cancel)
+            except api.AskError as exc:
+                self.log.emit(
+                    EventType.TURN_FINISHED,
+                    turn=turn_id,
+                    participant=seat.id,
+                    phase=phase,
+                    status="refused",
+                    error=str(exc),
+                )
+                self.emit_progress(f"[{phase}] {seat.id} refused: {exc}")
+                return TurnOutcome(
+                    turn_id=None,
+                    parsed=None,
+                    raw_text=None,
+                    error=f"refused before starting: {exc}",
+                    tool=seat.tool,
+                    model=last_model,
+                    version=last_version,
+                    duration_s=total_duration,
+                    tool_steps=last_tool_steps,
+                )
+
+            total_duration += float(result.duration_seconds)
+            last_version = result.provenance.installed_version or last_version
+            last_model = result.provenance.observed_model or seat.model or last_model
+            if result.usage and result.usage.tool_steps is not None:
+                last_tool_steps = (
+                    result.usage.tool_steps
+                    if last_tool_steps is None
+                    else max(last_tool_steps, result.usage.tool_steps)
+                )
+
+            self.log.emit(
+                EventType.TURN_FINISHED,
+                turn=turn_id,
+                participant=seat.id,
+                phase=phase,
+                status=result.status.value,
+                error=result.error,
+                failure_reason=result.failure_reason.value if result.failure_reason else None,
+                duration_seconds=result.duration_seconds,
+                usage=result.usage.model_dump(mode="json") if result.usage else None,
+                provenance=result.provenance.model_dump(mode="json"),
+                restrictions=[item.model_dump(mode="json") for item in result.restrictions],
+                denials=list(result.denials),
+            )
+
+            if result.status is AskStatus.CANCELLED or self.cancel.is_set():
+                raise StoppedError
+
+            if not result.succeeded:
+                reason = result.error or f"session ended with status `{result.status.value}`"
+                if result.failure_reason is not None:
+                    reason = f"{reason} ({result.failure_reason.value})"
+                last_error = reason
+                if result.status is AskStatus.TIMED_OUT:
+                    return TurnOutcome(
+                        turn_id=None,
+                        parsed=None,
+                        raw_text=None,
+                        error=f"{reason}; not retried after timeout",
+                        tool=seat.tool,
+                        model=last_model,
+                        version=last_version,
+                        duration_s=total_duration,
+                        tool_steps=last_tool_steps,
+                    )
+                if result.failure_reason is not None and result.failure_reason.value in {
+                    "not_signed_in",
+                    "model_unavailable",
+                    "rate_limited",
+                    "untrusted_folder",
+                }:
+                    return TurnOutcome(
+                        turn_id=None,
+                        parsed=None,
+                        raw_text=None,
+                        error=reason,
+                        tool=seat.tool,
+                        model=last_model,
+                        version=last_version,
+                        duration_s=total_duration,
+                        tool_steps=last_tool_steps,
+                    )
+                if result.failure_reason is api.FailureReason.INVALID_OUTPUT:
+                    sent = prompt + repair_prompt([reason], previous_output=_extract_text(result))
+                continue
+
+            text = _extract_text(result)
+            try:
+                payload = extract_json_object(text)
+                parsed = model_cls.model_validate(payload)
+            except (JsonParseError, ValidationError) as exc:
+                last_error = f"invalid JSON output: {exc}"
+                sent = prompt + repair_prompt([last_error], previous_output=text)
+                continue
+
+            extra_errors = validate_extra(parsed) if validate_extra is not None else []
+            if extra_errors:
+                last_error = "; ".join(extra_errors)
+                sent = prompt + repair_prompt(extra_errors, previous_output=text)
+                continue
+
+            canonical_text = parsed.model_dump_json(indent=2)
+            outside_reads_blocked = isolated and any(
+                r.channel is RestrictionChannel.READS_OUTSIDE_WORKSPACE
+                and r.state.value == "enforced"
+                for r in result.restrictions
+            )
+            self.log.emit(
+                EventType.MESSAGE_COMMITTED,
+                turn=turn_id,
+                participant=seat.id,
+                phase=phase,
+                text=canonical_text,
+                tool=seat.tool,
+                version=last_version,
+                model=last_model,
+                effort=seat.effort,
+                family=seat.family,
+                tool_steps=last_tool_steps,
+                duration_seconds=total_duration,
+                isolated=outside_reads_blocked,
+            )
+            steps_note = f", {last_tool_steps} tool steps" if last_tool_steps is not None else ""
+            self.emit_progress(f"[{phase}] {seat.id} done ({total_duration:.1f}s{steps_note})")
+            return TurnOutcome(
+                turn_id=turn_id,
+                parsed=parsed,
+                raw_text=canonical_text,
+                error=None,
+                tool=seat.tool,
+                model=last_model,
+                version=last_version,
+                duration_s=total_duration,
+                tool_steps=last_tool_steps,
+                isolated=outside_reads_blocked,
+            )
+
+        self.emit_progress(f"[{phase}] {seat.id} failed ({total_duration:.1f}s): {last_error}")
+        return TurnOutcome(
+            turn_id=None,
+            parsed=None,
+            raw_text=None,
+            error=last_error,
+            tool=seat.tool,
+            model=last_model,
+            version=last_version,
+            duration_s=total_duration,
+            tool_steps=last_tool_steps,
+        )
+
+
+def _extract_text(result: AskResult) -> str:
+    if result.text is not None:
+        return str(result.text)
+    if isinstance(result.output, api.JsonOutput):
+        return json.dumps(result.output.value, ensure_ascii=False)
+    return ""

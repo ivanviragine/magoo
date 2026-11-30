@@ -1,0 +1,17 @@
+name: quick
+description: Full review sequence with medium effort and concise blocking findings
+baseline:
+  effort: medium
+reviewers:
+  - id: reviewer
+    effort: medium
+    lenses: all
+challenger:
+  effort: medium
+  rigor: standard
+turn_timeout: 10m
+reporting:
+  min_priority: P1
+  confidence: 80
+  max_findings: 5
+  verbosity: concise

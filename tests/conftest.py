@@ -1,0 +1,69 @@
+"""Shared fixtures — real git repositories, not mocks.
+
+Every safety property magoo claims is a property of *actual git behavior*
+(worktrees don't move HEAD, `--detach` leaves no branch, the index is untouched).
+Mocking git would test our beliefs about git rather than git, which is exactly
+the class of bug these tests exist to catch.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+def git(*args: str, cwd: Path) -> str:
+    """Run git in *cwd* and return stdout, raising on failure."""
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return proc.stdout
+
+
+def configure_git_identity(root: Path) -> None:
+    """Make commits from an isolated test repository portable across hosts."""
+    git("config", "user.email", "test@example.com", cwd=root)
+    git("config", "user.name", "Test", cwd=root)
+    git("config", "commit.gpgsign", "false", cwd=root)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    """A git repo on `main` with one commit."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    git("init", "-q", "-b", "main", cwd=root)
+    configure_git_identity(root)
+
+    (root / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (root / "README.md").write_text("# demo\n", encoding="utf-8")
+    git("add", "-A", cwd=root)
+    git("commit", "-qm", "initial", cwd=root)
+    return root
+
+
+@pytest.fixture
+def repo_with_branch(repo: Path) -> Path:
+    """The base repo plus a `feature` branch carrying two commits."""
+    git("checkout", "-q", "-b", "feature", cwd=repo)
+    (repo / "app.py").write_text(
+        "def add(a, b):\n    return a + b\n\n\ndef div(a, b):\n    return a / b\n",
+        encoding="utf-8",
+    )
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "add div", cwd=repo)
+
+    (repo / "util.py").write_text("def noop():\n    pass\n", encoding="utf-8")
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "add util", cwd=repo)
+
+    git("checkout", "-q", "main", cwd=repo)
+    return repo
+
+
+@pytest.fixture
+def magoo_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect run artifacts away from the real ~/.magoo."""
+    home = tmp_path / "magoo-home"
+    monkeypatch.setenv("MAGOO_HOME", str(home))
+    return home

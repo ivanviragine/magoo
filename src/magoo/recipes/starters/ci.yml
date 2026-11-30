@@ -1,0 +1,20 @@
+# Unattended CI review: strict refutation, high confidence floor, P0/P1 blocking focus.
+name: ci
+description: Unattended CI review with strict refutation, high confidence floor, and concise output
+baseline:
+  effort: high
+reviewers:
+  - id: reviewer
+    effort: high
+    lenses: all
+challenger:
+  effort: high
+  rigor: strict
+synthesizer:
+  effort: high
+turn_timeout: 15m
+reporting:
+  min_priority: P1
+  confidence: 85
+  max_findings: 8
+  verbosity: concise

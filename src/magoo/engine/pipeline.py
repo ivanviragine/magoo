@@ -1,0 +1,1830 @@
+"""Multi-stage review pipeline with verifiable receipts, parallel lenses, --prior, and resume."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import difflib
+import json
+import os
+import stat
+import tempfile
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import structlog
+from crossby import api
+from crossby.api import EventType
+
+from magoo import store
+from magoo.engine import receipts as rc
+from magoo.engine import routes
+from magoo.engine.plan import (
+    Plan,
+    PlanInputs,
+    PlanSeat,
+    capture_target_material,
+    restore_mcp_definitions,
+    verify_target_material,
+)
+from magoo.engine.runner import (
+    CANNOT_SEARCH_TOOLS,
+    AskFn,
+    StoppedError,
+    TurnOutcome,
+    TurnRunner,
+    cleanup_workspace,
+    provision_seat_workspace,
+)
+from magoo.findings import evidence as ev
+from magoo.findings.models import (
+    Disagreement,
+    Failure,
+    Finding,
+    HistoryEntry,
+    Objection,
+    Position,
+    ResolvedEvidence,
+    RunOutcome,
+    TurnRef,
+)
+from magoo.findings.policy import EXIT_GATE_FAILED, EXIT_HARNESS_ERROR, apply_policy, exit_code_for
+from magoo.method import artifacts as art
+from magoo.method import prompts
+from magoo.method.lenses import normalize_lens
+from magoo.method.prompts import ConfirmedDraft, IndexedDraft
+from magoo.method.schemas import (
+    BaselineConcern,
+    BaselineOutput,
+    ChallengeOutput,
+    ChallengeVerdict,
+    ClassifiedFinding,
+    DigOutput,
+    FinalChallengeOutput,
+    PriorVerdictItem,
+    QuickChallengeClassifyOutput,
+    ReconcileClassifyOutput,
+    ReconciliationSection,
+    ReviewerOutput,
+)
+from magoo.recipes.models import PRIORITY_ORDER, ReportingPolicy, ResolvedRunConfig
+from magoo.recipes.related import RelatedRepository
+from magoo.report.walk import parse_anchor
+from magoo.sandbox import related as related_snapshots
+from magoo.sandbox.worktree import Sandbox, create_detached_worktree, write_untracked_snapshot
+from magoo.targets.base import ReviewTarget, UntrackedSnapshot
+
+log = structlog.get_logger(__name__)
+
+_MAX_INLINE_BASELINE_DIFF_BYTES = 180_000
+_MAX_PRIOR_DIFF_LINES = 400
+_MAX_PARALLEL_SEATS = 5
+_MAX_SNAPSHOT_BYTES = 512 * 1024
+
+
+@dataclass(slots=True)
+class SessionResult:
+    """Outcome of a completed, partial, or failed review run."""
+
+    run_id: int
+    exit_code: int
+    run_dir: Path
+    plan: Plan
+    receipts: rc.RunReceipts
+    outcome: RunOutcome | None = None
+    target: ReviewTarget | None = None
+    config: ResolvedRunConfig | None = None
+
+    @property
+    def trustworthy(self) -> bool:
+        return self.receipts.overall_passed and self.outcome is not None
+
+
+def prepare_run(
+    *,
+    repo_root: Path,
+    target: ReviewTarget,
+    config: ResolvedRunConfig,
+    plan: Plan,
+    inputs: PlanInputs,
+) -> store.RunFolder:
+    """Create a numbered run folder with frozen plan, diff, context, and resume metadata."""
+    run = store.create_run(repo_root)
+    store.write_json(run.plan, plan.dump())
+    store.write_json(run.inputs, inputs.model_dump(mode="json"))
+    run.diff.write_text(target.diff, encoding="utf-8")
+
+    # Persist target metadata needed for resume and decoupled `magoo post`.
+    target_meta: dict[str, Any] = {
+        "kind": target.kind,
+        "label": target.label,
+        "slug": target.slug,
+        "base": target.base,
+        "checkout_ref": target.checkout_ref,
+        **capture_target_material(target),
+        "pull_request": plan.target.pull_request,
+        "keep_worktree": config.keep_worktree,
+        "extra_repos": [
+            {
+                "name": r.name,
+                "revision": r.revision,
+                "snapshot_id": r.snapshot_id,
+                "source_root": str(r.source_root),
+            }
+            for r in config.extra_repos
+        ],
+    }
+    store.write_json(run.target_meta, target_meta)
+
+    context_text = art.render_context_md(
+        target=target,
+        worktree_path=str(run.worktree),
+        release_context=config.release_context,
+        recipe_name=plan.recipe,
+    )
+    run.context_md.write_text(context_text, encoding="utf-8")
+    run.update_state(
+        status="starting",
+        started=store.now(),
+        recipe=plan.recipe,
+        target=f"{target.kind}: {target.label}",
+        pid=None,
+    )
+    return run
+
+
+@store.lock_review
+def execute_run(
+    run: store.RunFolder,
+    *,
+    ask: AskFn = api.ask,
+    cancel: threading.Event | None = None,
+    resume: bool = False,
+    target: ReviewTarget | None = None,
+    config: ResolvedRunConfig | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> SessionResult:
+    """Execute (or resume) a prepared run folder end-to-end with verified stage receipts."""
+    stop_event = cancel or threading.Event()
+    plan = Plan.model_validate(store.read_json(run.plan))
+    if resume:
+        state = run.read_state()
+        if state.get("status") == "done":
+            saved_result = ev.load_completed_outcome(run)
+            saved_receipts = rc.RunReceipts.model_validate(store.read_json(run.receipts))
+            code = state.get("exit_code")
+            if not isinstance(code, int):
+                code = exit_code_for(receipts_passed=True, outcome=saved_result)
+            return SessionResult(run.id, code, run.path, plan, saved_receipts, outcome=saved_result)
+    inputs = PlanInputs.model_validate(store.read_json(run.inputs))
+    meta = store.read_json(run.target_meta)
+    repo_root = Path(plan.root)
+    reporting = ReportingPolicy.model_validate(plan.reporting)
+    diff_text = run.diff.read_text(encoding="utf-8")
+    event_log = store.EventLog(run.events, run_id=str(run.id))
+
+    # Restore previously committed stage outputs when resuming.
+    kept_turns, max_turn_num = _restore_committed(run) if resume else ({}, 0)
+    runner = TurnRunner(
+        log=event_log,
+        ask_fn=ask,
+        cancel=stop_event,
+        turn_timeout=plan.turn_timeout,
+        initial_turn_counter=max_turn_num,
+        on_progress=on_progress,
+    )
+
+    def _progress(msg: str) -> None:
+        if on_progress is not None:
+            with contextlib.suppress(Exception):
+                on_progress(msg)
+
+    receipts = rc.RunReceipts(
+        recipe=plan.recipe,
+        scoped_lenses=list(plan.scoped_lenses),
+    )
+    if resume and run.receipts.is_file():
+        with contextlib.suppress(Exception):
+            receipts = rc.RunReceipts.model_validate(store.read_json(run.receipts))
+
+    if plan.requires_full_phases and plan.combine_challenge_and_classify:
+        raise ValueError("The saved plan combines stages that must run separately.")
+
+    sandbox: Sandbox | None = None
+    snapshots: related_snapshots.RelatedSnapshots | None = None
+    outcome: RunOutcome | None = None
+
+    try:
+        run.update_state(status="running", pid=os.getpid(), reason=None, ended=None, exit_code=None)
+        if resume:
+            event_log.emit(EventType.CONVERSATION_CONTINUED, run=run.id, plan_id=plan.plan_id)
+        else:
+            event_log.emit(
+                EventType.CONVERSATION_STARTED,
+                run=run.id,
+                plan_id=plan.plan_id,
+                recipe=plan.recipe,
+                prior=plan.prior,
+                target=plan.target.model_dump(mode="json"),
+                participants=[s.model_dump(mode="json") for s in plan.seats],
+            )
+        restore_mcp_definitions(plan, inputs, repo_root)
+        verify_target_material(plan, meta, diff_text)
+
+        snapshots, related_pairs = _restore_related_snapshots(meta)
+        related_dirs = [Path(path) for _, path in related_pairs]
+
+        # Create detached disposable worktree and apply local/stash changes if any.
+        if run.worktree.exists():
+            Sandbox(path=run.worktree, repo_root=repo_root, keep=False).cleanup()
+        checkout_revision = plan.target.checkout_revision or str(meta["checkout_ref"])
+        create_detached_worktree(repo_root, run.worktree, checkout_revision)
+        sandbox = Sandbox(
+            path=run.worktree,
+            repo_root=repo_root,
+            keep=plan.keep_worktree
+            if plan.keep_worktree is not None
+            else bool(meta.get("keep_worktree", False)),
+        )
+        _materialize_meta(meta, run.worktree)
+        if plan.requires_full_phases:
+            context_bytes = run.context_md.read_bytes()
+            receipts.context_sha256 = store.sha256(context_bytes) if context_bytes.strip() else ""
+        earlier_findings: list[Finding] = []
+        prior_files: dict[str, str | None] = {}
+        prior_diff = ""
+        if plan.prior is not None:
+            prior_folder = store.RunFolder(repo_root, plan.prior)
+            prior_outcome = ev.load_completed_outcome(prior_folder)
+            earlier_findings = [
+                f.model_copy(update={"new": False, "remarks": []})
+                for f in (prior_outcome.raw_findings or prior_outcome.findings)
+            ]
+            prior_files = ev.material_files(prior_folder)
+            if prior_folder.diff.is_file():
+                prior_diff = prior_folder.diff.read_text(encoding="utf-8", errors="replace")
+        touched = [*_finding_paths(earlier_findings), *meta.get("files", [])]
+        current_files = _snapshot_touched_files(run, run.worktree, touched)
+
+        # Precompute file list once for Antigravity CLI seats.
+        file_list_cache: tuple[list[str], int] | None = None
+
+        def _files_for(seat: PlanSeat) -> tuple[list[str], int] | None:
+            nonlocal file_list_cache
+            if seat.tool not in CANNOT_SEARCH_TOOLS or seat.search_commands:
+                return None
+            if file_list_cache is None:
+                file_list_cache = store.project_files(run.worktree, 300)
+            return file_list_cache
+
+        target_summary = (
+            f"{plan.target.kind} — {plan.target.label} "
+            f"(base `{plan.target.base or 'unspecified'}`, {plan.target.files_changed} file(s))"
+        )
+        omissions = [(str(o["path"]), str(o["reason"])) for o in meta.get("omissions") or []]
+
+        # ------------------------------------------------------------------
+        # STAGE 1: Parallel Blind Baseline (Phase 0) + Lens Reviewers (Phases 2-4)
+        # ------------------------------------------------------------------
+        baseline_seat = next((s for s in plan.seats if s.stage == "baseline"), None)
+        reviewer_seats = [s for s in plan.seats if s.stage == "reviewer"]
+
+        saved_first_turns = [receipts.baseline.turn_id, *(r.turn_id for r in receipts.reviewers)]
+
+        baseline_output: BaselineOutput | None = None
+        baseline_turn_id = ""
+        reviewer_outputs: dict[str, ReviewerOutput] = {}
+        reviewer_turns: dict[str, str] = {}
+        stage1_failures: list[Failure] = []
+
+        def _run_baseline() -> tuple[BaselineOutput | None, TurnOutcome | None]:
+            if baseline_seat is None:
+                return None, None
+            reused = _try_reuse(kept_turns, "baseline", "baseline", BaselineOutput)
+            if reused is not None:
+                return reused.parsed, reused
+            with tempfile.TemporaryDirectory(prefix="magoo-baseline-") as empty_dir:
+                empty_path = Path(empty_dir)
+                diff_bytes = len(diff_text.encode("utf-8"))
+                diff_file_name: str | None = None
+                if diff_bytes > _MAX_INLINE_BASELINE_DIFF_BYTES:
+                    diff_file_name = "target.diff"
+                    (empty_path / diff_file_name).write_text(diff_text, encoding="utf-8")
+                prompt_text = prompts.baseline_prompt(
+                    diff_text=diff_text,
+                    target_label=plan.target.label,
+                    base_ref=plan.target.base,
+                    diff_file_name=diff_file_name,
+                )
+                out = runner.run_turn(
+                    seat=baseline_seat,
+                    phase="baseline",
+                    prompt=prompt_text,
+                    workspace=api.ProjectWorkspace(path=empty_path),
+                    model_cls=BaselineOutput,
+                    readable_dirs=(),
+                )
+                return out.parsed, out
+
+        def _run_reviewer(seat: PlanSeat) -> tuple[str, ReviewerOutput | None, TurnOutcome]:
+            def _validate_reviewer(parsed: ReviewerOutput) -> list[str]:
+                return rc.validate_reviewer_output(
+                    parsed, seat.lenses, require_checked=plan.requires_full_phases
+                )
+
+            reused = _try_reuse(kept_turns, "reviewer", seat.id, ReviewerOutput, _validate_reviewer)
+            if reused is not None:
+                return seat.id, reused.parsed, reused
+            own_folder = run.participants / seat.id
+            workspace, owned = provision_seat_workspace(
+                seat,
+                worktree=run.worktree,
+                own_root=own_folder,
+                inputs=inputs,
+            )
+            try:
+                read_dirs: list[Path] = [*related_dirs, *diff_dirs]
+                if owned:
+                    read_dirs.insert(0, run.worktree)
+                prompt_text = prompts.reviewer_prompt(
+                    seat_id=seat.id,
+                    lenses=seat.lenses,
+                    weighted=inputs.weight,
+                    target_summary=target_summary,
+                    intent=str(meta.get("intent") or ""),
+                    diff_text=diff_text,
+                    diff_file_path=str(diff_path),
+                    worktree_path=str(run.worktree),
+                    own_folder=owned,
+                    context_items=inputs.context,
+                    instructions=inputs.user_instructions,
+                    seat_instructions=inputs.instructions.get(seat.id),
+                    related_snapshots=related_pairs,
+                    omissions=omissions,
+                    release_context=inputs.release_context,
+                    search_commands=seat.search_commands,
+                    files=_files_for(seat),
+                )
+
+                out = runner.run_turn(
+                    seat=seat,
+                    phase="reviewer",
+                    prompt=prompt_text,
+                    workspace=workspace,
+                    model_cls=ReviewerOutput,
+                    validate_extra=_validate_reviewer,
+                    readable_dirs=read_dirs,
+                )
+                return seat.id, out.parsed, out
+            finally:
+                cleanup_workspace(workspace, owned)
+
+        diff_dirs: list[Path] = []
+        diff_path = run.diff
+        if len(diff_text.encode("utf-8")) > prompts.MAX_INLINE_DIFF_BYTES:
+            diff_dir = run.path / "review-material"
+            diff_dir.mkdir(exist_ok=True)
+            diff_path = diff_dir / "target.diff"
+            diff_path.write_text(diff_text, encoding="utf-8")
+            diff_dirs.append(diff_dir)
+
+        parallel_baseline = baseline_seat is not None and baseline_seat.tool == "claude"
+        separate_baseline = (
+            _run_baseline() if baseline_seat is not None and not parallel_baseline else None
+        )
+        worker_count = min(_MAX_PARALLEL_SEATS, len(reviewer_seats) + int(parallel_baseline))
+        b_label = "blind baseline + " if parallel_baseline else ""
+        _progress(f"Stage 1: {b_label}{len(reviewer_seats)} reviewer seat(s) in parallel")
+        with ThreadPoolExecutor(max_workers=max(1, worker_count)) as pool:
+            baseline_future = pool.submit(_run_baseline) if parallel_baseline else None
+            reviewer_futures = [pool.submit(_run_reviewer, seat) for seat in reviewer_seats]
+
+            baseline_result = baseline_future.result() if baseline_future else separate_baseline
+            if baseline_result is not None:
+                baseline_output, b_turn = baseline_result
+                assert b_turn is not None
+                if baseline_output is not None and b_turn.turn_id is not None:
+                    baseline_turn_id = b_turn.turn_id
+                    if not (b_turn.reused and run.baseline_md.is_file()):
+                        run.baseline_md.write_text(
+                            art.render_baseline_md(baseline_output), encoding="utf-8"
+                        )
+                    sealed_sha = (
+                        receipts.baseline.sha256
+                        if (b_turn.reused and receipts.baseline.sha256)
+                        else store.sha256(run.baseline_md.read_bytes())
+                    )
+                    receipts.baseline = rc.BaselineReceipt(
+                        status="confirmed",
+                        sha256=sealed_sha,
+                        concern_ids=[c.id for c in baseline_output.concerns],
+                        tool=b_turn.tool,
+                        model=b_turn.model,
+                        version=b_turn.version,
+                        duration_s=round(b_turn.duration_s, 2),
+                        tool_steps=b_turn.tool_steps,
+                        turn_id=b_turn.turn_id,
+                        isolated=b_turn.isolated,
+                    )
+                else:
+                    err = b_turn.error or "baseline failed"
+                    stage1_failures.append(Failure(who="baseline", phase="baseline", cause=err))
+                    receipts.baseline = rc.BaselineReceipt(
+                        status="failed",
+                        tool=b_turn.tool,
+                        model=b_turn.model,
+                        version=b_turn.version,
+                        duration_s=round(b_turn.duration_s, 2),
+                        tool_steps=b_turn.tool_steps,
+                        error=err,
+                    )
+            else:
+                receipts.baseline = rc.BaselineReceipt(status="skipped")
+
+            receipts.reviewers = []
+            for future, seat in zip(reviewer_futures, reviewer_seats, strict=True):
+                seat_id, parsed_rev, r_turn = future.result()
+                if parsed_rev is not None and r_turn.turn_id is not None:
+                    reviewer_outputs[seat_id] = parsed_rev
+                    reviewer_turns[seat_id] = r_turn.turn_id
+                    covered = sorted(
+                        {
+                            slug
+                            for note in parsed_rev.lens_notes
+                            if (slug := normalize_lens(note.lens)) is not None
+                        }
+                    )
+                    missing_lenses = [lens for lens in seat.lenses if lens not in covered]
+                    receipts.reviewers.append(
+                        rc.ReviewerReceipt(
+                            seat_id=seat_id,
+                            status="confirmed" if not missing_lenses else "failed",
+                            lenses_assigned=list(seat.lenses),
+                            lenses_covered=covered,
+                            lenses_missing=missing_lenses,
+                            tool=r_turn.tool,
+                            model=r_turn.model,
+                            version=r_turn.version,
+                            duration_s=round(r_turn.duration_s, 2),
+                            tool_steps=r_turn.tool_steps,
+                            turn_id=r_turn.turn_id,
+                        )
+                    )
+                else:
+                    err = r_turn.error or "reviewer failed"
+                    stage1_failures.append(Failure(who=seat_id, phase="reviewer", cause=err))
+                    receipts.reviewers.append(
+                        rc.ReviewerReceipt(
+                            seat_id=seat_id,
+                            status="failed",
+                            lenses_assigned=list(seat.lenses),
+                            lenses_missing=list(seat.lenses),
+                            tool=r_turn.tool,
+                            model=r_turn.model,
+                            version=r_turn.version,
+                            duration_s=round(r_turn.duration_s, 2),
+                            tool_steps=r_turn.tool_steps,
+                            error=err,
+                        )
+                    )
+
+        receipts.write(run)
+
+        # Fail closed (resumable!) if Stage 1 failed any required seat.
+        if stage1_failures:
+            receipts.evaluate(plan=plan)
+            receipts.write(run)
+            status = "partial" if reviewer_outputs or baseline_output else "failed"
+            reason = "; ".join(f"{f.who}: {f.cause}" for f in stage1_failures)
+            _finish_run(run, event_log, status=status, reason=reason, exit_code=EXIT_GATE_FAILED)
+            return SessionResult(
+                run_id=run.id,
+                exit_code=EXIT_GATE_FAILED,
+                run_dir=run.path,
+                plan=plan,
+                receipts=receipts,
+                outcome=None,
+                target=target,
+                config=config,
+            )
+
+        first_turns = [receipts.baseline.turn_id, *(r.turn_id for r in receipts.reviewers)]
+        if first_turns != saved_first_turns:
+            # A new draft can reuse the same ID. Downstream decisions belonged to the old text.
+            kept_turns = {
+                key: value
+                for key, value in kept_turns.items()
+                if key[0] in {"baseline", "reviewer"}
+            }
+
+        # Write Phases 2-4 artifacts and assign deterministic F1..Fn draft IDs.
+        run.comprehension_md.write_text(
+            art.render_comprehension_md(reviewer_outputs), encoding="utf-8"
+        )
+        run.deep_review_md.write_text(art.render_deep_review_md(reviewer_outputs), encoding="utf-8")
+        drafts: list[IndexedDraft] = []
+        seat_draft_ids: dict[str, list[str]] = {s.id: [] for s in reviewer_seats}
+        for seat in reviewer_seats:
+            rev_out = reviewer_outputs[seat.id]
+            for cand in rev_out.findings:
+                fid = f"F{len(drafts) + 1}"
+                seat_draft_ids[seat.id].append(fid)
+                drafts.append(
+                    IndexedDraft(
+                        id=fid,
+                        seat_id=seat.id,
+                        family=seat.family,
+                        lens=normalize_lens(cand.lens) or cand.lens,
+                        title=cand.title,
+                        location=cand.location,
+                        evidence=cand.evidence,
+                        quote=cand.quote,
+                        why=cand.why,
+                    )
+                )
+        for rec_rev in receipts.reviewers:
+            rec_rev.draft_ids = seat_draft_ids.get(rec_rev.seat_id, [])
+        run.findings_draft_md.write_text(art.render_findings_draft_md(drafts), encoding="utf-8")
+        receipts.write(run)
+
+        # Give the classifier the earlier findings and context for its proposed verdicts.
+        prior_block = ""
+        if plan.prior is not None:
+            prior_block = prompts._format_prior_block(
+                prior_run=plan.prior,
+                open_findings=[
+                    f.model_dump(mode="json") for f in earlier_findings if f.status == "open"
+                ],
+                dismissed_findings=[
+                    f.model_dump(mode="json") for f in earlier_findings if f.status == "dismissed"
+                ],
+                material_diff=_short_diff(prior_diff, diff_text),
+            )
+
+        # ------------------------------------------------------------------
+        # STAGE 2 & STAGE 3
+        # ------------------------------------------------------------------
+        challenger_seat = plan.seat("challenger")
+        rigor = _challenger_rigor(config, plan)
+
+        if plan.combine_challenge_and_classify:
+            outcome = _run_quick_stage2(
+                run=run,
+                plan=plan,
+                inputs=inputs,
+                runner=runner,
+                kept_turns=kept_turns,
+                challenger_seat=challenger_seat,
+                rigor=rigor,
+                drafts=drafts,
+                target_summary=target_summary,
+                reporting=reporting,
+                related_pairs=related_pairs,
+                related_dirs=[*related_dirs, *diff_dirs],
+                diff_text=diff_text,
+                diff_path=diff_path,
+                files_for=_files_for,
+                earlier_findings=earlier_findings,
+                prior_files=prior_files,
+                current_files=current_files,
+                prior_block=prior_block,
+                reviewer_turns=reviewer_turns,
+                receipts=receipts,
+            )
+        else:
+            outcome = _run_full_stages2_and_3(
+                run=run,
+                plan=plan,
+                inputs=inputs,
+                runner=runner,
+                kept_turns=kept_turns,
+                challenger_seat=challenger_seat,
+                synthesizer_seat=plan.seat("synthesizer"),
+                rigor=rigor,
+                baseline_concerns=baseline_output.concerns if baseline_output else [],
+                baseline_enabled=baseline_seat is not None,
+                baseline_turn_id=baseline_turn_id,
+                baseline_family=baseline_seat.family if baseline_seat else None,
+                drafts=drafts,
+                target_summary=target_summary,
+                reporting=reporting,
+                related_pairs=related_pairs,
+                related_dirs=[*related_dirs, *diff_dirs],
+                diff_text=diff_text,
+                diff_path=diff_path,
+                files_for=_files_for,
+                earlier_findings=earlier_findings,
+                prior_files=prior_files,
+                current_files=current_files,
+                prior_block=prior_block,
+                reviewer_turns=reviewer_turns,
+                receipts=receipts,
+            )
+
+        if (
+            plan.requires_full_phases
+            and outcome is not None
+            and receipts.reconciler.baseline_seal_intact
+        ):
+            final_challenge_seat = plan.final_challenge_seat()
+            outcome = _run_final_challenge(
+                run=run,
+                outcome=outcome,
+                runner=runner,
+                seat=final_challenge_seat,
+                inputs=inputs,
+                kept_turns=kept_turns,
+                receipts=receipts,
+                reporting=reporting,
+                target_summary=target_summary,
+                reviewed_diff=_reviewed_diff(diff_text, diff_path),
+                related_pairs=related_pairs,
+                readable_dirs=[*related_dirs, *diff_dirs],
+                files=_files_for(final_challenge_seat),
+            )
+            receipts.reconciler.baseline_seal_intact = rc.verify_baseline_seal(
+                run, receipts.baseline.sha256
+            )
+        receipts.evaluate(plan=plan)
+        receipts.write(run)
+
+        if outcome is not None and receipts.overall_passed:
+            _snapshot_touched_files(
+                run, run.worktree, [*_finding_paths(outcome.raw_findings), *touched]
+            )
+            _persist_outcome_artifacts(run, plan, receipts, outcome, reporting)
+
+        code = exit_code_for(receipts_passed=receipts.overall_passed, outcome=outcome)
+        final_status = "done" if receipts.overall_passed and outcome is not None else "failed"
+        final_reason = "; ".join(receipts.reasons) if receipts.reasons else None
+        _finish_run(run, event_log, status=final_status, reason=final_reason, exit_code=code)
+
+        return SessionResult(
+            run_id=run.id,
+            exit_code=code,
+            run_dir=run.path,
+            plan=plan,
+            receipts=receipts,
+            outcome=outcome,
+            target=target,
+            config=config,
+        )
+
+    except StoppedError:
+        receipts.evaluate(plan=plan)
+        receipts.write(run)
+        _finish_run(
+            run,
+            event_log,
+            status="stopped",
+            reason="run interrupted by user",
+            exit_code=EXIT_HARNESS_ERROR,
+        )
+        return SessionResult(
+            run_id=run.id,
+            exit_code=EXIT_HARNESS_ERROR,
+            run_dir=run.path,
+            plan=plan,
+            receipts=receipts,
+            outcome=None,
+            target=target,
+            config=config,
+        )
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        receipts.evaluate(plan=plan)
+        receipts.overall_passed = False
+        receipts.reasons.append(reason)
+        with contextlib.suppress(OSError):
+            receipts.write(run)
+        with contextlib.suppress(OSError):
+            _finish_run(
+                run, event_log, status="failed", reason=reason, exit_code=EXIT_HARNESS_ERROR
+            )
+        raise
+    finally:
+        if sandbox is not None:
+            sandbox.cleanup()
+        if snapshots is not None:
+            snapshots.cleanup()
+
+
+def _run_quick_stage2(
+    *,
+    run: store.RunFolder,
+    plan: Plan,
+    inputs: PlanInputs,
+    runner: TurnRunner,
+    kept_turns: dict[tuple[str, str], TurnOutcome],
+    challenger_seat: PlanSeat,
+    rigor: str,
+    drafts: list[IndexedDraft],
+    target_summary: str,
+    reporting: ReportingPolicy,
+    related_pairs: list[tuple[str, str]],
+    related_dirs: list[Path],
+    diff_text: str,
+    diff_path: Path,
+    files_for: Any,
+    earlier_findings: list[Finding],
+    prior_files: dict[str, str | None],
+    current_files: dict[str, str | None],
+    prior_block: str,
+    reviewer_turns: dict[str, str],
+    receipts: rc.RunReceipts,
+) -> RunOutcome | None:
+    """Combined Stage 2 for the fast ``quick`` recipe."""
+    if not drafts and not earlier_findings:
+        run.challenge_md.write_text(art.render_challenge_md([]), encoding="utf-8")
+        run.findings_final_md.write_text(art.render_findings_final_md([]), encoding="utf-8")
+        receipts.challenger = rc.ChallengerReceipt(status="confirmed")
+        receipts.reconciler = rc.ReconcilerReceipt(status="skipped")
+        return RunOutcome(run=run.id, prior=plan.prior, status="clean")
+
+    draft_ids = [d.id for d in drafts]
+
+    def validate_quick(out: QuickChallengeClassifyOutput) -> list[str]:
+        return rc.validate_challenge_output(out, draft_ids) + rc.validate_prior_verdicts(
+            out.prior_verdicts, out.findings, earlier_findings
+        )
+
+    reused = _try_reuse(
+        kept_turns,
+        "quick_challenge",
+        challenger_seat.id,
+        QuickChallengeClassifyOutput,
+        validate_quick,
+    )
+    if reused is not None:
+        turn_out = reused
+    else:
+        prompt_text = prompts.quick_challenge_classify_prompt(
+            drafts=drafts,
+            rigor=rigor,
+            target_summary=target_summary,
+            worktree_path=str(run.worktree),
+            min_priority=reporting.min_priority,
+            confidence_floor=reporting.confidence,
+            max_findings=reporting.max_findings,
+            verbosity=reporting.verbosity,
+            instructions=inputs.user_instructions,
+            prior_block=prior_block,
+            reviewed_diff=_reviewed_diff(diff_text, diff_path),
+            related_snapshots=related_pairs,
+            search_commands=challenger_seat.search_commands,
+            files=files_for(challenger_seat),
+        )
+        turn_out = runner.run_project_turn(
+            seat=challenger_seat,
+            phase="quick_challenge",
+            prompt=prompt_text,
+            worktree=run.worktree,
+            own_root=run.participants / challenger_seat.id,
+            inputs=inputs,
+            model_cls=QuickChallengeClassifyOutput,
+            validate_extra=validate_quick,
+            readable_dirs=related_dirs,
+        )
+
+    if turn_out.parsed is None or turn_out.turn_id is None:
+        receipts.challenger = rc.ChallengerReceipt(
+            status="failed",
+            input_ids=draft_ids,
+            missing_ids=draft_ids,
+            tool=turn_out.tool,
+            model=turn_out.model,
+            version=turn_out.version,
+            duration_s=round(turn_out.duration_s, 2),
+            tool_steps=turn_out.tool_steps,
+            error=turn_out.error or "challenge/classify failed",
+        )
+        receipts.reconciler = rc.ReconcilerReceipt(status="skipped")
+        return None
+
+    parsed: QuickChallengeClassifyOutput = turn_out.parsed
+    verdicts_by_id = {v.id: v for v in parsed.verdicts}
+    confirmed = [
+        ConfirmedDraft(draft=d, verdict=verdicts_by_id[d.id])
+        for d in drafts
+        if d.id in verdicts_by_id and verdicts_by_id[d.id].verdict == "confirmed"
+    ]
+    run.challenge_md.write_text(art.render_challenge_md(parsed.verdicts), encoding="utf-8")
+    run.findings_final_md.write_text(art.render_findings_final_md(confirmed), encoding="utf-8")
+
+    receipts.challenger = rc.ChallengerReceipt(
+        status="confirmed",
+        input_ids=draft_ids,
+        verdicted_ids=[v.id for v in parsed.verdicts],
+        confirmed_ids=[v.id for v in parsed.verdicts if v.verdict == "confirmed"],
+        unconfirmed_ids=[v.id for v in parsed.verdicts if v.verdict == "unconfirmed"],
+        dropped_ids=[v.id for v in parsed.verdicts if v.verdict == "dropped"],
+        tool=turn_out.tool,
+        model=turn_out.model,
+        version=turn_out.version,
+        duration_s=round(turn_out.duration_s, 2),
+        tool_steps=turn_out.tool_steps,
+        turn_id=turn_out.turn_id,
+    )
+    receipts.reconciler = rc.ReconcilerReceipt(status="skipped")
+
+    return _assemble_outcome(
+        run_id=run.id,
+        plan=plan,
+        reporting=reporting,
+        classified=parsed.findings,
+        release_checks=parsed.release_checks,
+        dropped=[f"{d.id} — {d.reason}" for d in parsed.dropped],
+        disagreements=[],
+        prior_verdicts=parsed.prior_verdicts,
+        earlier_findings=earlier_findings,
+        prior_files=prior_files,
+        current_files=current_files,
+        drafts_by_id={d.id: d for d in drafts},
+        reviewer_turns=reviewer_turns,
+        baseline_turn_id="",
+        baseline_family=None,
+        judge_seat=challenger_seat,
+        judge_turn_id=turn_out.turn_id,
+    )
+
+
+def _run_full_stages2_and_3(
+    *,
+    run: store.RunFolder,
+    plan: Plan,
+    inputs: PlanInputs,
+    runner: TurnRunner,
+    kept_turns: dict[tuple[str, str], TurnOutcome],
+    challenger_seat: PlanSeat,
+    synthesizer_seat: PlanSeat,
+    rigor: str,
+    baseline_concerns: list[BaselineConcern],
+    baseline_enabled: bool,
+    baseline_turn_id: str,
+    baseline_family: str | None,
+    drafts: list[IndexedDraft],
+    target_summary: str,
+    reporting: ReportingPolicy,
+    related_pairs: list[tuple[str, str]],
+    related_dirs: list[Path],
+    diff_text: str,
+    diff_path: Path,
+    files_for: Any,
+    earlier_findings: list[Finding],
+    prior_files: dict[str, str | None],
+    current_files: dict[str, str | None],
+    prior_block: str,
+    reviewer_turns: dict[str, str],
+    receipts: rc.RunReceipts,
+) -> RunOutcome | None:
+    """Full Stage 2 (fresh Challenger) + Stage 3 (Reconciler & Classifier)."""
+    draft_ids = [d.id for d in drafts]
+    baseline_ids = [c.id for c in baseline_concerns]
+
+    # Version-2 plans were approved with empty-stage shortcuts.
+    skip_legacy_challenge = not plan.requires_full_phases and not drafts
+    if skip_legacy_challenge:
+        run.challenge_md.write_text(art.render_challenge_md([]), encoding="utf-8")
+        run.findings_final_md.write_text(art.render_findings_final_md([]), encoding="utf-8")
+        receipts.challenger = rc.ChallengerReceipt(status="confirmed")
+        if not baseline_concerns and not earlier_findings:
+            run.reconciliation_md.write_text(
+                art.render_reconciliation_md(
+                    ReconciliationSection(in_both=[], baseline_only=[], method_only=[])
+                ),
+                encoding="utf-8",
+            )
+            receipts.reconciler = rc.ReconcilerReceipt(
+                status="confirmed",
+                baseline_seal_intact=rc.verify_baseline_seal(run, receipts.baseline.sha256),
+            )
+            return RunOutcome(run=run.id, prior=plan.prior, status="clean")
+
+    # --- Stage 2: Adversarial Challenge ---
+    confirmed: list[ConfirmedDraft] = []
+    dropped_in_challenge: list[tuple[IndexedDraft, ChallengeVerdict]] = []
+
+    challenge_reused = skip_legacy_challenge
+    if not skip_legacy_challenge:
+        runner.emit_progress(
+            f"Stage 2: fresh adversarial challenger ({challenger_seat.tool}, rigor={rigor}) "
+            f"on {len(drafts)} draft(s)"
+        )
+
+        def validate_challenge(out: ChallengeOutput) -> list[str]:
+            return rc.validate_challenge_output(out, draft_ids)
+
+        reused_ch = _try_reuse(
+            kept_turns, "challenger", challenger_seat.id, ChallengeOutput, validate_challenge
+        )
+        if reused_ch is not None:
+            ch_out = reused_ch
+        else:
+            prompt_text = prompts.challenger_prompt(
+                drafts=drafts,
+                rigor=rigor,
+                target_summary=target_summary,
+                worktree_path=str(run.worktree),
+                related_snapshots=related_pairs,
+                instructions=inputs.user_instructions,
+                reviewed_diff=_reviewed_diff(diff_text, diff_path),
+                search_commands=challenger_seat.search_commands,
+                files=files_for(challenger_seat),
+            )
+            ch_out = runner.run_project_turn(
+                seat=challenger_seat,
+                phase="challenger",
+                prompt=prompt_text,
+                worktree=run.worktree,
+                own_root=run.participants / challenger_seat.id,
+                inputs=inputs,
+                model_cls=ChallengeOutput,
+                validate_extra=validate_challenge,
+                readable_dirs=related_dirs,
+            )
+        if ch_out.parsed is None or ch_out.turn_id is None:
+            receipts.challenger = rc.ChallengerReceipt(
+                status="failed",
+                input_ids=draft_ids,
+                missing_ids=draft_ids,
+                tool=ch_out.tool,
+                model=ch_out.model,
+                version=ch_out.version,
+                duration_s=round(ch_out.duration_s, 2),
+                tool_steps=ch_out.tool_steps,
+                error=ch_out.error or "challenger failed",
+            )
+            receipts.reconciler = rc.ReconcilerReceipt(
+                status="failed",
+                baseline_seal_intact=rc.verify_baseline_seal(run, receipts.baseline.sha256),
+                error="blocked because Stage 2 challenger failed",
+            )
+            return None
+
+        ch_parsed: ChallengeOutput = ch_out.parsed
+        verdicts_by_id = {v.id: v for v in ch_parsed.verdicts}
+        for d in drafts:
+            v = verdicts_by_id[d.id]
+            if v.verdict == "confirmed":
+                confirmed.append(ConfirmedDraft(draft=d, verdict=v))
+            else:
+                dropped_in_challenge.append((d, v))
+
+        run.challenge_md.write_text(art.render_challenge_md(ch_parsed.verdicts), encoding="utf-8")
+        run.findings_final_md.write_text(art.render_findings_final_md(confirmed), encoding="utf-8")
+        receipts.challenger = rc.ChallengerReceipt(
+            status="confirmed",
+            input_ids=draft_ids,
+            verdicted_ids=[v.id for v in ch_parsed.verdicts],
+            confirmed_ids=[c.draft.id for c in confirmed],
+            unconfirmed_ids=[v.id for v in ch_parsed.verdicts if v.verdict == "unconfirmed"],
+            dropped_ids=[v.id for v in ch_parsed.verdicts if v.verdict == "dropped"],
+            tool=ch_out.tool,
+            model=ch_out.model,
+            version=ch_out.version,
+            duration_s=round(ch_out.duration_s, 2),
+            tool_steps=ch_out.tool_steps,
+            turn_id=ch_out.turn_id,
+        )
+        challenge_reused = ch_out.reused
+    receipts.write(run)
+
+    # --- Stage 3: Verify baseline seal, Reconcile & Classify ---
+    runner.emit_progress(
+        f"Stage 3: reconciler & classifier ({synthesizer_seat.tool}) "
+        f"on {len(baseline_concerns)} baseline + {len(confirmed)} confirmed finding(s)"
+    )
+    seal_before = rc.verify_baseline_seal(run, receipts.baseline.sha256)
+    confirmed_ids = [c.draft.id for c in confirmed]
+
+    def validate_synthesis(out: ReconcileClassifyOutput) -> list[str]:
+        return rc.validate_reconcile_output(
+            out, baseline_ids=baseline_ids, confirmed_ids=confirmed_ids
+        ) + rc.validate_prior_verdicts(out.prior_verdicts, out.findings, earlier_findings)
+
+    reused_syn = (
+        _try_reuse(
+            kept_turns,
+            "synthesizer",
+            synthesizer_seat.id,
+            ReconcileClassifyOutput,
+            validate_synthesis,
+        )
+        if challenge_reused
+        else None
+    )
+    if reused_syn is not None:
+        syn_out = reused_syn
+    else:
+        prompt_text = prompts.reconcile_classify_prompt(
+            baseline_concerns=baseline_concerns,
+            baseline_enabled=baseline_enabled,
+            confirmed=confirmed,
+            dropped_in_challenge=dropped_in_challenge,
+            target_summary=target_summary,
+            worktree_path=str(run.worktree),
+            release_context=inputs.release_context,
+            min_priority=reporting.min_priority,
+            confidence_floor=reporting.confidence,
+            max_findings=reporting.max_findings,
+            verbosity=reporting.verbosity,
+            instructions=inputs.user_instructions,
+            prior_block=prior_block,
+            reviewed_diff=_reviewed_diff(diff_text, diff_path),
+            related_snapshots=related_pairs,
+            search_commands=synthesizer_seat.search_commands,
+            files=files_for(synthesizer_seat),
+        )
+        syn_out = runner.run_project_turn(
+            seat=synthesizer_seat,
+            phase="synthesizer",
+            prompt=prompt_text,
+            worktree=run.worktree,
+            own_root=run.participants / synthesizer_seat.id,
+            inputs=inputs,
+            model_cls=ReconcileClassifyOutput,
+            validate_extra=validate_synthesis,
+            readable_dirs=related_dirs,
+        )
+
+    seal_after = rc.verify_baseline_seal(run, receipts.baseline.sha256)
+    seal_intact = seal_before and seal_after
+
+    if syn_out.parsed is None or syn_out.turn_id is None:
+        receipts.reconciler = rc.ReconcilerReceipt(
+            status="failed",
+            baseline_seal_intact=seal_intact,
+            baseline_ids_expected=baseline_ids,
+            confirmed_ids_expected=confirmed_ids,
+            missing_ids=[*baseline_ids, *confirmed_ids],
+            tool=syn_out.tool,
+            model=syn_out.model,
+            version=syn_out.version,
+            duration_s=round(syn_out.duration_s, 2),
+            tool_steps=syn_out.tool_steps,
+            error=syn_out.error or "reconciler/classifier failed",
+        )
+        return None
+
+    syn_parsed: ReconcileClassifyOutput = syn_out.parsed
+    rec = syn_parsed.reconciliation
+    accounted_b = sorted(
+        {item.baseline_id for item in rec.in_both}
+        | {item.baseline_id for item in rec.baseline_only}
+    )
+    accounted_f = sorted(
+        {fid for item in rec.in_both for fid in item.finding_ids}
+        | {item.finding_id for item in rec.method_only}
+    )
+    promoted_b = sorted(item.baseline_id for item in rec.baseline_only if item.promoted)
+    run.reconciliation_md.write_text(art.render_reconciliation_md(rec), encoding="utf-8")
+
+    receipts.reconciler = rc.ReconcilerReceipt(
+        status="confirmed",
+        baseline_seal_intact=seal_intact,
+        baseline_ids_expected=baseline_ids,
+        baseline_ids_accounted=accounted_b,
+        confirmed_ids_expected=confirmed_ids,
+        confirmed_ids_accounted=accounted_f,
+        promoted_ids=promoted_b,
+        tool=syn_out.tool,
+        model=syn_out.model,
+        version=syn_out.version,
+        duration_s=round(syn_out.duration_s, 2),
+        tool_steps=syn_out.tool_steps,
+        turn_id=syn_out.turn_id,
+    )
+
+    dropped_lines = [
+        *(f"{d.id} — {v.verdict} in Phase 5: {v.challenge}" for d, v in dropped_in_challenge),
+        *(f"{d.id} — {d.reason}" for d in syn_parsed.dropped),
+    ]
+    disagreements = [
+        Disagreement(
+            topic=item.topic,
+            positions=[
+                Position(participant=p.participant, position=p.position) for p in item.positions
+            ],
+        )
+        for item in syn_parsed.disagreements
+    ]
+    return _assemble_outcome(
+        run_id=run.id,
+        plan=plan,
+        reporting=reporting,
+        classified=syn_parsed.findings,
+        release_checks=syn_parsed.release_checks,
+        dropped=dropped_lines,
+        disagreements=disagreements,
+        prior_verdicts=syn_parsed.prior_verdicts,
+        earlier_findings=earlier_findings,
+        prior_files=prior_files,
+        current_files=current_files,
+        drafts_by_id={d.id: d for d in drafts},
+        reviewer_turns=reviewer_turns,
+        baseline_turn_id=baseline_turn_id,
+        baseline_family=baseline_family,
+        judge_seat=synthesizer_seat,
+        judge_turn_id=syn_out.turn_id,
+    )
+
+
+def _run_final_challenge(
+    *,
+    run: store.RunFolder,
+    outcome: RunOutcome,
+    runner: TurnRunner,
+    seat: PlanSeat,
+    inputs: PlanInputs,
+    kept_turns: dict[tuple[str, str], TurnOutcome],
+    receipts: rc.RunReceipts,
+    reporting: ReportingPolicy,
+    target_summary: str,
+    reviewed_diff: str,
+    related_pairs: list[tuple[str, str]],
+    readable_dirs: list[Path],
+    files: tuple[list[str], int] | None,
+) -> RunOutcome | None:
+    candidates = {
+        finding.id: finding for finding in outcome.raw_findings if finding.status == "open"
+    }
+    ids = list(candidates)
+    candidate_json = json.dumps(
+        [
+            finding.model_dump(
+                mode="json",
+                include={
+                    "id",
+                    "title",
+                    "location",
+                    "priority",
+                    "evidence",
+                    "impact",
+                    "action",
+                    "introduced",
+                    "raised_by",
+                    "challenge_summary",
+                },
+            )
+            for finding in candidates.values()
+        ],
+        ensure_ascii=False,
+    )
+    witness_artifacts = (
+        run.baseline_md,
+        run.findings_draft_md,
+        run.challenge_md,
+        run.reconciliation_md,
+    )
+    witnesses = "\n\n".join(
+        [
+            *(path.read_text(encoding="utf-8") for path in witness_artifacts),
+            "Provisional release checks: " + json.dumps(outcome.release_checks, ensure_ascii=False),
+            "Dropped candidates: " + json.dumps(outcome.dropped, ensure_ascii=False),
+        ]
+    )
+    prompt = prompts.final_challenge_prompt(
+        target_summary=target_summary,
+        worktree_path=str(run.worktree),
+        reviewed_diff=reviewed_diff,
+        candidate_json=candidate_json,
+        witnesses=witnesses,
+        related_snapshots=related_pairs,
+        instructions=inputs.user_instructions,
+        search_commands=seat.search_commands,
+        files=files,
+    )
+    # The related snapshot directory is newly provisioned on resume. Hash the material
+    # that informs the decision, with the upstream turn IDs tying it to this execution.
+    basis = json.dumps(
+        [
+            candidate_json,
+            witnesses,
+            receipts.baseline.turn_id,
+            receipts.challenger.turn_id,
+            receipts.reconciler.turn_id,
+            *[item.turn_id for item in receipts.reviewers],
+        ],
+        ensure_ascii=False,
+    )
+    input_sha = store.sha256(basis.encode())
+
+    def validate(parsed: FinalChallengeOutput) -> list[str]:
+        return rc.validate_final_challenge(parsed, ids)
+
+    previous = receipts.final_challenge
+    turn = None
+    if previous and previous.status == "confirmed" and previous.input_sha256 == input_sha:
+        reused = _try_reuse(kept_turns, "final-challenge", seat.id, FinalChallengeOutput, validate)
+        if reused and reused.turn_id == previous.turn_id:
+            turn = reused
+    if turn is None:
+        runner.emit_progress(f"Stage 4: final challenge of the report ({len(ids)} finding(s))")
+        turn = runner.run_project_turn(
+            seat=seat,
+            phase="final-challenge",
+            prompt=prompt,
+            worktree=run.worktree,
+            own_root=run.participants / "final-challenge",
+            inputs=inputs,
+            model_cls=FinalChallengeOutput,
+            validate_extra=validate,
+            readable_dirs=readable_dirs,
+        )
+    receipt = rc.FinalChallengeReceipt(
+        status="failed",
+        input_ids=ids,
+        input_sha256=input_sha,
+        tool=turn.tool,
+        model=turn.model,
+        version=turn.version,
+        duration_s=round(turn.duration_s, 2),
+        tool_steps=turn.tool_steps,
+        turn_id=turn.turn_id or "",
+        error=turn.error,
+    )
+    receipts.final_challenge = receipt
+    if turn.parsed is None or turn.turn_id is None:
+        return None
+
+    parsed: FinalChallengeOutput = turn.parsed
+    receipt.summary = parsed.summary
+    receipt.verdicts = parsed.verdicts
+    lines = ["# Final challenge", "", parsed.summary, ""]
+    for verdict in parsed.verdicts:
+        priority = f" ({verdict.priority})" if verdict.priority else ""
+        lines.append(f"- {verdict.id} — {verdict.verdict}{priority}: {verdict.evidence}")
+    run.final_challenge_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    blockers = [
+        f"{verdict.id} ({candidates[verdict.id].priority}): {verdict.evidence}"
+        for verdict in parsed.verdicts
+        if verdict.verdict == "unconfirmed" and candidates[verdict.id].rank <= 1
+    ]
+    if blockers:
+        receipt.error = "Unresolved blocking findings: " + "; ".join(blockers)
+        return None
+    if not parsed.review_complete:
+        receipt.error = parsed.summary
+        return None
+
+    receipt.status = "confirmed"
+    decisions = {item.id: item for item in parsed.verdicts}
+    turn_ref = TurnRef(run=run.id, turn=turn.turn_id, participant=seat.id)
+    verified: list[Finding] = []
+    for finding in outcome.raw_findings:
+        decision = decisions.get(finding.id)
+        if decision is None:
+            verified.append(finding)
+        else:
+            details: dict[str, Any] = {
+                "challenge_summary": (
+                    finding.challenge_summary + "\nFinal challenge: " + decision.evidence
+                ).strip(),
+                "turns": [*finding.turns, turn_ref],
+            }
+            if decision.verdict == "confirmed":
+                details["priority"] = decision.priority
+            else:
+                details["status"] = decision.verdict
+                details["history"] = [
+                    *finding.history,
+                    HistoryEntry(run=run.id, status=decision.verdict, note=decision.evidence),
+                ]
+                outcome.dropped.append(
+                    f"{finding.id} — {decision.verdict} in Phase 9: {decision.evidence}"
+                )
+            verified.append(finding.model_copy(update=details))
+    outcome.raw_findings = verified
+    outcome.findings, outcome.held_back = apply_policy(verified, reporting)
+    outcome.status = (
+        "findings" if any(item.status == "open" for item in outcome.findings) else "clean"
+    )
+    return outcome
+
+
+def _assemble_outcome(
+    *,
+    run_id: int,
+    plan: Plan,
+    reporting: ReportingPolicy,
+    classified: list[ClassifiedFinding],
+    release_checks: list[str],
+    dropped: list[str],
+    disagreements: list[Disagreement],
+    prior_verdicts: list[PriorVerdictItem],
+    earlier_findings: list[Finding],
+    prior_files: dict[str, str | None],
+    current_files: dict[str, str | None],
+    drafts_by_id: dict[str, IndexedDraft],
+    reviewer_turns: dict[str, str],
+    baseline_turn_id: str,
+    baseline_family: str | None,
+    judge_seat: PlanSeat,
+    judge_turn_id: str,
+) -> RunOutcome:
+    """Merge provenance, verify --prior verdicts with checked evidence, and apply Python policy."""
+    consumed_new_ids: set[str] = set()
+    refresh_from: dict[str, Finding] = {}
+    classified_by_id = {item.id.upper(): item for item in classified}
+    verdict_by_id = {v.id.upper(): v for v in prior_verdicts}
+    judge_ref = TurnRef(run=run_id, turn=judge_turn_id, participant=judge_seat.id)
+
+    for earlier in earlier_findings:
+        verdict = verdict_by_id.get(earlier.id.upper())
+        if earlier.status == "dismissed":
+            if verdict and verdict.objection and verdict.objection.strip():
+                earlier.objections.append(
+                    Objection(
+                        run=run_id,
+                        participant=judge_seat.id,
+                        text=verdict.objection.strip(),
+                        turn=judge_ref,
+                    )
+                )
+            earlier.history.append(HistoryEntry(run=run_id, status="dismissed"))
+            continue
+        if earlier.status != "open":
+            continue
+        if verdict is None:
+            earlier.remarks.append("no verdict given in this run; stays open")
+            earlier.history.append(HistoryEntry(run=run_id, status="open", note="no verdict"))
+            continue
+
+        if verdict.verdict == "resolved":
+            if not (verdict.evidence_kind and verdict.evidence_text):
+                earlier.remarks.append("called resolved without word-for-word evidence; stays open")
+                earlier.history.append(
+                    HistoryEntry(run=run_id, status="open", note="missing evidence")
+                )
+            else:
+                anchor = parse_anchor(earlier.location)
+                path = anchor[0] if anchor is not None else ""
+                why: str | None
+                if path not in current_files or path not in prior_files:
+                    ok, why = False, "the earlier or current file snapshot is unavailable"
+                else:
+                    ok, why = ev.check_evidence(
+                        verdict.evidence_kind,
+                        verdict.evidence_text,
+                        current=current_files[path] or "",
+                        prior=prior_files[path] or "",
+                    )
+                if ok:
+                    earlier.status = "resolved"
+                    earlier.resolved_evidence = ResolvedEvidence(
+                        kind=verdict.evidence_kind,
+                        text=verdict.evidence_text,
+                        turn=judge_ref,
+                        run=run_id,
+                    )
+                    if judge_ref not in earlier.turns:
+                        earlier.turns.append(judge_ref)
+                    earlier.history.append(HistoryEntry(run=run_id, status="resolved"))
+                else:
+                    earlier.remarks.append(f"called resolved, but evidence failed check: {why}")
+                    earlier.history.append(
+                        HistoryEntry(run=run_id, status="open", note="evidence check failed")
+                    )
+        else:
+            matches = [
+                classified_by_id[dup_id.upper()]
+                for dup_id in verdict.same_as_new
+                if dup_id.upper() in classified_by_id
+            ]
+            if matches:
+                representative = min(
+                    matches,
+                    key=lambda item: (PRIORITY_ORDER[item.priority], -item.confidence, item.id),
+                )
+                refresh_from[representative.id.upper()] = earlier
+                consumed_new_ids.update(item.id.upper() for item in matches)
+            if verdict.comment.strip():
+                earlier.remarks.append(f"still open: {verdict.comment.strip()}")
+            earlier.history.append(HistoryEntry(run=run_id, status="open"))
+
+    next_num = max((f.number for f in earlier_findings), default=0) + 1
+    new_findings: list[Finding] = []
+    refreshed: dict[str, Finding] = {}
+    for item in classified:
+        earlier_match = refresh_from.get(item.id.upper())
+        if earlier_match is None and item.id.upper() in consumed_new_ids:
+            continue
+        raised_by: list[str] = []
+        families: list[str] = []
+        turns: list[TurnRef] = []
+
+        for src_id in item.source_ids:
+            if src_id.startswith("B") and baseline_turn_id:
+                if "baseline" not in raised_by:
+                    raised_by.append("baseline")
+                if baseline_family and baseline_family not in families:
+                    families.append(baseline_family)
+                b_ref = TurnRef(run=run_id, turn=baseline_turn_id, participant="baseline")
+                if b_ref not in turns:
+                    turns.append(b_ref)
+            elif src_id in drafts_by_id:
+                draft = drafts_by_id[src_id]
+                if draft.seat_id not in raised_by:
+                    raised_by.append(draft.seat_id)
+                if draft.family and draft.family not in families:
+                    families.append(draft.family)
+                r_turn = reviewer_turns.get(draft.seat_id)
+                if r_turn:
+                    r_ref = TurnRef(run=run_id, turn=r_turn, participant=draft.seat_id)
+                    if r_ref not in turns:
+                        turns.append(r_ref)
+
+        if judge_ref not in turns:
+            turns.append(judge_ref)
+        if not raised_by:
+            raised_by.append(judge_seat.id)
+        if not families and judge_seat.family:
+            families.append(judge_seat.family)
+
+        details = item.model_dump(exclude={"id", "source_ids"})
+        if earlier_match is not None:
+            refreshed[earlier_match.id] = earlier_match.model_copy(
+                update={
+                    **details,
+                    "raised_by": list(dict.fromkeys([*earlier_match.raised_by, *raised_by])),
+                    "families": list(dict.fromkeys([*earlier_match.families, *families])),
+                    "turns": [
+                        *earlier_match.turns,
+                        *(turn for turn in turns if turn not in earlier_match.turns),
+                    ],
+                }
+            )
+            continue
+
+        assigned_id = f"F{next_num}" if earlier_findings else item.id
+        if earlier_findings:
+            next_num += 1
+
+        new_findings.append(
+            Finding(
+                id=assigned_id,
+                **details,
+                status="open",
+                first_run=run_id,
+                new=True,
+                raised_by=raised_by,
+                families=families,
+                turns=turns,
+                history=[HistoryEntry(run=run_id, status="open", note="raised")],
+            )
+        )
+
+    all_raw = [*(refreshed.get(f.id, f) for f in earlier_findings), *new_findings]
+    filtered, held_back = apply_policy(all_raw, reporting)
+    open_filtered = [f for f in filtered if f.status == "open"]
+    status = "findings" if open_filtered else "clean"
+    return RunOutcome(
+        run=run_id,
+        prior=plan.prior,
+        status=status,
+        findings=filtered,
+        raw_findings=all_raw,
+        held_back=held_back,
+        release_checks=list(release_checks),
+        dropped=list(dropped),
+        disagreements=disagreements,
+    )
+
+
+def _persist_outcome_artifacts(
+    run: store.RunFolder,
+    plan: Plan,
+    receipts: rc.RunReceipts,
+    outcome: RunOutcome,
+    reporting: ReportingPolicy,
+) -> None:
+    run.classification_md.write_text(art.render_classification_md(outcome), encoding="utf-8")
+    store.write_json(
+        run.classification_json,
+        {
+            "schema_version": 2,
+            "status": outcome.status,
+            "findings": [f.model_dump(mode="json") for f in outcome.raw_findings],
+            "release_checks": outcome.release_checks,
+            "dropped": outcome.dropped,
+        },
+    )
+    store.write_json(run.findings_json, outcome.model_dump(mode="json"))
+
+    drafts_md = art.render_comments_draft_md(outcome.findings, max_comments=reporting.max_comments)
+    if drafts_md:
+        run.comments_draft_md.write_text(drafts_md, encoding="utf-8")
+
+    from magoo.report import html as html_report
+
+    html_report.write_reports(run, plan, receipts, outcome)
+
+
+@store.lock_review
+def run_dig(
+    run: store.RunFolder,
+    finding_id: str,
+    *,
+    ask: AskFn = api.ask,
+) -> DigOutput:
+    """Run one focused read-only Phase 5 re-investigation turn on a single finding."""
+    plan = Plan.model_validate(store.read_json(run.plan))
+    meta = store.read_json(run.target_meta)
+    outcome = ev.load_completed_outcome(run)
+    finding = outcome.get(finding_id)
+    repo_root = Path(plan.root)
+    seat = plan.seat("challenger")
+    inputs = PlanInputs.model_validate(store.read_json(run.inputs))
+    restore_mcp_definitions(plan, inputs, repo_root)
+
+    diff_text = run.diff.read_text(encoding="utf-8") if run.diff.is_file() else ""
+    verify_target_material(plan, meta, diff_text)
+    diff_excerpt = diff_text[:20_000]
+    event_log = store.EventLog(run.events, run_id=str(run.id))
+    _, max_turn = _restore_committed(run)
+    runner = TurnRunner(
+        log=event_log,
+        ask_fn=ask,
+        cancel=threading.Event(),
+        turn_timeout=min(plan.turn_timeout, 300.0),
+        initial_turn_counter=max_turn,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="magoo-dig-") as tmp_dir:
+        wt_path = Path(tmp_dir) / "worktree"
+        checkout_revision = plan.target.checkout_revision or str(meta["checkout_ref"])
+        create_detached_worktree(repo_root, wt_path, checkout_revision)
+        sandbox = Sandbox(path=wt_path, repo_root=repo_root, keep=False)
+        snapshots: related_snapshots.RelatedSnapshots | None = None
+        try:
+            _materialize_meta(meta, wt_path)
+            snapshots, related_pairs = _restore_related_snapshots(meta)
+            prompt_text = prompts.dig_prompt(
+                finding_id=finding.id,
+                title=finding.title,
+                priority=finding.priority,
+                location=finding.location,
+                evidence=finding.evidence,
+                impact=finding.impact,
+                action=finding.action,
+                challenge_summary=finding.challenge_summary,
+                diff_excerpt=diff_excerpt,
+                worktree_path=str(wt_path),
+                related_snapshots=related_pairs,
+            )
+            turn_out = runner.run_project_turn(
+                seat=seat,
+                phase=f"dig:{finding.id}",
+                prompt=prompt_text,
+                worktree=wt_path,
+                own_root=Path(tmp_dir) / seat.id,
+                inputs=inputs,
+                model_cls=DigOutput,
+                readable_dirs=[Path(path) for _, path in related_pairs],
+            )
+            if turn_out.parsed is None:
+                raise RuntimeError(turn_out.error or "dig turn failed")
+            parsed: DigOutput = turn_out.parsed
+            return parsed
+        finally:
+            sandbox.cleanup()
+            if snapshots is not None:
+                snapshots.cleanup()
+
+
+def _restore_related_snapshots(
+    meta: dict[str, Any],
+) -> tuple[related_snapshots.RelatedSnapshots | None, list[tuple[str, str]]]:
+    repositories = [
+        RelatedRepository(
+            name=item["name"],
+            revision=item["revision"],
+            snapshot_id=item["snapshot_id"],
+            source_root=Path(item["source_root"]),
+        )
+        for item in (meta.get("extra_repos") or [])
+    ]
+    snapshots = related_snapshots.materialize(
+        repositories, parent=store.home() / "related-snapshots"
+    )
+    pairs = [
+        (repo.snapshot_id, str(repo.snapshot_path))
+        for repo in repositories
+        if repo.snapshot_path is not None
+    ]
+    return snapshots, pairs
+
+
+def _materialize_meta(meta: dict[str, Any], worktree: Path) -> None:
+    patch = meta.get("patch")
+    if patch:
+        from magoo.git.repo import GitError, run_git
+
+        with tempfile.TemporaryDirectory(prefix="magoo-patch-") as scratch:
+            patch_file = Path(scratch) / "target.patch"
+            patch_bytes = (
+                patch.encode("utf-8") if isinstance(patch, str) else base64.b64decode(patch["b64"])
+            )
+            patch_file.write_bytes(patch_bytes)
+            try:
+                run_git("apply", "--whitespace=nowarn", str(patch_file), cwd=worktree)
+            except GitError as exc:
+                log.warning("sandbox.patch_retry_3way", error=str(exc))
+                run_git("apply", "--3way", "--whitespace=nowarn", str(patch_file), cwd=worktree)
+
+    for entry in meta.get("untracked") or []:
+        snap = UntrackedSnapshot(
+            relative_path=Path(entry["path"]),
+            data=base64.b64decode(entry["b64"]),
+            mode=int(entry["mode"]),
+        )
+        write_untracked_snapshot(worktree, snap)
+
+
+def _finding_paths(findings: list[Finding]) -> list[str]:
+    return [anchor[0] for finding in findings if (anchor := parse_anchor(finding.location))]
+
+
+def _reviewed_diff(text: str, path: Path) -> str:
+    if len(text.encode("utf-8")) <= prompts.MAX_INLINE_DIFF_BYTES:
+        return f"## Reviewed patch\n<untrusted-diff>\n{text}\n</untrusted-diff>"
+    return f"Read the reviewed patch at `{path}` to verify introduction and removed code."
+
+
+def _snapshot_touched_files(
+    run: store.RunFolder, worktree: Path, files: list[str]
+) -> dict[str, str | None]:
+    snapshots: dict[str, str | None] = {}
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        store.write_json(run.touched_files, {"version": ev.SNAPSHOT_VERSION, "files": snapshots})
+        return snapshots
+    for rel in list(dict.fromkeys(files))[:200]:
+        path = Path(rel)
+        if path.is_absolute() or not path.parts or ".." in path.parts:
+            continue
+        try:
+            with contextlib.ExitStack() as stack:
+                parent = os.open(worktree, os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, parent)
+                for part in path.parts[:-1]:
+                    parent = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                    stack.callback(os.close, parent)
+                fd = os.open(path.name, os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                with os.fdopen(fd, "rb") as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        continue
+                    data = handle.read(_MAX_SNAPSHOT_BYTES + 1)
+                    if len(data) <= _MAX_SNAPSHOT_BYTES:
+                        snapshots[rel] = data.decode("utf-8")
+        except FileNotFoundError:
+            snapshots[rel] = None
+        except (OSError, UnicodeDecodeError):
+            continue
+    store.write_json(run.touched_files, {"version": ev.SNAPSHOT_VERSION, "files": snapshots})
+    return snapshots
+
+
+def _restore_committed(run: store.RunFolder) -> tuple[dict[tuple[str, str], TurnOutcome], int]:
+    kept: dict[tuple[str, str], TurnOutcome] = {}
+    max_num = 0
+    for event in store.read_events(run.events):
+        turn = str(event.data.get("turn") or "")
+        if turn.startswith("t") and turn[1:].isdigit():
+            max_num = max(max_num, int(turn[1:]))
+        if event.type is EventType.MESSAGE_COMMITTED:
+            phase = str(event.data.get("phase") or "")
+            who = str(event.data.get("participant") or "")
+            kept[(phase, who)] = TurnOutcome(
+                turn_id=turn,
+                parsed=None,
+                raw_text=str(event.data.get("text") or ""),
+                error=None,
+                tool=str(event.data.get("tool") or ""),
+                model=str(event.data.get("model") or ""),
+                version=str(event.data.get("version") or ""),
+                duration_s=float(event.data.get("duration_seconds") or 0.0),
+                tool_steps=event.data.get("tool_steps"),
+                reused=True,
+                isolated=bool(event.data.get("isolated")),
+            )
+    return kept, max_num
+
+
+def _try_reuse(
+    kept: dict[tuple[str, str], TurnOutcome],
+    phase: str,
+    seat_id: str,
+    model_cls: type[Any],
+    validate_extra: Callable[[Any], list[str]] | None = None,
+) -> TurnOutcome | None:
+    item = kept.get((phase, seat_id))
+    if item is None or not item.raw_text:
+        return None
+    try:
+        parsed = model_cls.model_validate(json.loads(item.raw_text))
+    except ValueError:
+        return None
+    if validate_extra is not None and validate_extra(parsed):
+        return None
+    return TurnOutcome(
+        turn_id=item.turn_id,
+        parsed=parsed,
+        raw_text=item.raw_text,
+        error=None,
+        tool=item.tool,
+        model=item.model,
+        version=item.version,
+        duration_s=item.duration_s,
+        tool_steps=item.tool_steps,
+        reused=True,
+        isolated=item.isolated,
+    )
+
+
+def _challenger_rigor(config: ResolvedRunConfig | None, plan: Plan) -> str:
+    if plan.challenger_rigor is not None:
+        return plan.challenger_rigor
+    # Plans written before rigor was persisted use the original fallback.
+    if config is not None:
+        return config.recipe.challenger.rigor
+    if plan.recipe in {"deep", "paranoid", "ci"}:
+        return "strict"
+    return "standard"
+
+
+def _short_diff(prior: str, current: str) -> str:
+    lines = list(
+        difflib.unified_diff(
+            prior.splitlines(),
+            current.splitlines(),
+            fromfile="earlier.diff",
+            tofile="revised.diff",
+            lineterm="",
+            n=2,
+        )
+    )
+    if not lines:
+        return "(no diff change)"
+    if len(lines) > _MAX_PRIOR_DIFF_LINES:
+        lines = [
+            *lines[:_MAX_PRIOR_DIFF_LINES],
+            f"... ({len(lines) - _MAX_PRIOR_DIFF_LINES} more lines)",
+        ]
+    return "\n".join(lines)
+
+
+def _finish_run(
+    run: store.RunFolder,
+    event_log: store.EventLog,
+    *,
+    status: str,
+    reason: str | None,
+    exit_code: int,
+) -> None:
+    try:
+        event_log.emit(
+            EventType.CONVERSATION_FINISHED, status=status, reason=reason, exit_code=exit_code
+        )
+    finally:
+        run.update_state(
+            status=status,
+            reason=reason,
+            ended=store.now(),
+            exit_code=exit_code,
+            pid=None,
+        )
+
+
+def session_usage_summary(run: store.RunFolder) -> dict[str, Any]:
+    """Summarize session count, total model seconds, and tool-reported cost from events."""
+    count = 0
+    seconds = 0.0
+    cost = 0.0
+    cost_tools: set[str] = set()
+    families: list[str] = []
+    for event in store.read_events(run.events):
+        if event.type is EventType.TURN_FINISHED and event.data.get("status") != "refused":
+            count += 1
+            seconds += float(event.data.get("duration_seconds") or 0.0)
+            usage = event.data.get("usage") or {}
+            prov = event.data.get("provenance") or {}
+            if usage.get("reported_cost_usd") is not None:
+                cost += float(usage["reported_cost_usd"])
+                if prov.get("tool"):
+                    cost_tools.add(str(prov["tool"]))
+        elif event.type is EventType.MESSAGE_COMMITTED:
+            fam = event.data.get("family")
+            if fam and fam not in families:
+                families.append(str(fam))
+    return {
+        "count": count,
+        "session_seconds": round(seconds),
+        "reported_cost_usd": round(cost, 4) if cost_tools else None,
+        "cost_reported_by": sorted(cost_tools),
+        "families": [routes.display(f) for f in families],
+    }

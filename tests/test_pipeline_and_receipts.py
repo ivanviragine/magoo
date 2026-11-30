@@ -1,0 +1,968 @@
+"""End-to-end pipeline & receipt tests using a fake ``crossby.api.ask`` (zero live models)."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from crossby import api
+from crossby.api import (
+    AskRequest,
+    AskResult,
+    AskStatus,
+    CliProvenance,
+    EventType,
+    JsonOutput,
+    Restriction,
+    RestrictionChannel,
+    RestrictionState,
+    TextOutput,
+    UsageReport,
+)
+
+from magoo import store
+from magoo.cli.review import _as_json
+from magoo.engine import pipeline
+from magoo.engine.plan import build_plan
+from magoo.findings.evidence import (
+    FindingError,
+    add_note,
+    dismiss_finding,
+    load_completed_outcome,
+    load_outcome,
+)
+from magoo.findings.policy import EXIT_CLEAN, EXIT_GATE_FAILED, EXIT_HARNESS_ERROR, EXIT_P1
+from magoo.git.repo import GitError
+from magoo.method.lenses import LENSES
+from magoo.recipes.loader import resolve_run_config
+from magoo.targets import branch as branch_target
+from magoo.targets import local as local_target
+
+
+def _preflight(request: AskRequest, **_kwargs: object) -> api.PreflightReport:
+    return api.PreflightReport(
+        provenance=CliProvenance(tool=request.backend.tool, installed_version="1.0.0"),
+        restrictions=(
+            Restriction(channel=RestrictionChannel.FILE_EDITS, state=RestrictionState.ENFORCED),
+            Restriction(channel=RestrictionChannel.SHELL_WRITES, state=RestrictionState.ENFORCED),
+        ),
+        unmet=(),
+    )
+
+
+def _ok_result(
+    request: AskRequest,
+    payload: dict[str, Any],
+    *,
+    as_json_output: bool = True,
+    tool_steps: int = 3,
+) -> AskResult:
+    output = JsonOutput(value=payload) if as_json_output else TextOutput(text=json.dumps(payload))
+    return AskResult(
+        status=AskStatus.SUCCEEDED,
+        output=output,
+        duration_seconds=1.2,
+        usage=UsageReport(tool_steps=tool_steps, reported_cost_usd=0.05, source="test"),
+        provenance=CliProvenance(
+            tool=request.backend.tool,
+            installed_version="1.0.0",
+            observed_model=request.backend.model or f"{request.backend.tool.value}-default",
+        ),
+        delivery="prompt",
+        restrictions=tuple(
+            Restriction(channel=channel, state=RestrictionState.ENFORCED)
+            for channel in request.require_blocked
+        ),
+    )
+
+
+def _final_challenge_payload(prompt: str) -> dict[str, Any]:
+    block = prompt.split("<untrusted-proposed-findings>\n", 1)[1]
+    candidates = json.loads(block.split("\n</untrusted-proposed-findings>", 1)[0])
+    return {
+        "verdicts": [
+            {
+                "id": item["id"],
+                "verdict": "confirmed",
+                "evidence": f"Rechecked the triggering path at {item['location']}.",
+                "priority": item["priority"],
+            }
+            for item in candidates
+        ],
+        "review_complete": True,
+        "summary": "Checked the final report against both witnesses.",
+    }
+
+
+def _baseline_payload() -> dict[str, Any]:
+    return {
+        "concerns": [
+            {
+                "id": "B1",
+                "summary": "Zero division in div()",
+                "location": "app.py:6",
+                "details": "div(a, b) divides by b without checking b == 0.",
+            }
+        ],
+        "no_concerns_reason": None,
+    }
+
+
+def _reviewer_payload(lenses: list[str], *, with_finding: bool = True) -> dict[str, Any]:
+    return {
+        "comprehension": {
+            "purpose": "Adds div() helper and util.noop().",
+            "files": [{"path": "app.py", "role": "Adds division helper."}],
+            "flow": "div(a, b) directly returns a / b.",
+        },
+        "lens_notes": [{"lens": slug, "notes": f"Checked {slug} in app.py."} for slug in lenses],
+        "findings": (
+            [
+                {
+                    "title": "Division by zero in div()",
+                    "lens": lenses[0],
+                    "location": "app.py:6",
+                    "evidence": "div(a, 0) raises ZeroDivisionError.",
+                    "quote": "return a / b",
+                    "why": "No guard on b == 0.",
+                }
+            ]
+            if with_finding
+            else []
+        ),
+    }
+
+
+def _challenge_payload(ids: list[str]) -> dict[str, Any]:
+    return {
+        "verdicts": [
+            {
+                "id": fid,
+                "verdict": "confirmed",
+                "challenge": "Checked callers; b can be 0.",
+                "plausibility": "Public helper accepts arbitrary numbers.",
+                "dominance": "Standalone failure.",
+                "specificity": "Introduced by this branch.",
+                "evidence": "app.py:6 executes a / b unconditionally.",
+            }
+            for fid in ids
+        ]
+    }
+
+
+def _reconcile_payload(
+    *,
+    finding_ids: list[str],
+    baseline_id: str | None = "B1",
+    prior_verdicts: list[dict[str, Any]] | None = None,
+    include_finding: bool = True,
+) -> dict[str, Any]:
+    in_both = (
+        [{"baseline_id": baseline_id, "finding_ids": finding_ids, "note": "Same zero-div bug."}]
+        if baseline_id and finding_ids
+        else []
+    )
+    baseline_only = (
+        [
+            {
+                "baseline_id": baseline_id,
+                "promoted": False,
+                "investigation": "Checked code.",
+                "reason": "Already fixed.",
+            }
+        ]
+        if baseline_id and not finding_ids
+        else []
+    )
+    findings = (
+        [
+            {
+                "id": "F1",
+                "source_ids": ([baseline_id, *finding_ids] if baseline_id else finding_ids),
+                "title": "Division by zero in div()",
+                "priority": "P1",
+                "severity": "Major",
+                "introduced": "introduced",
+                "confidence": 92,
+                "location": "app.py:6",
+                "side": "RIGHT",
+                "quote": "return a / b",
+                "evidence": "div(1, 0) raises ZeroDivisionError at app.py:6.",
+                "impact": "Crashes callers passing zero denominator.",
+                "action": "Raise ValueError or guard b == 0.",
+                "suggestion": (
+                    "    if b == 0:\n"
+                    "        raise ValueError('b must be non-zero')\n"
+                    "    return a / b"
+                ),
+                "challenge_summary": "Verified no upstream guard exists.",
+            }
+        ]
+        if include_finding and finding_ids
+        else []
+    )
+    return {
+        "reconciliation": {
+            "in_both": in_both,
+            "baseline_only": baseline_only,
+            "method_only": [],
+        },
+        "status": "findings" if findings else "clean",
+        "findings": findings,
+        "release_checks": [],
+        "dropped": [],
+        "disagreements": [],
+        "prior_verdicts": prior_verdicts or [],
+    }
+
+
+def test_standard_pipeline_enforces_isolated_baseline_and_verifies_receipts(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    run_folder = pipeline.prepare_run(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        plan=plan,
+        inputs=inputs,
+    )
+
+    seen_baseline_workspace: list[Path] = []
+
+    def fake_ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "Final Challenge (Phase 9)" in p:
+            return _ok_result(request, _final_challenge_payload(p))
+        if "blind baseline code review" in p:
+            seen_baseline_workspace.append(request.workspace.path)
+            assert request.readable_dirs == ()
+            assert RestrictionChannel.READS_OUTSIDE_WORKSPACE in request.require_blocked
+            assert not (request.workspace.path / "app.py").exists()
+            return _ok_result(request, _baseline_payload())
+        if "Phases 2-4" in p:
+            return _ok_result(request, _reviewer_payload(list(LENSES)))
+        if "Phase 5 (Adversarial Challenge)" in p:
+            return _ok_result(request, _challenge_payload(["F1"]))
+        if "Phases 7-8" in p:
+            return _ok_result(request, _reconcile_payload(finding_ids=["F1"]))
+        raise AssertionError(f"Unexpected prompt: {p[:120]}")
+
+    progress_lines: list[str] = []
+    result = pipeline.execute_run(
+        run_folder,
+        ask=fake_ask,
+        target=target,
+        config=config,
+        on_progress=progress_lines.append,
+    )
+
+    assert result.trustworthy
+    assert any("Stage 1:" in line for line in progress_lines)
+    assert any("[baseline] baseline done" in line for line in progress_lines)
+    assert any("[challenger] challenger done" in line for line in progress_lines)
+    assert result.exit_code == EXIT_P1
+    assert len(seen_baseline_workspace) == 1
+    assert result.receipts.overall_passed is True
+    assert result.receipts.firewall_status == "confirmed"
+    json_output = json.loads(_as_json(result))
+    assert json_output["gate_passed"] is True
+    assert json_output["classification_status"] == "findings"
+    assert "Evidence/trigger" in json_output["findings"][0]["body"]
+    assert result.receipts.reconciler.baseline_seal_intact is True
+    assert result.receipts.baseline.sha256 != ""
+    assert (run_folder.path / "baseline-review.md").is_file()
+    assert (run_folder.path / "challenge.md").is_file()
+    assert (run_folder.path / "reconciliation.md").is_file()
+    assert (run_folder.path / "classification.json").is_file()
+    assert (run_folder.path / "comments-draft.md").is_file()
+    assert (run_folder.path / "report.html").is_file()
+    assert "Division by zero" in (run_folder.path / "report.html").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("explicit_final_seat", [True, False])
+def test_quick_recipe_runs_every_phase_even_with_no_findings(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, explicit_final_seat: bool
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="quick",
+        overrides={
+            "tool": "claude",
+            "final_challenge_tool": "codex",
+            "final_challenge_model": "gpt-6.2",
+            "final_challenge_effort": "high",
+            "seat_options": ['final-challenge={"instructions":"Check release assumptions."}'],
+        },
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    if not explicit_final_seat:
+        # Old version-3 plans used the existing challenger seat for this turn.
+        plan = plan.model_copy(
+            update={"seats": [s for s in plan.seats if s.stage != "final-challenge"]}
+        )
+    run_folder = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    calls: list[str] = []
+
+    def fake_ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        prompt = request.prompt
+        if "blind baseline code review" in prompt:
+            calls.append("baseline")
+            return _ok_result(request, {"concerns": [], "no_concerns_reason": "No issues found."})
+        if "Phases 2-4" in prompt:
+            calls.append("reviewer")
+            return _ok_result(request, _reviewer_payload(list(LENSES), with_finding=False))
+        if "Phase 5 (Adversarial Challenge)" in prompt:
+            calls.append("challenger")
+            return _ok_result(request, _challenge_payload([]))
+        if "Phases 7-8" in prompt:
+            calls.append("synthesizer")
+            return _ok_result(request, _reconcile_payload(finding_ids=[], baseline_id=None))
+        assert "Final Challenge (Phase 9)" in prompt
+        calls.append("final challenge")
+        assert request.backend.tool.value == ("codex" if explicit_final_seat else "claude")
+        if explicit_final_seat:
+            assert request.backend.model == "gpt-6.2"
+            assert request.backend.effort is not None and request.backend.effort.value == "high"
+            assert request.workspace.instructions == "Check release assumptions."
+        return _ok_result(request, _final_challenge_payload(prompt))
+
+    result = pipeline.execute_run(run_folder, ask=fake_ask, target=target, config=config)
+    assert set(calls[:2]) == {"baseline", "reviewer"}
+    assert calls[2:] == ["challenger", "synthesizer", "final challenge"]
+    assert result.trustworthy
+    assert result.receipts.firewall_status == "confirmed"
+    assert result.receipts.context_sha256
+    assert result.receipts.challenger.turn_id
+    assert result.receipts.reconciler.turn_id
+    assert result.receipts.final_challenge is not None
+    assert result.receipts.final_challenge.turn_id
+    assert result.receipts.final_challenge.verdicts == []
+    assert result.exit_code == EXIT_CLEAN
+
+
+def test_deep_recipe_parallel_lenses_and_resume_after_partial_failure(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="deep",
+        overrides={"rigor": "standard"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    run_folder = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    # First run: design lens fails with rate limit; all other Stage 1 seats succeed.
+    seat_calls_first: list[str] = []
+
+    def ask_with_rate_limit(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "blind baseline code review" in p:
+            seat_calls_first.append("baseline")
+            return _ok_result(request, _baseline_payload())
+        if "reviewer `design`" in p:
+            seat_calls_first.append("design")
+            return AskResult(
+                status=AskStatus.FAILED,
+                error="quota exceeded",
+                duration_seconds=0.5,
+                provenance=CliProvenance(tool=request.backend.tool, installed_version="1.0.0"),
+                failure_reason=api.FailureReason.RATE_LIMITED,
+                delivery="prompt",
+            )
+        for seat in config.recipe.reviewers:
+            if f"reviewer `{seat.id}`" in p:
+                seat_calls_first.append(seat.id)
+                return _ok_result(
+                    request,
+                    _reviewer_payload(
+                        list(seat.resolved_lenses()),
+                        with_finding=(seat.id == "correctness"),
+                    ),
+                )
+        raise AssertionError("Should not reach Stage 2 when Stage 1 failed a lens")
+
+    first = pipeline.execute_run(run_folder, ask=ask_with_rate_limit, target=target, config=config)
+    assert not first.trustworthy
+    assert first.exit_code == EXIT_GATE_FAILED
+    partial = run_folder.read_state()
+    assert partial["status"] == "partial"
+    assert partial["exit_code"] == EXIT_GATE_FAILED
+    assert partial["ended"]
+    assert partial["reason"]
+    assert store.read_events(run_folder.events)[-1].data["exit_code"] == EXIT_GATE_FAILED
+    with (
+        store.run_lock(run_folder, "review"),
+        pytest.raises(store.StoreError, match="already has an active review"),
+    ):
+        pipeline.execute_run(run_folder, ask=ask_with_rate_limit, resume=True)
+
+    # Resume: only `design` runs in Stage 1; completed seats are reused from events.jsonl!
+    seat_calls_resume: list[str] = []
+
+    def ask_on_resume(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "Final Challenge (Phase 9)" in p:
+            seat_calls_resume.append("final challenge")
+            return _ok_result(request, _final_challenge_payload(p))
+        if "reviewer `design`" in p:
+            state = run_folder.read_state()
+            assert state["status"] == "running"
+            assert state["ended"] is None
+            assert state["reason"] is None
+            assert state["exit_code"] is None
+            seat_calls_resume.append("design")
+            return _ok_result(
+                request,
+                _reviewer_payload(["data-contracts", "interfaces"], with_finding=False),
+            )
+        if "Phase 5 (Adversarial Challenge)" in p:
+            seat_calls_resume.append("challenger")
+            assert "STRICT REFUTATION MODE" not in p
+            return _ok_result(request, _challenge_payload(["F1"]))
+        if "Phases 7-8" in p:
+            seat_calls_resume.append("synthesizer")
+            return _ok_result(request, _reconcile_payload(finding_ids=["F1"]))
+        raise AssertionError(f"Unexpected re-run on resume: {p[:120]}")
+
+    resumed = pipeline.execute_run(run_folder, ask=ask_on_resume, resume=True)
+    assert resumed.trustworthy
+    assert seat_calls_resume == ["design", "challenger", "synthesizer", "final challenge"]
+    assert run_folder.read_state()["exit_code"] == resumed.exit_code
+    assert resumed.outcome is not None
+    assert resumed.outcome.findings[0].raised_by == ["baseline", "correctness"]
+    assert "openai" in resumed.outcome.findings[0].families
+    assert resumed.receipts.firewall_status == "unverified"
+
+
+def test_worktree_snapshots_bound_reads_and_keep_absence_distinct(
+    repo: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside", encoding="utf-8")
+    (repo / "subdir").symlink_to(outside, target_is_directory=True)
+    (repo / "linked.txt").symlink_to(outside / "secret.txt")
+    (repo / "oversized.txt").write_bytes(b"x" * (pipeline._MAX_SNAPSHOT_BYTES + 1))
+    (repo / "safe.txt").write_text("review material", encoding="utf-8")
+    run = store.create_run(repo)
+
+    snapshots = pipeline._snapshot_touched_files(
+        run, repo, ["subdir/secret.txt", "linked.txt", "oversized.txt", "safe.txt", "missing.txt"]
+    )
+
+    assert snapshots == {"safe.txt": "review material", "missing.txt": None}
+
+
+@pytest.mark.parametrize("tail", [b'{"incomplete":', b'{"text":"\xe2'])
+def test_run_journal_can_resume_after_a_torn_record(
+    repo: Path, magoo_home: Path, tail: bytes
+) -> None:
+    run = store.create_run(repo)
+    store.EventLog(run.events, str(run.id)).emit(EventType.CONVERSATION_STARTED)
+    with run.events.open("ab") as handle:
+        handle.write(tail)
+
+    store.EventLog(run.events, str(run.id)).emit(EventType.CONVERSATION_CONTINUED)
+
+    assert [event.seq for event in store.read_events(run.events)] == [1, 2]
+
+
+def test_unexpected_run_failure_records_receipts_and_terminal_state(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="quick",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        home=tmp_path,
+    )
+    run = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    def fail_materialization(_meta: dict[str, Any], _worktree: Path) -> None:
+        raise OSError("could not materialize target")
+
+    monkeypatch.setattr(pipeline, "_materialize_meta", fail_materialization)
+    with pytest.raises(OSError, match="could not materialize target"):
+        pipeline.execute_run(run, target=target, config=config)
+
+    state = run.read_state()
+    assert state["status"] == "failed"
+    assert state["pid"] is None
+    assert state["exit_code"] == EXIT_HARNESS_ERROR
+    receipts = store.read_json(run.receipts)
+    assert not receipts["overall_passed"]
+    assert state["reason"] in receipts["reasons"]
+    finished = store.read_events(run.events)[-1]
+    assert finished.type is EventType.CONVERSATION_FINISHED
+    assert finished.data["reason"] == state["reason"]
+    assert not run.worktree.exists()
+
+
+def test_repair_retry_catches_missing_challenge_id(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    run_folder = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    challenge_attempts = 0
+
+    def fake_ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        nonlocal challenge_attempts
+        p = request.prompt
+        if "Final Challenge (Phase 9)" in p:
+            return _ok_result(request, _final_challenge_payload(p))
+        if "blind baseline code review" in p:
+            return _ok_result(request, _baseline_payload())
+        if "Phases 2-4" in p:
+            return _ok_result(request, _reviewer_payload(list(LENSES)))
+        if "Phase 5 (Adversarial Challenge)" in p:
+            challenge_attempts += 1
+            if challenge_attempts == 1:
+                # Omit F1 to trigger repair retry!
+                return _ok_result(request, {"verdicts": []})
+            assert "CORRECTION REQUIRED" in p
+            return _ok_result(request, _challenge_payload(["F1"]))
+        if "Phases 7-8" in p:
+            return _ok_result(request, _reconcile_payload(finding_ids=["F1"]))
+        raise AssertionError("Unexpected prompt")
+
+    result = pipeline.execute_run(run_folder, ask=fake_ask, target=target, config=config)
+    assert challenge_attempts == 2
+    assert result.trustworthy
+
+
+@pytest.mark.parametrize("scenario", ["resolved", "distinct", "relocated"])
+def test_prior_rerun_verifies_resolution_and_preserves_new_findings(
+    repo: Path, magoo_home: Path, tmp_path: Path, scenario: str
+) -> None:
+    relocated = scenario == "relocated"
+    with_new_finding = scenario != "resolved"
+    filename = "Makefile" if scenario == "distinct" else "app.py"
+    # Run 1: uncommitted change introduces div() without zero guard.
+    original = "def add(a, b):\n    return a + b\n\n\ndef div(a, b):\n    return a / b\n"
+    (repo / filename).write_text(original, encoding="utf-8")
+    t1 = local_target.resolve(repo)
+    cfg1 = resolve_run_config(
+        repo_root=repo,
+        trusted_source=t1.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "claude"},
+    )
+    p1, i1 = build_plan(
+        repo_root=repo, target=t1, config=cfg1, preflight=_preflight, env={}, home=tmp_path
+    )
+    r1_folder = pipeline.prepare_run(repo_root=repo, target=t1, config=cfg1, plan=p1, inputs=i1)
+
+    def ask_run1(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "Final Challenge (Phase 9)" in p:
+            return _ok_result(request, _final_challenge_payload(p))
+        if "blind baseline code review" in p:
+            payload = _baseline_payload()
+            payload["concerns"][0]["location"] = f"{filename}:6"
+            return _ok_result(request, payload)
+        if "Phases 2-4" in p:
+            payload = _reviewer_payload(list(LENSES))
+            payload["findings"][0]["location"] = f"{filename}:6"
+            return _ok_result(request, payload)
+        if "Phase 5 (Adversarial Challenge)" in p:
+            return _ok_result(request, _challenge_payload(["F1"]))
+        payload = _reconcile_payload(finding_ids=["F1"])
+        payload["findings"][0]["location"] = f"{filename}:6"
+        return _ok_result(request, payload)
+
+    res1 = pipeline.execute_run(r1_folder, ask=ask_run1, target=t1, config=cfg1)
+    assert res1.trustworthy
+    add_note(r1_folder, "F1", "Added zero check in div()")
+
+    # Run 2: fix the original finding. A new finding can reuse its draft ID.
+    revised = (
+        "def add(a, b):\n    return a + b\n\n\ndef div(a, b):\n"
+        "    if b == 0:\n        raise ValueError('zero denominator')\n    return a / b\n"
+    )
+    if relocated:
+        revised = "# Module overview\n" * 6 + original
+    elif with_new_finding:
+        revised += "\n\ndef invert(n):\n    return 1 / n\n"
+    (repo / filename).write_text(revised, encoding="utf-8")
+    t2 = local_target.resolve(repo)
+    cfg2 = resolve_run_config(
+        repo_root=repo,
+        trusted_source=t2.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "claude"},
+    )
+    p2, i2 = build_plan(
+        repo_root=repo,
+        target=t2,
+        config=cfg2,
+        prior="last",
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert p2.prior == 1
+    r2_folder = pipeline.prepare_run(repo_root=repo, target=t2, config=cfg2, plan=p2, inputs=i2)
+
+    def ask_run2(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "Final Challenge (Phase 9)" in p:
+            return _ok_result(request, _final_challenge_payload(p))
+        if "blind baseline code review" in p:
+            return _ok_result(request, {"concerns": [], "no_concerns_reason": "Looks safe now."})
+        if "Phases 2-4" in p:
+            payload = _reviewer_payload(list(LENSES), with_finding=with_new_finding)
+            if with_new_finding:
+                payload["findings"][0].update(
+                    title="Division by zero in invert()",
+                    location=f"{filename}:12",
+                    evidence="invert(0) raises ZeroDivisionError.",
+                    quote="return 1 / n",
+                    why="No guard on n == 0.",
+                )
+                if relocated:
+                    payload["findings"][0].update(
+                        title="Division by zero in relocated div()",
+                        evidence="div(1, 0) still raises after the line moved.",
+                        quote="return a / b",
+                        why="The guard is still missing.",
+                    )
+            return _ok_result(request, payload)
+        if "Phase 5 (Adversarial Challenge)" in p:
+            return _ok_result(request, _challenge_payload(["F1"] if with_new_finding else []))
+        assert f"<untrusted-diff>\n{t2.diff}\n</untrusted-diff>" in p
+        payload = _reconcile_payload(
+            finding_ids=["F1"] if with_new_finding else [],
+            baseline_id=None,
+            prior_verdicts=[
+                {
+                    "id": "F1",
+                    "verdict": "still_open" if relocated else "resolved",
+                    "evidence_kind": None if relocated else "quote",
+                    "evidence_text": None if relocated else "raise ValueError('zero denominator')",
+                    "comment": "Still open at the new location."
+                    if relocated
+                    else "Zero guard added.",
+                    "same_as_new": ["F1"] if relocated else [],
+                    "objection": None,
+                }
+            ],
+        )
+        if with_new_finding:
+            payload["reconciliation"]["method_only"] = [
+                {"finding_id": "F1", "kept": True, "reason": "Verified division by zero."}
+            ]
+            payload["findings"][0].update(
+                title="Division by zero in invert()",
+                location=f"{filename}:12",
+                evidence=f"invert(0) raises ZeroDivisionError at {filename}:12.",
+                quote="return 1 / n",
+                action="Raise ValueError when n == 0.",
+                suggestion=None,
+            )
+            if relocated:
+                payload["findings"][0].update(
+                    title="Division by zero in relocated div()",
+                    evidence="div(1, 0) still raises after the line moved.",
+                    quote="return a / b",
+                    action="Raise ZeroDivisionError at the current division site.",
+                    suggestion=(
+                        "    if not b:\n        raise ZeroDivisionError('empty denominator')"
+                    ),
+                )
+        return _ok_result(request, payload)
+
+    res2 = pipeline.execute_run(r2_folder, ask=ask_run2, target=t2, config=cfg2)
+    assert res2.trustworthy
+    assert res2.exit_code == (EXIT_P1 if with_new_finding else EXIT_CLEAN)
+    loaded2 = load_outcome(r2_folder)
+    f1 = loaded2.get("F1")
+    if relocated:
+        assert [finding.id for finding in loaded2.findings] == ["F1"]
+        assert f1.status == "open"
+        assert f1.location == f"{filename}:12"
+        assert f1.evidence == "div(1, 0) still raises after the line moved."
+        assert f1.suggestion and "empty denominator" in f1.suggestion
+        assert f1.notes[0].text == "Added zero check in div()"
+        assert f1.first_run == 1 and not f1.new
+        assert {ref.run for ref in f1.turns} == {1, 2}
+        assert [entry.run for entry in f1.history] == [1, 2]
+        assert f"**Anchor:** `{filename}:12`" in r2_folder.comments_draft_md.read_text()
+    else:
+        assert f1.status == "resolved"
+        assert f1.resolved_evidence is not None
+        assert f1.resolved_evidence.kind == "quote"
+    if scenario == "distinct":
+        f2 = loaded2.get("F2")
+        assert f2.status == "open"
+        assert f2.title == "Division by zero in invert()"
+
+    # Also verify dismissal persists on a finding.
+    dismiss_finding(r1_folder, "F1", "accepted risk")
+    assert load_outcome(r1_folder).get("F1").status == "dismissed"
+    assert store.run_ids(repo) == [1, 2]
+
+
+@pytest.mark.parametrize("unsafe_path", ["leaf", "ancestor", "collision", "traversal"])
+def test_untracked_snapshot_cannot_redirect_a_worktree_write(
+    tmp_path: Path, unsafe_path: str
+) -> None:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_bytes(b"original")
+    sentinel.chmod(0o640)
+    if unsafe_path == "leaf":
+        (worktree / "sentinel").symlink_to(sentinel)
+        destination = "sentinel"
+    elif unsafe_path == "ancestor":
+        (worktree / "ancestor").symlink_to(tmp_path, target_is_directory=True)
+        destination = "ancestor/sentinel"
+    elif unsafe_path == "collision":
+        (worktree / "sentinel").write_bytes(b"tracked")
+        destination = "sentinel"
+    else:
+        destination = "../sentinel"
+    meta = {
+        "untracked": [{"path": destination, "b64": base64.b64encode(b"unexpected"), "mode": 0o755}]
+    }
+
+    with pytest.raises(GitError, match=destination):
+        pipeline._materialize_meta(meta, worktree)
+
+    assert sentinel.read_bytes() == b"original"
+    assert sentinel.stat().st_mode & 0o777 == 0o640
+    if unsafe_path == "collision":
+        assert (worktree / "sentinel").read_bytes() == b"tracked"
+
+
+@pytest.mark.parametrize("verdict", ["refuted", "missing", "unconfirmed", "incomplete"])
+def test_final_challenge_reviews_baseline_promotions_and_gates_publication(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, verdict: str
+) -> None:
+    root = repo_with_branch
+    target = branch_target.resolve(root, "feature")
+    config = resolve_run_config(
+        repo_root=root,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=root,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    run = pipeline.prepare_run(
+        repo_root=root, target=target, config=config, plan=plan, inputs=inputs
+    )
+    calls = 0
+
+    def ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        nonlocal calls
+        prompt = request.prompt
+        if "Final Challenge (Phase 9)" in prompt:
+            calls += 1
+            assert "<untrusted-diff>\n" in prompt
+            assert "Division by zero in div()" in prompt
+            assert "baseline" in prompt
+            answer = _final_challenge_payload(prompt)
+            if verdict == "missing":
+                answer["verdicts"] = []
+            elif verdict == "incomplete":
+                answer["review_complete"] = False
+                answer["summary"] = "A material contradiction remains."
+            else:
+                answer["verdicts"][0].update(
+                    verdict=verdict,
+                    priority=None,
+                    evidence="Inspected the actual caller at app.py:6.",
+                )
+            return _ok_result(request, answer)
+        if "blind baseline code review" in prompt:
+            return _ok_result(request, _baseline_payload())
+        if "Phases 2-4" in prompt:
+            return _ok_result(request, _reviewer_payload(list(LENSES), with_finding=False))
+        if "Phase 5 (Adversarial Challenge)" in prompt:
+            return _ok_result(request, {"verdicts": []})
+        assert "Phases 7-8" in prompt
+        synthesis = _reconcile_payload(finding_ids=["F1"])
+        synthesis["reconciliation"] = {
+            "in_both": [],
+            "method_only": [],
+            "baseline_only": [
+                {
+                    "baseline_id": "B1",
+                    "promoted": True,
+                    "investigation": "Checked div().",
+                    "reason": "Missing zero guard.",
+                }
+            ],
+        }
+        synthesis["findings"][0]["source_ids"] = ["B1"]
+        return _ok_result(request, synthesis)
+
+    result = pipeline.execute_run(run, ask=ask, target=target, config=config)
+    receipt = result.receipts.final_challenge
+    assert receipt is not None
+    assert receipt.input_ids == ["F1"]
+    assert result.receipts.challenger.turn_id
+    assert result.receipts.reconciler.promoted_ids == ["B1"]
+
+    if verdict == "refuted":
+        assert calls == 1 and result.trustworthy
+        assert result.exit_code == EXIT_CLEAN
+        outcome = load_completed_outcome(run)
+        assert not outcome.findings
+        assert outcome.raw_findings[0].status == "refuted"
+        assert outcome.raw_findings[0].history[-1].status == "refuted"
+        assert "refuted in Phase 9" in outcome.dropped[0]
+        assert not run.comments_draft_md.exists()
+        return
+
+    assert calls == (2 if verdict == "missing" else 1)
+    assert result.exit_code == EXIT_GATE_FAILED
+    assert not result.trustworthy
+    assert not run.findings_json.exists()
+    assert not run.report_html.exists()
+    assert not run.comments_draft_md.exists()
+    with pytest.raises(FindingError, match="passing receipts"):
+        load_completed_outcome(run)
+    if verdict == "unconfirmed":
+        assert "Unresolved blocking findings: F1 (P1)" in result.receipts.reasons[-1]
+
+    def ask_on_resume(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert "Final Challenge (Phase 9)" in request.prompt
+        return _ok_result(request, _final_challenge_payload(request.prompt))
+
+    resumed = pipeline.execute_run(run, ask=ask_on_resume, resume=True)
+    assert resumed.trustworthy
+    assert resumed.exit_code == EXIT_P1
+    assert load_completed_outcome(run).findings[0].raised_by == ["baseline"]
+    assert run.final_challenge_md.is_file()
+
+    # Saved results from the current plan still require Phase 9 at delivery time.
+    saved_receipts = store.read_json(run.receipts)
+    saved_receipts.pop("final_challenge")
+    store.write_json(run.receipts, saved_receipts)
+    with pytest.raises(FindingError, match="passing receipts"):
+        load_completed_outcome(run)
+    # A review completed before this requirement keeps its existing result.
+    store.write_json(run.plan, {**store.read_json(run.plan), "version": 2})
+    assert load_completed_outcome(run).findings[0].id == "F1"
+
+
+@pytest.mark.parametrize("baseline_has_concern", [False, True])
+def test_resuming_version_two_preserves_approved_empty_stage_shortcuts(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, baseline_has_concern: bool
+) -> None:
+    root = repo_with_branch
+    target = branch_target.resolve(root, "feature")
+    config = resolve_run_config(
+        repo_root=root, trusted_source=target.trusted_source, overrides={"tool": "claude"}
+    )
+    plan, inputs = build_plan(
+        repo_root=root, target=target, config=config, preflight=_preflight, env={}, home=tmp_path
+    )
+    legacy_plan = plan.model_copy(update={"version": 2, "max_sessions": 8})
+    run = pipeline.prepare_run(
+        repo_root=root, target=target, config=config, plan=legacy_plan, inputs=inputs
+    )
+    calls: list[str] = []
+
+    def ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        prompt = request.prompt
+        if "blind baseline code review" in prompt:
+            calls.append("baseline")
+            baseline = (
+                _baseline_payload()
+                if baseline_has_concern
+                else {"concerns": [], "no_concerns_reason": "No concerns."}
+            )
+            return _ok_result(request, baseline)
+        if "Phases 2-4" in prompt:
+            calls.append("reviewer")
+            payload = _reviewer_payload(list(LENSES), with_finding=False)
+            # Older plans used a length check for lens coverage.
+            payload["lens_notes"][0]["notes"] = "Not checked"
+            return _ok_result(request, payload)
+        assert baseline_has_concern and "Phases 7-8" in prompt
+        calls.append("synthesizer")
+        return _ok_result(request, _reconcile_payload(finding_ids=[]))
+
+    result = pipeline.execute_run(run, ask=ask, resume=True)
+    assert result.trustworthy
+    assert set(calls[:2]) == {"baseline", "reviewer"}
+    assert calls[2:] == (["synthesizer"] if baseline_has_concern else [])
+    assert result.receipts.final_challenge is None
+    assert result.exit_code == EXIT_CLEAN

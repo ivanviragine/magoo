@@ -1,0 +1,440 @@
+"""Tests for provider route resolution, preflight planning, and ``magoo check``."""
+
+from __future__ import annotations
+
+import json
+import shlex
+from pathlib import Path
+
+import pytest
+from crossby import api
+from crossby.api import (
+    AIToolID,
+    CliProvenance,
+    PreflightReport,
+    Restriction,
+    RestrictionChannel,
+    RestrictionState,
+)
+from tests.conftest import git
+from typer.main import get_command
+from typer.testing import CliRunner
+
+from magoo import store
+from magoo.cli.main import app
+from magoo.engine import pipeline, routes
+from magoo.engine import plan as plan_mod
+from magoo.engine.runner import cleanup_workspace, provision_seat_workspace
+from magoo.recipes.loader import resolve_run_config
+from magoo.targets import branch as branch_target
+from magoo.targets import local as local_target
+
+
+def fake_preflight(request: api.AskRequest, **_kwargs: object) -> PreflightReport:
+    return PreflightReport(
+        provenance=CliProvenance(tool=request.backend.tool, installed_version="9.9.9"),
+        restrictions=(
+            Restriction(channel=RestrictionChannel.FILE_EDITS, state=RestrictionState.ENFORCED),
+            Restriction(channel=RestrictionChannel.SHELL_WRITES, state=RestrictionState.ENFORCED),
+        ),
+        unmet=(),
+    )
+
+
+def test_routes_detect_native_and_gateway_companies(tmp_path: Path) -> None:
+    r_claude = routes.route(
+        AIToolID.CLAUDE, "claude-opus-5.5", project=tmp_path, env={}, home=tmp_path
+    )
+    assert r_claude.family == "anthropic"
+    assert r_claude.companies == ("anthropic",)
+
+    r_bedrock = routes.route(
+        AIToolID.CLAUDE,
+        "claude-opus-5.5",
+        project=tmp_path,
+        env={"CLAUDE_CODE_USE_BEDROCK": "1"},
+        home=tmp_path,
+    )
+    assert r_bedrock.companies == ("amazon", "anthropic")
+
+    r_agy = routes.route(
+        AIToolID.ANTIGRAVITY_CLI, "gemini-4-argon", project=tmp_path, env={}, home=tmp_path
+    )
+    assert r_agy.companies == ("google",)
+
+    r_codex = routes.route(AIToolID.CODEX, "gpt-6.2", project=tmp_path, env={}, home=tmp_path)
+    assert r_codex.companies == ("openai",)
+
+    with pytest.raises(routes.RouteError, match="explicit provider/model"):
+        routes.route(AIToolID.OPENCODE, None, project=tmp_path, env={}, home=tmp_path)
+
+
+def test_build_plan_computes_deterministic_id_and_enforces_providers(
+    repo_with_branch: Path, tmp_path: Path
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    cfg = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="deep",
+        default_tool_fn=lambda: "claude",
+    )
+    p1, _ = plan_mod.build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=cfg,
+        preflight=fake_preflight,
+        env={},
+        home=tmp_path,
+    )
+    p2, _ = plan_mod.build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=cfg,
+        preflight=fake_preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert not p1.refusals
+    assert p1.plan_id == p2.plan_id
+    assert len(p1.seats) == 8  # baseline + 4 reviewers + draft/final challengers + synthesizer
+    assert p1.max_sessions == len(p1.seats) * plan_mod.ATTEMPTS_PER_TURN
+    final_seat = p1.final_challenge_seat()
+    assert final_seat.id == "final-challenge"
+    assert final_seat.model == p1.seat("challenger").model
+    assert set(p1.companies) == {"anthropic", "google", "openai"}
+
+    # Restrict providers to anthropic only → codex and antigravity seats refused.
+    restricted_cfg = cfg.model_copy(
+        update={"recipe": cfg.recipe.model_copy(update={"providers": ("anthropic",)})}
+    )
+    p3, _ = plan_mod.build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=restricted_cfg,
+        preflight=fake_preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert any("does not allow" in r for r in p3.refusals)
+
+
+def test_plan_binds_prompt_inputs_and_mcp_without_persisting_credentials(
+    repo_with_branch: Path, tmp_path: Path
+) -> None:
+    root = repo_with_branch
+    target = branch_target.resolve(root, "feature")
+    recipe = tmp_path / "custom.yml"
+    recipe.write_text("challenger: {tool: claude, mcp: [docs]}\n", encoding="utf-8")
+    catalog = root / ".mcp.json"
+    catalog.write_text(
+        '{"mcpServers":{"docs":{"command":"docs-helper","env":{"TOKEN":"local-secret"}}}}',
+        encoding="utf-8",
+    )
+    config = resolve_run_config(
+        repo_root=root, recipe_ref=str(recipe), default_tool_fn=lambda: "claude"
+    )
+    opts = {
+        "repo_root": root,
+        "target": target,
+        "preflight": fake_preflight,
+        "env": {},
+        "home": tmp_path,
+    }
+    plan, inputs = plan_mod.build_plan(config=config, **opts)
+    changed, _ = plan_mod.build_plan(config=config.model_copy(update={"context": ["more"]}), **opts)
+    assert plan.plan_id != changed.plan_id
+    assert "local-secret" not in json.dumps(plan.dump()) + inputs.model_dump_json()
+
+    saved = plan_mod.PlanInputs.model_validate_json(inputs.model_dump_json())
+    plan_mod.restore_mcp_definitions(plan, saved, root)
+    assert saved.mcp_defs["challenger"]["docs"]["env"]["TOKEN"] == "local-secret"
+
+    catalog.write_text('{"mcpServers":{"docs":{"command":"other-helper"}}}', encoding="utf-8")
+    with pytest.raises(plan_mod.PlanError, match="changed or was not pinned"):
+        plan_mod.restore_mcp_definitions(plan, saved, root)
+
+
+def test_identical_branch_patch_needs_new_approval_after_revision_changes(
+    repo_with_branch: Path, tmp_path: Path
+) -> None:
+    root = repo_with_branch
+
+    def preview() -> plan_mod.Plan:
+        target = branch_target.resolve(root, "feature")
+        config = resolve_run_config(
+            repo_root=root,
+            trusted_source=target.trusted_source,
+            recipe_ref="quick",
+            overrides={"tool": "claude"},
+        )
+        plan, _ = plan_mod.build_plan(
+            repo_root=root,
+            target=target,
+            config=config,
+            preflight=fake_preflight,
+            env={},
+            home=tmp_path,
+        )
+        return plan
+
+    original = preview()
+    (root / "callers.py").write_text("# New surrounding code\n", encoding="utf-8")
+    git("add", "callers.py", cwd=root)
+    git("commit", "-qm", "Extend the base", cwd=root)
+    advanced_base = preview()
+    git("rebase", "main", "feature", cwd=root)
+    rebased = preview()
+
+    assert (
+        original.target.diff_sha256
+        == advanced_base.target.diff_sha256
+        == rebased.target.diff_sha256
+    )
+    assert original.target.checkout_revision == advanced_base.target.checkout_revision
+    assert original.target.base_revision != advanced_base.target.base_revision
+    assert advanced_base.target.base_revision == rebased.target.base_revision
+    assert advanced_base.target.checkout_revision != rebased.target.checkout_revision
+    assert len({original.plan_id, advanced_base.plan_id, rebased.plan_id}) == 3
+
+
+def test_plan_approval_includes_untracked_binary_contents_and_mode(
+    repo: Path, tmp_path: Path
+) -> None:
+    binary = repo / "diagram.png"
+    binary.write_bytes(b"\xff original")
+
+    def preview() -> tuple[plan_mod.Plan, dict[str, object], str]:
+        target = local_target.resolve(repo)
+        config = resolve_run_config(
+            repo_root=repo,
+            trusted_source=target.trusted_source,
+            recipe_ref="quick",
+            overrides={"tool": "claude"},
+        )
+        plan, _ = plan_mod.build_plan(
+            repo_root=repo,
+            target=target,
+            config=config,
+            preflight=fake_preflight,
+            env={},
+            home=tmp_path,
+        )
+        return plan, plan_mod.capture_target_material(target), target.diff
+
+    original, original_material, original_diff = preview()
+    binary.write_bytes(b"\xfe modified")
+    changed, changed_material, changed_diff = preview()
+    binary.chmod(0o755)
+    mode_changed, _, mode_changed_diff = preview()
+
+    assert original_diff == changed_diff == mode_changed_diff
+    assert len({original.plan_id, changed.plan_id, mode_changed.plan_id}) == 3
+    plan_mod.verify_target_material(original, original_material, original_diff)
+    with pytest.raises(plan_mod.PlanError, match="differs from the approved plan"):
+        plan_mod.verify_target_material(original, changed_material, changed_diff)
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_skill_resources_preserve_bytes_and_execute_bits_in_the_provisioned_workspace(
+    repo: Path, tmp_path: Path, trusted: bool
+) -> None:
+    folder = repo / "focus"
+    (folder / "assets").mkdir(parents=True)
+    (folder / "SKILL.md").write_text("# Focus\n", encoding="utf-8")
+    original = b"\x89PNG\r\n\x1a\n\x00\xff"
+    resource = folder / "assets/diagram.png"
+    resource.write_bytes(original)
+    script = folder / "check.sh"
+    script.write_bytes(b"#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    recipe = repo / ".magoo/recipes/team.yml"
+    recipe.parent.mkdir(parents=True)
+    recipe.write_text(
+        "baseline: null\nchallenger: {tool: claude, skills: [focus]}\n", encoding="utf-8"
+    )
+    if trusted:
+        git("add", "--", ".magoo", "focus", cwd=repo)
+        git("update-index", "--chmod=+x", "focus/check.sh", cwd=repo)
+        git("commit", "-qm", "Pin review skill", cwd=repo)
+        resource.write_bytes(b"different working copy")
+        script.chmod(0o644)
+
+    target = local_target.resolve(repo)
+    config = resolve_run_config(
+        repo_root=repo,
+        trusted_source=target.trusted_source,
+        recipe_ref="team" if trusted else str(recipe),
+        default_tool_fn=lambda: "claude",
+    )
+    plan, inputs = plan_mod.build_plan(
+        repo_root=repo,
+        target=target,
+        config=config,
+        preflight=fake_preflight,
+        env={},
+        home=tmp_path,
+    )
+    saved = plan_mod.PlanInputs.model_validate_json(inputs.model_dump_json())
+    workspace, owned = provision_seat_workspace(
+        plan.seat("challenger"), worktree=repo, own_root=tmp_path / "seat", inputs=saved
+    )
+    try:
+        installed = workspace.path / workspace.layout.skills / "focus"
+        assert (installed / "assets/diagram.png").read_bytes() == original
+        assert (installed / "check.sh").stat().st_mode & 0o111 == 0o111
+        assert (installed / "assets/diagram.png").stat().st_mode & 0o111 == 0
+    finally:
+        cleanup_workspace(workspace, owned)
+    assert not workspace.path.exists()
+
+
+def test_cli_check_records_shown_plan_and_outputs_json(
+    repo_with_branch: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api, "preflight", fake_preflight)
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "check",
+            "branch",
+            "feature",
+            "-C",
+            str(repo_with_branch),
+            "-r",
+            "standard",
+            "--tool",
+            "claude",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["recipe"] == "standard"
+    assert store.was_shown(repo_with_branch, data["plan_id"])
+    assert "--plan" in data["run_command"]
+    assert "--tool claude" in data["run_command"]
+
+
+def test_cli_check_run_command_preserves_all_flags_and_matches_plan_id(
+    repo_with_branch: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api, "preflight", fake_preflight)
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "check",
+            "branch",
+            "feature",
+            "-C",
+            str(repo_with_branch),
+            "-r",
+            "standard",
+            "--baseline-tool",
+            "codex",
+            "--baseline-model",
+            "gpt-6.2",
+            "--seat",
+            "security:claude:claude-opus-5.5:high",
+            "--seat",
+            "correctness,concurrency:codex:gpt-6.2:xhigh",
+            "--challenge-tool",
+            "claude",
+            "--synthesizer-tool",
+            "claude",
+            "--final-challenge-tool",
+            "codex",
+            "--final-challenge-model",
+            "gpt-6.2",
+            "--final-challenge-effort",
+            "high",
+            "--seat-options",
+            'final-challenge={"instructions":"Check quoted cases."}',
+            "--no-auto-context",
+            "--rigor",
+            "strict",
+            "--providers",
+            "openai,anthropic",
+            "--min-priority",
+            "P1",
+            "--confidence",
+            "80",
+            "--instruction",
+            "check error paths",
+            "--post",
+            "never",
+            "--max-comments",
+            "3",
+            "--keep-worktree",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["post"] == "never"
+    assert data["keep_worktree"] is True
+    assert data["reporting"]["max_comments"] == 3
+    final = next(seat for seat in data["seats"] if seat["id"] == "final-challenge")
+    assert (final["tool"], final["model"], final["effort"]) == ("codex", "gpt-6.2", "high")
+    assert final["companies"] == ["openai"]
+    run_cmd = data["run_command"]
+    tokens = shlex.split(run_cmd)
+    assert tokens[0] == "magoo"
+    assert "--plan" in tokens and "--no-auto-context" in tokens
+    opts_idx = tokens.index("--seat-options")
+    assert json.loads(tokens[opts_idx + 1].split("=", 1)[1]) == {
+        "instructions": "Check quoted cases."
+    }
+    plan_idx = tokens.index("--plan")
+    assert tokens[plan_idx + 1] == data["plan_id"]
+
+    # Re-running `magoo check` with the exact emitted tokens (minus --plan) must produce
+    # the identical plan_id!
+    recheck_args = ["check", *tokens[1:plan_idx], "--json"]
+    res2 = runner.invoke(app, recheck_args)
+    assert res2.exit_code == 0, res2.output
+    data2 = json.loads(res2.stdout)
+    assert data2["plan_id"] == data["plan_id"]
+
+
+@pytest.mark.parametrize("target", ["branch", "local", "pr", "stash"])
+def test_check_and_review_accept_the_same_options(target: str) -> None:
+    group = get_command(app)
+    review = group.commands[target]
+    check = group.commands["check"].commands[target]
+    review_options = {option for param in review.params for option in param.opts}
+    check_options = {option for param in check.params for option in param.opts}
+
+    assert review_options - {"--plan"} == check_options
+
+
+def test_approved_plan_allows_json_and_rejects_delivery_or_retention_changes(
+    repo_with_branch: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api, "preflight", fake_preflight)
+    runner = CliRunner()
+    args = ["branch", "feature", "-C", str(repo_with_branch), "--tool", "claude", "-r", "quick"]
+    preview = runner.invoke(app, ["check", *args, "--json"])
+    assert preview.exit_code == 0, preview.output
+    plan = json.loads(preview.stdout)
+    command = shlex.split(plan["run_command"])[1:]
+    calls: list[plan_mod.Plan] = []
+
+    def stop_before_model(*, plan: plan_mod.Plan, **_kwargs: object) -> None:
+        calls.append(plan)
+        raise plan_mod.PlanError("approved plan reached execution")
+
+    monkeypatch.setattr(pipeline, "prepare_run", stop_before_model)
+    for extra in (["--post", "auto"], ["--keep-worktree"], ["--max-comments", "2"]):
+        altered = runner.invoke(app, [*command, *extra, "--json"])
+        assert altered.exit_code == 2, altered.output
+        assert "Plan changed since" in altered.output
+    assert not calls
+
+    approved = runner.invoke(app, [*command, "--json"])
+    assert approved.exit_code == 3
+    assert "approved plan reached execution" in approved.output
+    assert len(calls) == 1
+    assert calls[0].plan_id == plan["plan_id"]

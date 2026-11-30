@@ -1,0 +1,346 @@
+"""Tests for unified recipes, built-in starters, trusted base-tree config, and CLI overrides."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from tests.conftest import git
+
+from magoo.git.trusted import TrustedTree
+from magoo.recipes.loader import (
+    ConfigError,
+    RecipeError,
+    list_recipes,
+    load_recipe,
+    new_recipe,
+    parse_seat_spec,
+    resolve_run_config,
+    starter_names,
+    starters,
+)
+from magoo.targets.base import TrustedSource
+
+
+def test_all_five_builtin_starters_validate_cleanly(repo: Path) -> None:
+    names = starter_names()
+    assert names == ["quick", "standard", "deep", "paranoid", "ci"]
+    for name in names:
+        loaded = load_recipe(repo, name)
+        assert loaded.name == name
+        assert loaded.source == "built-in starter"
+    deep = load_recipe(repo, "deep").recipe
+    assert deep.baseline is not None and deep.baseline.tool == "codex"
+    assert len(deep.reviewers) == 4
+    quick = load_recipe(repo, "quick").recipe
+    assert quick.baseline is not None
+    assert quick.combine_challenge_and_classify is False
+
+
+def test_cli_overrides_replace_tools_clear_mismatched_models_and_scope_lenses(repo: Path) -> None:
+    cfg = resolve_run_config(
+        repo_root=repo,
+        recipe_ref="deep",
+        overrides={
+            "tool": "claude",
+            "baseline_tool": "codex",
+            "baseline_model": "gpt-6.2",
+            "lens": ["security"],
+            "effort": "medium",
+        },
+        default_tool_fn=lambda: "claude",
+    )
+    assert cfg.recipe.baseline is not None
+    assert cfg.recipe.baseline.tool == "codex"
+    assert cfg.recipe.baseline.model == "gpt-6.2"
+    assert len(cfg.recipe.reviewers) == 1
+    assert cfg.recipe.reviewers[0].id == "security"
+    assert cfg.recipe.reviewers[0].tool == "claude"
+    assert cfg.recipe.reviewers[0].resolved_lenses() == ("security",)
+    assert cfg.recipe.challenger.tool == "claude"
+    assert cfg.recipe.challenger.effort == "medium"
+    assert cfg.recipe.providers == ("openai", "anthropic", "google")
+
+
+def test_tool_override_keeps_provider_policy_and_drops_other_tools_user_model(
+    repo: Path, magoo_home: Path
+) -> None:
+    magoo_home.mkdir()
+    (magoo_home / "config.yml").write_text(
+        "tool: claude\nmodel: claude-opus-5.5\nproviders: [anthropic]\n", encoding="utf-8"
+    )
+    defaults = resolve_run_config(repo_root=repo, recipe_ref="standard")
+    assert defaults.recipe.reviewers[0].model == "claude-opus-5.5"
+
+    cfg = resolve_run_config(repo_root=repo, recipe_ref="standard", overrides={"tool": "codex"})
+    seats = [cfg.recipe.baseline, *cfg.recipe.reviewers, cfg.recipe.challenger]
+    assert all(seat is not None and seat.tool == "codex" and seat.model is None for seat in seats)
+    assert cfg.recipe.effective_synthesizer().model is None
+    assert cfg.recipe.providers == ("anthropic",)
+
+
+def test_trusted_project_config_read_only_from_pinned_tree(repo: Path) -> None:
+    (repo / ".magoo.yml").write_text(
+        "recipe: ci\nmin_priority: P1\nweight:\n  - security\ncontext:\n  - Use integer cents.\n",
+        encoding="utf-8",
+    )
+    (repo / "REVIEW.md").write_text("Always validate inputs.\n", encoding="utf-8")
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "add config", cwd=repo)
+    pinned = git("rev-parse", "HEAD", cwd=repo).strip()
+
+    # Untrusted working-tree modification must NOT affect resolution against pinned commit.
+    (repo / ".magoo.yml").write_text("recipe: quick\nmin_priority: P3\n", encoding="utf-8")
+    cfg = resolve_run_config(
+        repo_root=repo,
+        trusted_source=TrustedSource(revision=pinned, description="pinned base"),
+        default_tool_fn=lambda: "claude",
+    )
+    assert cfg.recipe_name == "ci"
+    assert cfg.recipe.reporting.min_priority == "P1"
+    assert cfg.weight == ["security"]
+    assert any("integer cents" in c for c in cfg.context)
+    assert any("Always validate inputs" in c for c in cfg.context)
+
+    manual = resolve_run_config(
+        repo_root=repo,
+        trusted_source=TrustedSource(revision=pinned, description="pinned base"),
+        overrides={"no_auto_context": True, "context": ["CLI context."]},
+        default_tool_fn=lambda: "claude",
+    )
+    assert manual.context == ["Use integer cents.", "CLI context."]
+
+
+def test_trusted_project_config_cannot_expand_sensitive_authority(repo: Path) -> None:
+    (repo / ".magoo.yml").write_text("post: auto\n", encoding="utf-8")
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "unsafe config", cwd=repo)
+    pinned = git("rev-parse", "HEAD", cwd=repo).strip()
+
+    with pytest.raises(ConfigError, match="cannot authorize `post`"):
+        resolve_run_config(
+            repo_root=repo,
+            trusted_source=TrustedSource(revision=pinned, description="base"),
+            default_tool_fn=lambda: "claude",
+        )
+
+
+def test_project_recipe_path_uses_pinned_copy_and_rejects_automatic_mcp(repo: Path) -> None:
+    recipe_ref = ".magoo/recipes/team.yml"
+    recipe_path = repo / recipe_ref
+    recipe_path.parent.mkdir(parents=True)
+    recipe_path.write_text("description: Pinned recipe\n", encoding="utf-8")
+    (repo / ".magoo.yml").write_text(f"recipe: {recipe_ref}\n", encoding="utf-8")
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "pin project recipe", cwd=repo)
+
+    recipe_path.write_text(
+        "description: Working copy\nfinal_challenge: {mcp: [docs]}\n", encoding="utf-8"
+    )
+    pinned = resolve_run_config(repo_root=repo, default_tool_fn=lambda: "claude")
+    assert pinned.recipe.description == "Pinned recipe"
+    assert not pinned.recipe.effective_final_challenge().mcp
+    authorized = resolve_run_config(
+        repo_root=repo,
+        overrides={"seat_options": ['final-challenge={"mcp":["docs"]}']},
+        default_tool_fn=lambda: "claude",
+    )
+    assert authorized.recipe.effective_final_challenge().mcp == ("docs",)
+    assert pinned.recipe_source.startswith("trusted repo")
+
+    explicit = resolve_run_config(
+        repo_root=repo, recipe_ref=recipe_ref, default_tool_fn=lambda: "claude"
+    )
+    assert explicit.recipe.effective_final_challenge().mcp == ("docs",)
+
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "commit updated recipe", cwd=repo)
+    with pytest.raises(ConfigError, match="cannot enable MCP servers automatically"):
+        resolve_run_config(repo_root=repo, default_tool_fn=lambda: "claude")
+
+
+def test_custom_recipes_from_user_home_and_uncommitted_repo_warning(
+    repo: Path, magoo_home: Path
+) -> None:
+    personal = new_recipe(magoo_home / "recipes", "my-team", starter="standard")
+    assert personal.is_file()
+    loaded = load_recipe(repo, "my-team", user_home=magoo_home)
+    assert "user recipe" in loaded.source
+
+    # Uncommitted project recipe warns clearly when trusted_tree is pinned.
+    uncommitted = new_recipe(repo / ".magoo/recipes", "local-only", starter="quick")
+    assert uncommitted.is_file()
+    pinned = git("rev-parse", "HEAD", cwd=repo).strip()
+    tree = TrustedTree(repo_root=repo, source=TrustedSource(revision=pinned, description="HEAD"))
+    with pytest.raises(RecipeError, match="not in the trusted base commit"):
+        load_recipe(repo, "local-only", trusted_tree=tree, user_home=magoo_home)
+
+    # Explicit file path works immediately.
+    explicit = load_recipe(repo, ".magoo/recipes/local-only.yml", trusted_tree=tree)
+    assert explicit.name == "local-only"
+
+    grouped = list_recipes(repo, trusted_tree=tree, user_home=magoo_home)
+    assert "my-team" in grouped["user"]
+    assert set(starters()).issubset(set(grouped["starters"]))
+
+
+def test_parse_seat_spec_and_cli_seat_synthesizer_and_provider_overrides(repo: Path) -> None:
+    s1 = parse_seat_spec("security:claude:claude-opus-5.5:high", index=1)
+    assert s1.id == "security"
+    assert s1.tool == "claude"
+    assert s1.model == "claude-opus-5.5"
+    assert s1.effort == "high"
+    assert s1.resolved_lenses() == ("security",)
+
+    # Empty model slot preserves effort without pinning model.
+    s2 = parse_seat_spec("correctness,concurrency:codex::xhigh", index=2)
+    assert s2.id == "seat-2"
+    assert s2.tool == "codex"
+    assert s2.model is None
+    assert s2.effort == "xhigh"
+    assert s2.resolved_lenses() == ("correctness", "concurrency")
+
+    s_all = parse_seat_spec("all:claude", index=1)
+    assert s_all.id == "reviewer"
+    assert s_all.lenses == "all"
+
+    with pytest.raises(ConfigError, match="Invalid --seat spec"):
+        parse_seat_spec("security", index=1)
+    with pytest.raises(ConfigError, match="Invalid --seat spec"):
+        parse_seat_spec("nonexistent:claude", index=1)
+
+    cfg = resolve_run_config(
+        repo_root=repo,
+        recipe_ref="standard",
+        overrides={
+            "model": "claude-opus-5.5",
+            "baseline_tool": "codex",
+            "baseline_model": "gpt-6.2",
+            "baseline_effort": "xhigh",
+            "seat": [
+                "security:claude:claude-opus-5.5:high",
+                "correctness,error-handling:codex::high",
+            ],
+            "challenge_tool": "claude",
+            "challenge_model": "claude-opus-5.5",
+            "synthesizer_tool": "codex",
+            "synthesizer_model": "gpt-6.2",
+            "synthesizer_effort": "medium",
+            "providers": ["openai,anthropic"],
+        },
+        default_tool_fn=lambda: "claude",
+    )
+    assert [r.id for r in cfg.recipe.reviewers] == ["security", "seat-2"]
+    assert cfg.recipe.reviewers[0].tool == "claude"
+    assert cfg.recipe.reviewers[1].tool == "codex"
+    assert cfg.recipe.reviewers[1].model is None
+    assert cfg.recipe.synthesizer is not None
+    assert cfg.recipe.synthesizer.tool == "codex"
+    assert cfg.recipe.synthesizer.model == "gpt-6.2"
+    assert cfg.recipe.synthesizer.effort == "medium"
+    assert cfg.recipe.providers == ("openai", "anthropic")
+
+    # `--providers any` explicitly clears recipe provider restrictions.
+    unrestricted = resolve_run_config(
+        repo_root=repo,
+        recipe_ref="deep",
+        overrides={"providers": ["any"]},
+        default_tool_fn=lambda: "claude",
+    )
+    assert unrestricted.recipe.providers is None
+
+
+def test_legacy_quick_recipe_inherits_baseline_and_runs_separate_stages(
+    repo: Path, tmp_path: Path
+) -> None:
+    recipe = tmp_path / "old-quick.yml"
+    recipe.write_text(
+        "name: old-quick\nbaseline: null\ncombine_challenge_and_classify: true\n"
+        "challenger: {tool: codex, model: gpt-6.2, effort: medium}\n",
+        encoding="utf-8",
+    )
+    cfg = resolve_run_config(repo_root=repo, recipe_ref=str(recipe))
+    assert cfg.recipe.baseline is not None
+    assert cfg.recipe.baseline.tool == "codex"
+    assert cfg.recipe.baseline.model == "gpt-6.2"
+    assert cfg.recipe.synthesizer is not None
+    assert not cfg.recipe.combine_challenge_and_classify
+
+    with pytest.raises(ConfigError, match="Every review requires a blind baseline"):
+        resolve_run_config(repo_root=repo, overrides={"no_baseline": True})
+
+
+def test_final_challenger_inherits_draft_overrides_and_allows_resource_replacement(
+    repo: Path,
+) -> None:
+    overrides = {
+        "tool": "claude",
+        "challenge_model": "claude-opus-5.5",
+        "challenge_effort": "high",
+        "effort": "medium",
+        "seat_options": [
+            'challenger={"instructions":"Draft evidence.","skills":["shared"],'
+            '"search_commands":true}',
+            'final-challenge={"instructions":"Check release conditions."}',
+            'final-challenge={"skills":[],"search_commands":false}',
+        ],
+    }
+    inherited = resolve_run_config(repo_root=repo, overrides=overrides)
+    final = inherited.recipe.effective_final_challenge()
+    assert (final.tool, final.model, final.effort) == ("claude", "claude-opus-5.5", "high")
+    assert final.instructions == "Check release conditions."
+    assert final.skills == ()
+    assert not final.search_commands
+    assert inherited.recipe.challenger.skills == ("shared",)
+    assert inherited.recipe.challenger.search_commands
+
+    different_backend = resolve_run_config(
+        repo_root=repo, overrides={**overrides, "final_challenge_tool": "codex"}
+    ).recipe.effective_final_challenge()
+    assert different_backend.tool == "codex"
+    assert different_backend.model is None
+
+
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        ("reviewer", "expects SEAT=JSON"),
+        ("unknown={}", "Unknown --seat-options seat"),
+        ("reviewer={", "Invalid JSON"),
+        ('reviewer={"tool":"codex"}', "requires a JSON object"),
+        ('reviewer={"skills":"name"}', "skills"),
+    ],
+)
+def test_invalid_seat_options_raise_config_error(repo: Path, option: str, message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        resolve_run_config(
+            repo_root=repo,
+            overrides={"tool": "claude", "seat_options": [option]},
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_tool", "expected_model"),
+    [
+        ({}, "codex", "gpt-6.2"),
+        ({"tool": "claude"}, "claude", None),
+        ({"challenge_tool": "claude"}, "claude", None),
+        ({"tool": "claude", "final_challenge_tool": "codex"}, "codex", "gpt-6.2"),
+        ({"tool": "claude", "model": "claude-opus-5.5"}, "claude", "claude-opus-5.5"),
+        (
+            {"tool": "claude", "final_challenge_model": "claude-sonnet-5.5"},
+            "claude",
+            "claude-sonnet-5.5",
+        ),
+    ],
+)
+def test_final_recipe_model_follows_its_inherited_tool(
+    repo: Path, overrides: dict[str, str], expected_tool: str, expected_model: str | None
+) -> None:
+    path = repo / "final.yml"
+    path.write_text("challenger: {tool: codex}\nfinal_challenge: {model: gpt-6.2}\n")
+    config = resolve_run_config(
+        repo_root=repo, recipe_ref=str(path), overrides=overrides, default_tool_fn=lambda: "codex"
+    )
+    final = config.recipe.effective_final_challenge()
+    assert (final.tool, final.model) == (expected_tool, expected_model)

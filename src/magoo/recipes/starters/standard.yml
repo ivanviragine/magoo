@@ -1,0 +1,19 @@
+name: standard
+description: Full review with a blind baseline, nine lenses, draft challenge, and final report challenge
+baseline:
+  effort: high
+reviewers:
+  - id: reviewer
+    effort: high
+    lenses: all
+challenger:
+  effort: high
+  rigor: standard
+synthesizer:
+  effort: high
+turn_timeout: 15m
+reporting:
+  min_priority: P2
+  confidence: 70
+  max_findings: 0
+  verbosity: standard

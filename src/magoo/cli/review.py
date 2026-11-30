@@ -1,0 +1,688 @@
+"""Review target commands: ``magoo pr``, ``magoo local``, ``magoo branch``, ``magoo stash``."""
+
+from __future__ import annotations
+
+import json
+import signal
+import threading
+from pathlib import Path
+from typing import Annotated, Any, NoReturn
+
+import typer
+
+from magoo.cli import options as opt
+from magoo.ui.console import console
+
+review_app = typer.Typer(help="Run a review.", no_args_is_help=True)
+
+
+def _exit_error(
+    message: str, *, code: int = 3, as_json: bool = False, cause: Exception | None = None
+) -> NoReturn:
+    console.error(message)
+    if as_json:
+        console.raw(
+            json.dumps(
+                {
+                    "exit_code": code,
+                    "outcome": "error",
+                    "trustworthy": False,
+                    "gate_passed": None,
+                    "gate_reasons": [],
+                    "classification_status": None,
+                    "error": message,
+                },
+                indent=2,
+            )
+        )
+    if cause is not None:
+        raise typer.Exit(code) from cause
+    raise typer.Exit(code)
+
+
+def _run(
+    *,
+    repo: Path,
+    resolve_target: Any,
+    recipe: str | None,
+    overrides: dict[str, Any],
+    prior: str | None,
+    plan_id: str | None,
+    as_json: bool,
+) -> None:
+    from magoo import store
+    from magoo.engine import pipeline
+    from magoo.engine.plan import PlanError, build_plan, render_plan
+    from magoo.findings.policy import EXIT_CLEAN
+    from magoo.git.repo import GitError, get_repo_root
+    from magoo.recipes.loader import ConfigError, resolve_run_config
+    from magoo.report import post as post_mod
+    from magoo.report.render import render_result, render_run_header
+    from magoo.sandbox.related import SnapshotError
+    from magoo.targets.pr import GhError
+
+    with console.json_mode(as_json):
+        try:
+            repo_root = get_repo_root(repo.resolve())
+        except (GitError, OSError) as exc:
+            _exit_error(str(exc), as_json=as_json, cause=exc)
+
+        # JSON output suppresses delivery below. Keep an approved plan's previewed mode.
+        if as_json and plan_id is None:
+            overrides.setdefault("post", "never")
+
+        try:
+            target = resolve_target(repo_root)
+            config = resolve_run_config(
+                repo_root=repo_root,
+                trusted_source=target.trusted_source,
+                recipe_ref=recipe,
+                overrides=overrides,
+            )
+        except (ConfigError, GitError, GhError) as exc:
+            _exit_error(str(exc), as_json=as_json, cause=exc)
+
+        if target.is_empty() and prior is None:
+            if as_json:
+                console.raw(
+                    json.dumps(
+                        {
+                            "exit_code": 0,
+                            "outcome": "empty_target",
+                            "trustworthy": True,
+                            "gate_passed": None,
+                            "gate_reasons": [],
+                            "classification_status": None,
+                            "counts": {"P0": 0, "P1": 0, "P2": 0, "P3": 0},
+                            "findings": [],
+                            "target": {
+                                "kind": target.kind,
+                                "label": target.label,
+                                "base": target.base,
+                                "files_changed": len(target.files),
+                            },
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                console.warn(f"Nothing to review in {target.label}.")
+            raise typer.Exit(EXIT_CLEAN)
+
+        if target.omissions:
+            console.warn(
+                f"{len(target.omissions)} untracked input(s) were omitted from the sandbox; "
+                "context.md and target.diff list them."
+            )
+
+        try:
+            plan, inputs = build_plan(
+                repo_root=repo_root,
+                target=target,
+                config=config,
+                prior=prior,
+            )
+        except PlanError as exc:
+            _exit_error(str(exc), as_json=as_json, cause=exc)
+
+        if plan.refusals:
+            if not as_json:
+                console.untrusted(render_plan(plan))
+            _exit_error(
+                "Plan refused: " + "; ".join(plan.refusals),
+                code=2,
+                as_json=as_json,
+            )
+
+        if plan_id is not None:
+            if plan_id != plan.plan_id:
+                _exit_error(
+                    f"Plan changed since `magoo check`: current plan is `{plan.plan_id}`, "
+                    f"not `{plan_id}`. Re-run `magoo check` and confirm the updated plan.",
+                    code=2,
+                    as_json=as_json,
+                )
+            if not store.was_shown(repo_root, plan_id):
+                _exit_error(
+                    f"Plan `{plan_id}` was not shown by `magoo check` in this repository.",
+                    code=2,
+                    as_json=as_json,
+                )
+
+        if not as_json:
+            render_run_header(plan, target, config)
+
+        cancel = threading.Event()
+
+        def _on_signal(_sig: int, _frame: Any) -> None:
+            cancel.set()
+
+        prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+        try:
+            run_folder = pipeline.prepare_run(
+                repo_root=repo_root,
+                target=target,
+                config=config,
+                plan=plan,
+                inputs=inputs,
+            )
+            console.step(
+                f"Run #{run_folder.id} · reviewing {target.label} with recipe `{plan.recipe}`"
+            )
+            console.detail(f"artifacts: {run_folder.path}")
+            progress_lock = threading.Lock()
+
+            def _progress(message: str) -> None:
+                with progress_lock:
+                    console.detail(message)
+
+            result = pipeline.execute_run(
+                run_folder,
+                cancel=cancel,
+                target=target,
+                config=config,
+                on_progress=_progress,
+            )
+        except (SnapshotError, GitError, OSError, RuntimeError) as exc:
+            _exit_error(str(exc), as_json=as_json, cause=exc)
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+        if as_json:
+            console.raw(_as_json(result))
+        else:
+            render_result(result)
+            delivery_exit = _handle_delivery(
+                result, repo_root=repo_root, post_mode=config.post, post_mod=post_mod
+            )
+            if delivery_exit is not None:
+                raise typer.Exit(delivery_exit)
+
+        raise typer.Exit(result.exit_code)
+
+
+def _handle_delivery(result: Any, *, repo_root: Path, post_mode: str, post_mod: Any) -> int | None:
+    if post_mode == "never" or not result.trustworthy:
+        return None
+    if result.outcome is None or not [f for f in result.outcome.findings if f.status == "open"]:
+        return None
+    if post_mode == "draft":
+        console.hint(f"Walk or post drafted comments later: magoo post {result.run_id} --walk")
+        return None
+    from magoo import store
+    from magoo.engine.pipeline import run_dig
+    from magoo.findings.policy import EXIT_DELIVERY_FAILED
+
+    run_folder = store.RunFolder(repo_root, result.run_id)
+    try:
+        res = post_mod.execute_post(
+            run_folder,
+            repo_root=repo_root,
+            walk_interactive=(post_mode == "walk"),
+            auto=(post_mode == "auto"),
+            dig_fn=lambda fid: run_dig(run_folder, fid),
+        )
+    except post_mod.PostServiceError as exc:
+        res = {"status": exc.status, "error": str(exc)}
+    except (store.StoreError, OSError) as exc:
+        res = {"status": "failed", "error": str(exc)}
+
+    try:
+        run_folder.update_state(
+            delivery={
+                "at": store.now(),
+                "mode": post_mode,
+                "status": res["status"],
+                "error": res.get("error"),
+                "message": res.get("message"),
+                "audit_error": res.get("audit_error"),
+            }
+        )
+    except (OSError, store.StoreError) as exc:
+        console.error(f"Could not save the delivery outcome: {exc}")
+
+    if res["status"] in {"failed", "unconfirmed"}:
+        console.error(str(res["error"]))
+        if post_mode == "auto":
+            return EXIT_DELIVERY_FAILED
+    elif res.get("posted"):
+        console.success(f"Posted {res['items']} review item(s) to {res['pr']}.")
+    elif res.get("needs_confirmation"):
+        console.warn(f"Non-interactive post refused; run: {res['confirm_command']}")
+    elif res.get("message"):
+        console.info(str(res["message"]))
+    return None
+
+
+def _as_json(result: Any) -> str:
+    outcome = result.outcome if result.trustworthy else None
+    return json.dumps(
+        {
+            "run": result.run_id,
+            "exit_code": result.exit_code,
+            "trustworthy": result.trustworthy,
+            "gate_passed": result.receipts.overall_passed,
+            "gate_reasons": result.receipts.reasons,
+            "firewall_status": result.receipts.firewall_status,
+            "firewall_intact": result.receipts.firewall_status == "confirmed"
+            if result.receipts.firewall_status in {"confirmed", "failed"}
+            else None,
+            "classification_status": outcome.status if outcome else None,
+            "classification_errors": [],
+            "raw_findings_count": len(outcome.raw_findings) if outcome else 0,
+            "launch": None,
+            "omissions": [
+                {"path": str(item.relative_path), "reason": item.reason}
+                for item in (result.target.omissions if result.target else [])
+            ],
+            "trusted_configuration": result.config.audit.model_dump(mode="json")
+            if result.config
+            else {},
+            "related_repositories": result.plan.related_repositories,
+            "recipe": result.plan.recipe,
+            "plan_id": result.plan.plan_id,
+            "prior": result.plan.prior,
+            "receipts": result.receipts.model_dump(mode="json"),
+            "target": result.plan.target.model_dump(mode="json"),
+            "counts": outcome.counts() if outcome else {},
+            "status": outcome.status if outcome else None,
+            "findings": [{**f.model_dump(mode="json"), "body": f.body} for f in outcome.findings]
+            if outcome
+            else [],
+            "held_back": [h.model_dump(mode="json") for h in outcome.held_back] if outcome else [],
+            "release_checks": outcome.release_checks if outcome else [],
+            "disagreements": [d.model_dump(mode="json") for d in outcome.disagreements]
+            if outcome
+            else [],
+            "run_dir": str(result.run_dir),
+            "scratchpad": str(result.run_dir),
+            "html": str(result.run_dir / "report.html"),
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@review_app.command("branch")
+def review_branch(
+    branch: Annotated[str, typer.Argument(help="Branch (or commit-ish) to review.")],
+    base: Annotated[
+        str | None, typer.Option("--base", "-b", help="Ref to measure against. Auto-detected.")
+    ] = None,
+    repo: opt.RepoOpt = Path("."),
+    recipe: opt.RecipeOpt = None,
+    tool: opt.Tool = None,
+    model: opt.Model = None,
+    effort: opt.Effort = None,
+    baseline_tool: opt.BaselineTool = None,
+    baseline_model: opt.BaselineModel = None,
+    baseline_effort: opt.BaselineEffort = None,
+    no_baseline: opt.NoBaseline = None,
+    challenge_tool: opt.ChallengeTool = None,
+    challenge_model: opt.ChallengeModel = None,
+    challenge_effort: opt.ChallengeEffort = None,
+    synthesizer_tool: opt.SynthesizerTool = None,
+    synthesizer_model: opt.SynthesizerModel = None,
+    synthesizer_effort: opt.SynthesizerEffort = None,
+    final_challenge_tool: opt.FinalChallengeTool = None,
+    final_challenge_model: opt.FinalChallengeModel = None,
+    final_challenge_effort: opt.FinalChallengeEffort = None,
+    seat: opt.ReviewerSeatOpt = None,
+    seat_options: opt.SeatOptions = None,
+    providers: opt.ProvidersOpt = None,
+    rigor: opt.Rigor = None,
+    lens: opt.Lens = None,
+    weight: opt.Weight = None,
+    instruction: opt.Instruction = None,
+    context: opt.Context = None,
+    no_auto_context: opt.NoAutoContext = False,
+    extra_repos: opt.ExtraRepos = None,
+    release_context: opt.ReleaseContextOpt = None,
+    min_priority: opt.MinPriority = None,
+    confidence: opt.Confidence = None,
+    max_findings: opt.MaxFindings = None,
+    verbosity: opt.VerbosityOpt = None,
+    post: opt.Post = None,
+    max_comments: opt.MaxComments = None,
+    prior: opt.Prior = None,
+    plan_id: opt.PlanId = None,
+    timeout: opt.Timeout = None,
+    keep_worktree: opt.KeepWorktree = None,
+    as_json: opt.Json = False,
+) -> None:
+    """Review what a branch adds on top of its base."""
+    from magoo.targets import branch as branch_target
+
+    _run(
+        repo=repo,
+        resolve_target=lambda root: branch_target.resolve(root, branch, base),
+        recipe=recipe,
+        overrides=opt.collect(
+            tool=tool,
+            model=model,
+            effort=effort,
+            baseline_tool=baseline_tool,
+            baseline_model=baseline_model,
+            baseline_effort=baseline_effort,
+            no_baseline=no_baseline,
+            challenge_tool=challenge_tool,
+            challenge_model=challenge_model,
+            challenge_effort=challenge_effort,
+            synthesizer_tool=synthesizer_tool,
+            synthesizer_model=synthesizer_model,
+            synthesizer_effort=synthesizer_effort,
+            final_challenge_tool=final_challenge_tool,
+            final_challenge_model=final_challenge_model,
+            final_challenge_effort=final_challenge_effort,
+            seat=seat,
+            seat_options=seat_options,
+            providers=providers,
+            rigor=rigor,
+            lens=lens,
+            weight=weight,
+            instruction=instruction,
+            context=context,
+            no_auto_context=no_auto_context,
+            extra_repos=extra_repos,
+            release_context=release_context,
+            min_priority=min_priority,
+            confidence=confidence,
+            max_findings=max_findings,
+            verbosity=verbosity,
+            post=post,
+            max_comments=max_comments,
+            timeout=timeout,
+            keep_worktree=keep_worktree,
+        ),
+        prior=prior,
+        plan_id=plan_id,
+        as_json=as_json,
+    )
+
+
+@review_app.command("pr")
+def review_pr(
+    number: Annotated[int, typer.Argument(help="Pull request number.")],
+    base: Annotated[
+        str | None,
+        typer.Option("--base", "-b", help="Compare against this ref instead of the PR's base."),
+    ] = None,
+    repo: opt.RepoOpt = Path("."),
+    recipe: opt.RecipeOpt = None,
+    tool: opt.Tool = None,
+    model: opt.Model = None,
+    effort: opt.Effort = None,
+    baseline_tool: opt.BaselineTool = None,
+    baseline_model: opt.BaselineModel = None,
+    baseline_effort: opt.BaselineEffort = None,
+    no_baseline: opt.NoBaseline = None,
+    challenge_tool: opt.ChallengeTool = None,
+    challenge_model: opt.ChallengeModel = None,
+    challenge_effort: opt.ChallengeEffort = None,
+    synthesizer_tool: opt.SynthesizerTool = None,
+    synthesizer_model: opt.SynthesizerModel = None,
+    synthesizer_effort: opt.SynthesizerEffort = None,
+    final_challenge_tool: opt.FinalChallengeTool = None,
+    final_challenge_model: opt.FinalChallengeModel = None,
+    final_challenge_effort: opt.FinalChallengeEffort = None,
+    seat: opt.ReviewerSeatOpt = None,
+    seat_options: opt.SeatOptions = None,
+    providers: opt.ProvidersOpt = None,
+    rigor: opt.Rigor = None,
+    lens: opt.Lens = None,
+    weight: opt.Weight = None,
+    instruction: opt.Instruction = None,
+    context: opt.Context = None,
+    no_auto_context: opt.NoAutoContext = False,
+    extra_repos: opt.ExtraRepos = None,
+    release_context: opt.ReleaseContextOpt = None,
+    min_priority: opt.MinPriority = None,
+    confidence: opt.Confidence = None,
+    max_findings: opt.MaxFindings = None,
+    verbosity: opt.VerbosityOpt = None,
+    post: opt.Post = None,
+    max_comments: opt.MaxComments = None,
+    prior: opt.Prior = None,
+    plan_id: opt.PlanId = None,
+    timeout: opt.Timeout = None,
+    keep_worktree: opt.KeepWorktree = None,
+    as_json: opt.Json = False,
+) -> None:
+    """Review a GitHub pull request."""
+    from magoo.targets import pr as pr_target
+
+    _run(
+        repo=repo,
+        resolve_target=lambda root: pr_target.resolve(root, number, base),
+        recipe=recipe,
+        overrides=opt.collect(
+            tool=tool,
+            model=model,
+            effort=effort,
+            baseline_tool=baseline_tool,
+            baseline_model=baseline_model,
+            baseline_effort=baseline_effort,
+            no_baseline=no_baseline,
+            challenge_tool=challenge_tool,
+            challenge_model=challenge_model,
+            challenge_effort=challenge_effort,
+            synthesizer_tool=synthesizer_tool,
+            synthesizer_model=synthesizer_model,
+            synthesizer_effort=synthesizer_effort,
+            final_challenge_tool=final_challenge_tool,
+            final_challenge_model=final_challenge_model,
+            final_challenge_effort=final_challenge_effort,
+            seat=seat,
+            seat_options=seat_options,
+            providers=providers,
+            rigor=rigor,
+            lens=lens,
+            weight=weight,
+            instruction=instruction,
+            context=context,
+            no_auto_context=no_auto_context,
+            extra_repos=extra_repos,
+            release_context=release_context,
+            min_priority=min_priority,
+            confidence=confidence,
+            max_findings=max_findings,
+            verbosity=verbosity,
+            post=post,
+            max_comments=max_comments,
+            timeout=timeout,
+            keep_worktree=keep_worktree,
+        ),
+        prior=prior,
+        plan_id=plan_id,
+        as_json=as_json,
+    )
+
+
+@review_app.command("local")
+def review_local(
+    staged: Annotated[bool, typer.Option("--staged", help="Review only staged changes.")] = False,
+    repo: opt.RepoOpt = Path("."),
+    recipe: opt.RecipeOpt = None,
+    tool: opt.Tool = None,
+    model: opt.Model = None,
+    effort: opt.Effort = None,
+    baseline_tool: opt.BaselineTool = None,
+    baseline_model: opt.BaselineModel = None,
+    baseline_effort: opt.BaselineEffort = None,
+    no_baseline: opt.NoBaseline = None,
+    challenge_tool: opt.ChallengeTool = None,
+    challenge_model: opt.ChallengeModel = None,
+    challenge_effort: opt.ChallengeEffort = None,
+    synthesizer_tool: opt.SynthesizerTool = None,
+    synthesizer_model: opt.SynthesizerModel = None,
+    synthesizer_effort: opt.SynthesizerEffort = None,
+    final_challenge_tool: opt.FinalChallengeTool = None,
+    final_challenge_model: opt.FinalChallengeModel = None,
+    final_challenge_effort: opt.FinalChallengeEffort = None,
+    seat: opt.ReviewerSeatOpt = None,
+    seat_options: opt.SeatOptions = None,
+    providers: opt.ProvidersOpt = None,
+    rigor: opt.Rigor = None,
+    lens: opt.Lens = None,
+    weight: opt.Weight = None,
+    instruction: opt.Instruction = None,
+    context: opt.Context = None,
+    no_auto_context: opt.NoAutoContext = False,
+    extra_repos: opt.ExtraRepos = None,
+    release_context: opt.ReleaseContextOpt = None,
+    min_priority: opt.MinPriority = None,
+    confidence: opt.Confidence = None,
+    max_findings: opt.MaxFindings = None,
+    verbosity: opt.VerbosityOpt = None,
+    post: opt.Post = None,
+    max_comments: opt.MaxComments = None,
+    prior: opt.Prior = None,
+    plan_id: opt.PlanId = None,
+    timeout: opt.Timeout = None,
+    keep_worktree: opt.KeepWorktree = None,
+    as_json: opt.Json = False,
+) -> None:
+    """Review uncommitted work. Your working tree is never modified."""
+    from magoo.targets import local as local_target
+
+    _run(
+        repo=repo,
+        resolve_target=lambda root: local_target.resolve(root, staged_only=staged),
+        recipe=recipe,
+        overrides=opt.collect(
+            tool=tool,
+            model=model,
+            effort=effort,
+            baseline_tool=baseline_tool,
+            baseline_model=baseline_model,
+            baseline_effort=baseline_effort,
+            no_baseline=no_baseline,
+            challenge_tool=challenge_tool,
+            challenge_model=challenge_model,
+            challenge_effort=challenge_effort,
+            synthesizer_tool=synthesizer_tool,
+            synthesizer_model=synthesizer_model,
+            synthesizer_effort=synthesizer_effort,
+            final_challenge_tool=final_challenge_tool,
+            final_challenge_model=final_challenge_model,
+            final_challenge_effort=final_challenge_effort,
+            seat=seat,
+            seat_options=seat_options,
+            providers=providers,
+            rigor=rigor,
+            lens=lens,
+            weight=weight,
+            instruction=instruction,
+            context=context,
+            no_auto_context=no_auto_context,
+            extra_repos=extra_repos,
+            release_context=release_context,
+            min_priority=min_priority,
+            confidence=confidence,
+            max_findings=max_findings,
+            verbosity=verbosity,
+            post=post,
+            max_comments=max_comments,
+            timeout=timeout,
+            keep_worktree=keep_worktree,
+        ),
+        prior=prior,
+        plan_id=plan_id,
+        as_json=as_json,
+    )
+
+
+@review_app.command("stash")
+def review_stash(
+    ref: Annotated[str, typer.Argument(help="Stash ref, e.g. stash@{0} or 0.")] = "stash@{0}",
+    repo: opt.RepoOpt = Path("."),
+    recipe: opt.RecipeOpt = None,
+    tool: opt.Tool = None,
+    model: opt.Model = None,
+    effort: opt.Effort = None,
+    baseline_tool: opt.BaselineTool = None,
+    baseline_model: opt.BaselineModel = None,
+    baseline_effort: opt.BaselineEffort = None,
+    no_baseline: opt.NoBaseline = None,
+    challenge_tool: opt.ChallengeTool = None,
+    challenge_model: opt.ChallengeModel = None,
+    challenge_effort: opt.ChallengeEffort = None,
+    synthesizer_tool: opt.SynthesizerTool = None,
+    synthesizer_model: opt.SynthesizerModel = None,
+    synthesizer_effort: opt.SynthesizerEffort = None,
+    final_challenge_tool: opt.FinalChallengeTool = None,
+    final_challenge_model: opt.FinalChallengeModel = None,
+    final_challenge_effort: opt.FinalChallengeEffort = None,
+    seat: opt.ReviewerSeatOpt = None,
+    seat_options: opt.SeatOptions = None,
+    providers: opt.ProvidersOpt = None,
+    rigor: opt.Rigor = None,
+    lens: opt.Lens = None,
+    weight: opt.Weight = None,
+    instruction: opt.Instruction = None,
+    context: opt.Context = None,
+    no_auto_context: opt.NoAutoContext = False,
+    extra_repos: opt.ExtraRepos = None,
+    release_context: opt.ReleaseContextOpt = None,
+    min_priority: opt.MinPriority = None,
+    confidence: opt.Confidence = None,
+    max_findings: opt.MaxFindings = None,
+    verbosity: opt.VerbosityOpt = None,
+    post: opt.Post = None,
+    max_comments: opt.MaxComments = None,
+    prior: opt.Prior = None,
+    plan_id: opt.PlanId = None,
+    timeout: opt.Timeout = None,
+    keep_worktree: opt.KeepWorktree = None,
+    as_json: opt.Json = False,
+) -> None:
+    """Review a stash entry without disturbing the stash list."""
+    from magoo.targets import stash as stash_target
+
+    _run(
+        repo=repo,
+        resolve_target=lambda root: stash_target.resolve(root, ref),
+        recipe=recipe,
+        overrides=opt.collect(
+            tool=tool,
+            model=model,
+            effort=effort,
+            baseline_tool=baseline_tool,
+            baseline_model=baseline_model,
+            baseline_effort=baseline_effort,
+            no_baseline=no_baseline,
+            challenge_tool=challenge_tool,
+            challenge_model=challenge_model,
+            challenge_effort=challenge_effort,
+            synthesizer_tool=synthesizer_tool,
+            synthesizer_model=synthesizer_model,
+            synthesizer_effort=synthesizer_effort,
+            final_challenge_tool=final_challenge_tool,
+            final_challenge_model=final_challenge_model,
+            final_challenge_effort=final_challenge_effort,
+            seat=seat,
+            seat_options=seat_options,
+            providers=providers,
+            rigor=rigor,
+            lens=lens,
+            weight=weight,
+            instruction=instruction,
+            context=context,
+            no_auto_context=no_auto_context,
+            extra_repos=extra_repos,
+            release_context=release_context,
+            min_priority=min_priority,
+            confidence=confidence,
+            max_findings=max_findings,
+            verbosity=verbosity,
+            post=post,
+            max_comments=max_comments,
+            timeout=timeout,
+            keep_worktree=keep_worktree,
+        ),
+        prior=prior,
+        plan_id=plan_id,
+        as_json=as_json,
+    )

@@ -1,0 +1,165 @@
+# Configuration and recipes
+
+Recipes assign review work to tools and models and define how confirmed findings
+are reported. Use `magoo tools` for installed model and effort options,
+`magoo explain -r deep` for resolved settings, and `magoo check pr 2469 -r deep`
+for the exact plan for a target.
+
+## Built-in recipes
+
+| Recipe | Review strategy | Reporting policy |
+| --- | --- | --- |
+| `quick` | One all-lens reviewer and medium-effort model turns | P1 and above, confidence 80, up to 5 findings, concise |
+| `standard` (default) | One all-lens reviewer and high-effort model turns | P2 and above, confidence 70, standard |
+| `deep` | Blind Codex baseline, four parallel specialists on Codex, Claude, and Antigravity CLI, strict draft challenge | P2 and above, confidence 70, standard |
+| `paranoid` | The same specialists with more effort on security and challenge, strict draft challenge | P3 and above, confidence 50, detailed |
+| `ci` | One all-lens reviewer, high effort, strict draft challenge | P1 and above, confidence 85, up to 8 findings, concise |
+
+Every new review plan runs Phases 0–9, including model turns with empty
+candidate lists. Phase 9 runs in a fresh session and inherits the draft
+challenger's configuration unless you customize it. Older recipe files with
+`baseline: null` inherit the challenger's tool, model, and effort for the
+diff-only baseline. Saved runs retain their original plan on resume.
+
+## Per-run CLI options
+
+The same review options work on `pr`, `branch`, `local`, and `stash` and on their
+`magoo check` subcommands. `magoo explain` resolves the configuration against
+`HEAD` and can show the prompt for a specific stage. Use `check` for target
+material, provider preflight, and the reproducible review command.
+
+| Area | Options |
+| --- | --- |
+| Target | `-C` / `--repo-path`, `--staged` on `local`, `--base` on `branch` or `pr` |
+| Recipe and default seat settings | `-r` / `--recipe` (alias `--preset`), `-t` / `--tool`, `-m` / `--model`, `-e` / `--effort` |
+| Stage settings | `--baseline-tool`, `--baseline-model`, `--baseline-effort`. The same suffixes work with `--challenge-`, `--synthesizer-`, and `--final-challenge-`. Set draft challenge rigor with `--rigor standard` or `--rigor strict`. |
+| Reviewers and seat resources | `--seat` (alias `--reviewer`), `--seat-options` |
+| Scope and context | `--lens`, `-w` / `--weight`, `-i` / `--instruction`, `--context`, `--no-auto-context`, `--repo`, `--release-context` |
+| Reporting and PR delivery | `--min-priority`, `--confidence`, `--max-findings`, `--verbosity`, `--post`, `--max-comments`, `--json` |
+| Execution and follow-up | `--providers`, `--timeout` (seconds, up to 21600), `--keep-worktree`, `--prior`, `--plan` (review only) |
+
+- Repeat `--seat LENSES:TOOL[:MODEL[:EFFORT]]` to replace the recipe's reviewer
+  seats. `--seat security:claude::high` uses Claude's default model with high
+  effort. Separate multiple lenses with commas.
+- Repeat `--lens` to restrict coverage. Repeat `--weight` to emphasize lenses
+  while keeping the configured coverage. The nine lenses are `correctness`,
+  `error-handling`, `concurrency`, `security`, `data-contracts`, `interfaces`,
+  `performance`, `tests`, and `config-rollout`.
+- `--providers openai,anthropic` or repeated `--providers` flags restrict the
+  provider companies. `--providers any` removes a recipe's restriction.
+- `--context` accepts literal text or a file path. `--no-auto-context` skips
+  automatic discovery of `REVIEW.md`, `.review.md`, and `.magoo/REVIEW.md`.
+  Explicit context and context listed in trusted project configuration still
+  apply. `--repo` adds a read-only snapshot of a related Git repository.
+- `--release-context` takes `hotfix`, `routine`, or `low-stakes`. Reporting
+  thresholds apply after Phase 9. `--max-findings 0` leaves the count uncapped,
+  and the count limit always keeps eligible P0s.
+- `--post` takes `never`, `draft`, `walk`, or `auto`. The plan pins the delivery
+  mode, comment cap, and worktree retention. Get a fresh plan when changing
+  those settings. Add `--json` to the generated review command to suppress
+  delivery and get a machine-readable result.
+  [GitHub comment delivery](comment-delivery.md)
+
+### Per-seat resources
+
+Use `--seat-options 'SEAT=JSON'` to set a seat's instructions, skills, MCP
+servers, or search-command access. Use a reviewer ID as shown by `check` or
+`explain`, or use `challenger`, `synthesizer`, or `final-challenge`. The blind
+baseline takes only its diff and its tool/model/effort configuration.
+
+```bash
+magoo check local -r standard \
+  --seat-options 'reviewer={"instructions":"Check migration rollback paths."}' \
+  --seat-options 'final-challenge={"skills":[".magoo/skills/db-review"],"search_commands":true}'
+```
+
+A later `--seat-options` value replaces earlier values for the keys it names.
+Use `null` to clear instructions, `[]` to clear a skill or server list, and
+`false` to turn search commands off. `instructions` can also name a prompt file.
+Skill paths point to folders containing `SKILL.md`. `mcp` names servers in the
+invoking checkout's `.mcp.json`. For trusted repository recipes, relative
+instruction and skill files resolve from the pinned trusted tree. A trusted
+repository recipe cannot enable MCP on its own. Use an explicit seat option,
+personal recipe, or explicit YAML path to authorize servers. Preflight still
+requires the backend to enforce read-only turns with the requested resources.
+[Trust and isolation](trust-and-isolation.md)
+
+## Save a custom recipe
+
+Clone a starter into `~/.magoo/recipes/` with
+`magoo recipe new my-team --from deep --user`, commit a recipe under
+`.magoo/recipes/` in your base branch, or pass a local YAML file via `-r`.
+`magoo recipe new my-team --interactive --user` opens a terminal recipe builder.
+`magoo start` lets you edit run options and preview the plan before launching.
+
+```yaml
+name: multi-model
+description: Blind Codex baseline with a separate final challenge
+providers: [openai, anthropic]
+baseline:
+  tool: codex
+  model: gpt-6.2
+  effort: high
+reviewers:
+  - id: reviewer
+    tool: claude
+    model: claude-opus-5.5
+    lenses: all
+challenger:
+  tool: claude
+  model: claude-opus-5.5
+  effort: high
+  rigor: strict
+synthesizer:
+  tool: claude
+  model: claude-opus-5.5
+  effort: high
+final_challenge:
+  tool: codex
+  model: gpt-6.2
+  effort: high
+turn_timeout: 20m
+reporting:
+  min_priority: P2
+  confidence: 70
+  max_findings: 0
+  verbosity: standard
+  max_comments: 10
+```
+
+### How settings resolve
+
+- **Recipe selection** uses `--recipe`, then trusted project config, then the
+  `recipe` setting in `~/.magoo/config.yml`, then `standard`.
+- **Seat settings** use stage-specific CLI options or explicit reviewer seat
+  fields, then global CLI options, then the recipe, then applicable user and
+  detected tool defaults. A configured `final_challenge` can omit fields to
+  inherit from the draft challenger. Without that block, Phase 9 inherits the
+  resolved challenger before applying its own overrides.
+- **Reporting** uses explicit flags over project reporting settings over the
+  recipe. Raising the comment cap in trusted config requires explicit CLI
+  authority. **Providers** use the CLI allowlist, then the recipe, then trusted
+  project or user settings.
+- **Context** combines auto-discovered trusted files, trusted project context,
+  and explicit CLI context. Set `MAGOO_HOME` to use another user config,
+  recipe, and run-storage directory.
+
+## Trusted project configuration
+
+`.magoo.yml` or `.magoo.yaml` can set project focus, reporting defaults, and
+context. Repository configuration and named repository recipes are read from
+the pinned trusted Git revision.
+
+```yaml
+recipe: standard
+min_priority: P1
+confidence: 80
+weight: [security, data-contracts]
+context:
+  - "Money is stored in integer cents."
+  - file: docs/review-rules.md
+```
+
+Use `{file: path}` to load a regular UTF-8 file from the same revision. Context
+strings are literal. Project config cannot authorize automatic posting, global
+tool or model overrides, MCP access, or additional repository snapshots.

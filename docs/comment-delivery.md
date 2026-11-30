@@ -1,0 +1,41 @@
+# GitHub comment delivery
+
+`magoo pr <number>` uses `--post draft` by default. Completed PR reviews prepare
+local findings and draft comments. Use `--post never` for a review with no
+delivery step, or `--json` to return structured results and suppress delivery.
+Use `--post walk` to review the comments interactively, or explicitly pass
+`--post auto` for unattended delivery.
+
+## Preview and post a completed review
+
+```bash
+magoo post last --markdown
+magoo post last --walk
+```
+
+`--markdown` formats the saved comments offline. To approve the exact live PR
+payload from a script, run `magoo post last` in a non-interactive shell. It
+checks the current PR and prints the preview and confirmation command. Run that
+command with `--confirm <digest>` to submit the matching payload. The live
+preview can omit comments already on the PR. Keep the same `--finding` and
+`--max-comments` values for preview and confirmation. `magoo post last --auto`
+skips confirmation and still runs the delivery checks.
+
+`--walk` lets you keep or skip each draft, edit its body in `$EDITOR`, see the
+finding evidence, or ask a focused read-only follow-up. You see the final
+payload before approving it on an interactive terminal.
+
+## Checks before submission
+
+- Magoo submits kept comments in one GitHub review with the `COMMENT` event.
+- Inline anchors are checked against the pinned PR diff. Out-of-hunk findings
+  become notes in the review body.
+- Live base and head SHAs must match the reviewed PR. If the PR moved, rerun
+  the review. A run using a different comparison base can preview comments
+  offline and requires a fresh review against the PR's own base for delivery.
+- Equivalent discussion and inline comments are skipped. Submitted items carry
+  the reviewed commit and submissions are recorded in `posts.jsonl`. Check
+  GitHub before retrying an `unconfirmed` submission.
+
+Resolving a GitHub PR and submitting a review require an authenticated `gh` CLI.
+[Artifacts and exit codes](artifacts-and-exit-codes.md)

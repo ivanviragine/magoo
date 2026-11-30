@@ -1,0 +1,690 @@
+"""CLI tests for runs, report, note, dismiss, post, recipe, setup, and explain."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from crossby import api
+from crossby.api import (
+    AskRequest,
+    AskResult,
+    AskStatus,
+    CliProvenance,
+    JsonOutput,
+    Restriction,
+    RestrictionChannel,
+    RestrictionState,
+    UsageReport,
+)
+from typer.testing import CliRunner
+
+from magoo import store
+from magoo.cli.main import app
+from magoo.engine import pipeline
+from magoo.engine.plan import Plan, build_plan
+from magoo.engine.receipts import RunReceipts
+from magoo.findings.evidence import load_outcome
+from magoo.findings.models import Finding
+from magoo.method.artifacts import render_comments_draft_md
+from magoo.method.lenses import LENSES
+from magoo.recipes.loader import resolve_run_config
+from magoo.report import walk as walk_mod
+from magoo.targets import branch as branch_target
+from magoo.targets.base import PullRequestIdentity
+
+
+def _preflight(request: AskRequest, **_kwargs: object) -> api.PreflightReport:
+    return api.PreflightReport(
+        provenance=CliProvenance(tool=request.backend.tool, installed_version="1.0.0"),
+        restrictions=(
+            Restriction(channel=RestrictionChannel.FILE_EDITS, state=RestrictionState.ENFORCED),
+            Restriction(channel=RestrictionChannel.SHELL_WRITES, state=RestrictionState.ENFORCED),
+        ),
+        unmet=(),
+    )
+
+
+def _seed_pr_run(
+    repo_with_branch: Path,
+    tmp_path: Path,
+    *,
+    priority: str = "P1",
+    comparison_base_sha: str | None = None,
+) -> store.RunFolder:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    target.kind = "pr"
+    target.label = "#42 Add div"
+    target.pull_request = PullRequestIdentity(
+        number=42,
+        base_nwo="acme/demo",
+        reviewed_head_sha="head-sha-1",
+        reviewed_base_sha="base-sha-1",
+        comparison_base_sha=comparison_base_sha,
+    )
+    cfg = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="quick",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=cfg,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    folder = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=cfg, plan=plan, inputs=inputs
+    )
+
+    def fake_ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        payload: dict[str, object]
+        if "blind baseline code review" in request.prompt:
+            payload = {"concerns": [], "no_concerns_reason": "No baseline findings."}
+        elif "Final Challenge (Phase 9)" in request.prompt:
+            payload = {
+                "verdicts": [
+                    {
+                        "id": "F1",
+                        "verdict": "confirmed",
+                        "priority": priority,
+                        "evidence": "app.py:6 executes division with no zero check.",
+                    }
+                ],
+                "review_complete": True,
+                "summary": "Found one reachable issue.",
+            }
+        elif "Phases 2-4" in request.prompt:
+            payload = {
+                "comprehension": {
+                    "purpose": "Add div()",
+                    "files": [{"path": "app.py", "role": "math"}],
+                    "flow": "div returns a/b",
+                },
+                "lens_notes": [{"lens": s, "notes": "Checked."} for s in LENSES],
+                "findings": [
+                    {
+                        "title": "Division by zero",
+                        "lens": "correctness",
+                        "location": "app.py:6",
+                        "evidence": "b may be 0",
+                        "quote": "return a / b",
+                        "why": "crashes",
+                    }
+                ],
+            }
+        elif "Phase 5 (Adversarial Challenge)" in request.prompt:
+            payload = {
+                "verdicts": [
+                    {
+                        "id": "F1",
+                        "verdict": "confirmed",
+                        "challenge": "No guard.",
+                        "plausibility": "Reachable.",
+                        "dominance": "Distinct.",
+                        "specificity": "Introduced.",
+                        "evidence": "app.py:6",
+                    }
+                ],
+            }
+        else:
+            assert "Phases 7-8" in request.prompt
+            payload = {
+                "reconciliation": {
+                    "in_both": [],
+                    "baseline_only": [],
+                    "method_only": [
+                        {"finding_id": "F1", "kept": True, "reason": "Confirmed in code."}
+                    ],
+                },
+                "status": "findings",
+                "findings": [
+                    {
+                        "id": "F1",
+                        "source_ids": ["F1"],
+                        "title": "Division by zero",
+                        "priority": priority,
+                        "severity": "Major",
+                        "introduced": "introduced",
+                        "confidence": 95,
+                        "location": "app.py:6",
+                        "side": "RIGHT",
+                        "quote": "return a / b",
+                        "evidence": "b can be 0",
+                        "impact": "ZeroDivisionError",
+                        "action": "Check b == 0",
+                        "suggestion": (
+                            "    if b == 0:\n        raise ValueError('zero')\n    return a / b"
+                        ),
+                        "challenge_summary": "Confirmed.",
+                    }
+                ],
+                "release_checks": [],
+                "dropped": [],
+                "disagreements": [],
+                "prior_verdicts": [],
+            }
+        return AskResult(
+            status=AskStatus.SUCCEEDED,
+            output=JsonOutput(value=payload),
+            duration_seconds=0.5,
+            usage=UsageReport(tool_steps=2, source="test"),
+            provenance=CliProvenance(tool=request.backend.tool, installed_version="1.0.0"),
+            delivery="prompt",
+            restrictions=tuple(
+                Restriction(channel=channel, state=RestrictionState.ENFORCED)
+                for channel in request.require_blocked
+            ),
+        )
+
+    res = pipeline.execute_run(folder, ask=fake_ask, target=target, config=cfg)
+    assert res.trustworthy, res.receipts.reasons
+    return folder
+
+
+@pytest.mark.parametrize(("priority", "exit_code"), [("P1", 1), ("P0", 2)])
+def test_resume_completed_review_keeps_saved_blocking_exit_code(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, priority: str, exit_code: int
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path, priority=priority)
+    events = folder.events.read_bytes()
+    result = CliRunner().invoke(
+        app, ["resume", str(folder.id), "-C", str(repo_with_branch), "--json"]
+    )
+
+    assert result.exit_code == exit_code
+    payload = json.loads(result.stdout)
+    assert payload["exit_code"] == exit_code
+    assert payload["counts"][priority] == 1
+    assert folder.events.read_bytes() == events
+
+
+def test_runs_report_note_dismiss_explain_recipe_and_setup(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path)
+    runner = CliRunner()
+
+    runs_res = runner.invoke(app, ["runs", "-C", str(repo_with_branch), "--json"])
+    assert runs_res.exit_code == 0
+    assert json.loads(runs_res.stdout)["runs"][0]["run"] == folder.id
+
+    rep_res = runner.invoke(app, ["report", "last", "-C", str(repo_with_branch), "--json"])
+    assert rep_res.exit_code == 0
+    assert json.loads(rep_res.stdout)["counts"]["P1"] == 1
+
+    note_res = runner.invoke(
+        app, ["note", "F1", "--text", "fixed locally", "-C", str(repo_with_branch)]
+    )
+    assert note_res.exit_code == 0
+
+    dis_res = runner.invoke(
+        app, ["dismiss", "F1", "--note", "intentional", "-C", str(repo_with_branch)]
+    )
+    assert dis_res.exit_code == 0
+
+    exp_res = runner.invoke(
+        app, ["explain", "-r", "deep", "--stage", "baseline", "-C", str(repo_with_branch)]
+    )
+    assert exp_res.exit_code == 0
+    assert "blind baseline" in exp_res.stdout.lower()
+
+    rec_list = runner.invoke(app, ["recipe", "list", "-C", str(repo_with_branch), "--json"])
+    assert rec_list.exit_code == 0
+    assert "deep" in json.loads(rec_list.stdout)["starters"]
+
+    rec_new = runner.invoke(
+        app,
+        ["recipe", "new", "custom-sec", "--from", "deep", "--user", "-C", str(repo_with_branch)],
+    )
+    assert rec_new.exit_code == 0
+    assert (magoo_home / "recipes" / "custom-sec.yml").is_file()
+
+    setup_res = runner.invoke(app, ["setup", "--tool", "claude", "-C", str(repo_with_branch)])
+    assert setup_res.exit_code == 0
+    assert (repo_with_branch / ".claude" / "skills" / "magoo" / "SKILL.md").is_file()
+    assert (repo_with_branch / ".claude" / "skills" / "magoo-recipe" / "SKILL.md").is_file()
+
+
+def test_tools_report_open_setup_global_and_interactive_recipe_wizard(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import webbrowser
+
+    from crossby.ui import prompts as crossby_prompts
+
+    from magoo.engine import catalog
+
+    folder = _seed_pr_run(repo_with_branch, tmp_path)
+    runner = CliRunner()
+
+    fake_tools = [
+        {
+            "id": "claude",
+            "name": "Claude Code",
+            "installed": True,
+            "models": [{"id": "claude-opus-5.5", "tier": "high", "family": "anthropic"}],
+            "takes_model": True,
+            "efforts": ["low", "medium", "high"],
+        },
+        {
+            "id": "codex",
+            "name": "OpenAI Codex",
+            "installed": True,
+            "models": [{"id": "gpt-6.2", "tier": "high", "family": "openai"}],
+            "takes_model": True,
+            "efforts": ["medium", "high", "xhigh"],
+        },
+    ]
+    monkeypatch.setattr(catalog, "tools", lambda: fake_tools)
+
+    tools_res = runner.invoke(app, ["tools", "--json"])
+    assert tools_res.exit_code == 0, tools_res.output
+    tools_data = json.loads(tools_res.stdout)["tools"]
+    assert len(tools_data) == 2
+    assert tools_data[0]["supports_response_schema"] is True
+
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    rep_open = runner.invoke(app, ["report", str(folder.id), "--open", "-C", str(repo_with_branch)])
+    assert rep_open.exit_code == 0, rep_open.output
+    assert len(opened) == 1 and opened[0].endswith("report.html")
+
+    # `magoo setup --global` installs both skills into fake home!
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    global_setup = runner.invoke(app, ["setup", "--global", "--tool", "antigravity"])
+    assert global_setup.exit_code == 0, global_setup.output
+    assert (fake_home / ".gemini" / "antigravity-cli" / "skills" / "magoo" / "SKILL.md").is_file()
+    assert (
+        fake_home / ".gemini" / "antigravity-cli" / "skills" / "magoo-recipe" / "SKILL.md"
+    ).is_file()
+
+    # Interactive recipe builder (`magoo recipe new --interactive --user`).
+    monkeypatch.setattr(crossby_prompts, "is_tty", lambda: True)
+    inputs = iter(["My custom recipe", "security", "", "75", "0"])
+    confirms = iter([False, True, False, True])
+    selects = iter(
+        [
+            2,  # baseline tool -> codex
+            1,  # baseline model -> gpt-6.2
+            3,  # baseline effort -> xhigh
+            1,  # reviewer #1 lens mode -> specific lenses
+            1,  # reviewer #1 tool -> claude
+            1,  # reviewer #1 model -> claude-opus-5.5
+            3,  # reviewer #1 effort -> high
+            1,  # challenger tool -> claude
+            1,  # challenger model -> claude-opus-5.5
+            3,  # challenger effort -> high
+            1,  # challenger rigor -> strict
+            2,  # final challenge tool -> codex
+            1,  # final challenge model -> gpt-6.2
+            2,  # final challenge effort -> high
+            2,  # reporting min_priority -> P2
+            1,  # reporting verbosity -> standard
+            1,  # providers -> lock to inferred companies
+        ]
+    )
+    multi_selects = iter([[3]])  # security lens
+
+    monkeypatch.setattr(crossby_prompts, "input_prompt", lambda *_a, **_k: next(inputs))
+    monkeypatch.setattr(crossby_prompts, "confirm", lambda *_a, **_k: next(confirms))
+    monkeypatch.setattr(crossby_prompts, "select", lambda *_a, **_k: next(selects))
+    monkeypatch.setattr(crossby_prompts, "multi_select", lambda *_a, **_k: next(multi_selects))
+
+    wiz_res = runner.invoke(
+        app, ["recipe", "new", "wiz-sec", "--interactive", "--user", "-C", str(repo_with_branch)]
+    )
+    assert wiz_res.exit_code == 0, wiz_res.output
+    written = magoo_home / "recipes" / "wiz-sec.yml"
+    assert written.is_file()
+    text = written.read_text(encoding="utf-8")
+    assert "tool: codex" in text and "tool: claude" in text and "rigor: strict" in text
+    assert "final_challenge:\n  tool: codex" in text
+
+
+def test_post_increased_cap_preserves_edits_and_adds_missing_inline_drafts(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path)
+    plan = store.read_json(folder.plan)
+    plan["reporting"]["max_comments"] = 1
+    store.write_json(folder.plan, plan)
+    outcome = store.read_json(folder.findings_json)
+    second = {
+        **outcome["findings"][0],
+        "id": "F2",
+        "title": "Incomplete utility",
+        "location": "util.py:2",
+        "suggestion": "    return None",
+    }
+    outcome["findings"].append(second)
+    outcome["raw_findings"].append(second)
+    store.write_json(folder.findings_json, outcome)
+    saved = folder.comments_draft_md.read_text(encoding="utf-8").replace(
+        "b can be 0", "This sentence was edited after the review."
+    )
+    folder.comments_draft_md.write_text(saved, encoding="utf-8")
+
+    args = ["post", str(folder.id), "--markdown", "-C", str(repo_with_branch)]
+    default = CliRunner().invoke(app, args)
+    expanded = CliRunner().invoke(app, [*args, "--max-comments", "2"])
+
+    assert default.exit_code == expanded.exit_code == 0
+    assert "Incomplete utility" not in default.stdout
+    assert "This sentence was edited after the review." in expanded.stdout
+    assert "#### `util.py:2` (RIGHT)" in expanded.stdout
+    assert "```suggestion\n    return None\n```" in expanded.stdout
+    assert folder.comments_draft_md.read_text(encoding="utf-8") == saved
+
+
+def test_post_cap_keeps_blocking_fallback_ahead_of_lower_priority_findings(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path, priority="P0")
+    plan = store.read_json(folder.plan)
+    plan["reporting"]["max_comments"] = 1
+    store.write_json(folder.plan, plan)
+    outcome = store.read_json(folder.findings_json)
+    blocker = {**outcome["findings"][0], "location": "app.py:100"}
+    lower = {
+        **blocker,
+        "id": "F2",
+        "title": "Lower priority cleanup",
+        "priority": "P2",
+        "location": "util.py:2",
+    }
+    outcome["findings"] = outcome["raw_findings"] = [blocker, lower]
+    store.write_json(folder.findings_json, outcome)
+    findings = [Finding.model_validate(item) for item in (blocker, lower)]
+    folder.comments_draft_md.write_text(render_comments_draft_md(findings, max_comments=1))
+
+    args = ["post", str(folder.id), "-C", str(repo_with_branch)]
+    preview = CliRunner().invoke(app, [*args, "--markdown"])
+    assert preview.exit_code == 0
+    assert "Division by zero" in preview.stdout
+    assert "Lower priority cleanup" not in preview.stdout
+
+    # Even when the lower-priority finding has a valid inline draft, keep the blocker.
+    folder.comments_draft_md.write_text(render_comments_draft_md(findings, max_comments=2))
+    posted: list[dict[str, object]] = []
+    snapshot = walk_mod.DeliverySnapshot("head-sha-1", "base-sha-1", [])
+    monkeypatch.setattr(walk_mod, "fetch_delivery_snapshot", lambda *_: snapshot)
+    monkeypatch.setattr(
+        walk_mod, "post_review", lambda _repo, _identity, payload: posted.append(payload)
+    )
+    result = CliRunner().invoke(app, [*args, "--auto"])
+
+    assert result.exit_code == 0
+    assert posted[0]["comments"] == []
+    assert "Division by zero" in str(posted[0]["body"])
+    assert "Lower priority cleanup" not in str(posted[0]["body"])
+
+
+def test_post_refuses_a_saved_alternate_base_before_calling_github(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path, comparison_base_sha="alternate")
+    monkeypatch.setattr(
+        walk_mod, "fetch_delivery_snapshot", lambda *_: pytest.fail("unexpected GitHub access")
+    )
+    runner = CliRunner()
+    args = ["post", str(folder.id), "-C", str(repo_with_branch)]
+    preview = runner.invoke(app, [*args, "--markdown"])
+    result = runner.invoke(app, [*args, "--auto"])
+
+    assert preview.exit_code == 0
+    assert "Division by zero" in preview.stdout
+    assert result.exit_code == 1
+    assert "used a different comparison base" in result.output
+
+
+def test_pr_with_alternate_base_rejects_inline_posting_before_review(
+    repo_with_branch: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from magoo.targets import pr as pr_target
+
+    target = branch_target.resolve(repo_with_branch, "feature")
+    target.kind = "pr"
+    target.pull_request = PullRequestIdentity(
+        number=42,
+        base_nwo="acme/demo",
+        reviewed_head_sha=target.checkout_ref,
+        reviewed_base_sha="original",
+        comparison_base_sha=target.trusted_source.revision,
+    )
+    monkeypatch.setattr(pr_target, "resolve", lambda *_a, **_kw: target)
+    monkeypatch.setattr(api, "preflight", _preflight)
+    monkeypatch.setattr(
+        pipeline, "prepare_run", lambda **_: pytest.fail("unsupported delivery started a review")
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "pr",
+            "42",
+            "--base",
+            "alternate",
+            "--post",
+            "auto",
+            "--tool",
+            "claude",
+            "-r",
+            "quick",
+            "-C",
+            str(repo_with_branch),
+        ],
+    )
+    assert result.exit_code == 2
+    assert "GitHub posting requires the PR's own comparison base" in result.output
+
+
+def test_decoupled_post_markdown_and_digest_confirmation(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path)
+    runner = CliRunner()
+
+    md_res = runner.invoke(app, ["post", str(folder.id), "--markdown", "-C", str(repo_with_branch)])
+    assert md_res.exit_code == 0
+    assert "Division by zero" in md_res.stdout
+
+    posted_payloads: list[dict[str, object]] = []
+
+    def fake_snapshot(_root: Path, _identity: PullRequestIdentity) -> walk_mod.DeliverySnapshot:
+        return walk_mod.DeliverySnapshot(
+            current_head_sha="head-sha-1",
+            current_base_sha="base-sha-1",
+            review_comments=[],
+            review_bodies=[],
+        )
+
+    def fake_post(_root: Path, _identity: PullRequestIdentity, payload: dict[str, object]) -> None:
+        posted_payloads.append(payload)
+
+    monkeypatch.setattr(walk_mod, "fetch_delivery_snapshot", fake_snapshot)
+    monkeypatch.setattr(walk_mod, "post_review", fake_post)
+
+    # Non-TTY without --confirm refuses and emits exact digest!
+    preview_res = runner.invoke(
+        app, ["post", str(folder.id), "-C", str(repo_with_branch), "--json"]
+    )
+    assert preview_res.exit_code == 0
+    preview = json.loads(preview_res.stdout)
+    assert preview["needs_confirmation"] is True
+    assert not posted_payloads
+    digest = preview["digest"]
+
+    # Wrong digest fails closed.
+    bad = runner.invoke(
+        app, ["post", str(folder.id), "--confirm", "000000000000", "-C", str(repo_with_branch)]
+    )
+    assert bad.exit_code == 1
+    assert not posted_payloads
+
+    # Exact digest posts ONE batched review and records posts.jsonl!
+    ok = runner.invoke(
+        app, ["post", str(folder.id), "--confirm", digest, "-C", str(repo_with_branch), "--json"]
+    )
+    assert ok.exit_code == 0
+    data = json.loads(ok.stdout)
+    assert data["posted"] is True
+    assert len(posted_payloads) == 1
+    assert posted_payloads[0]["event"] == "COMMENT"
+    assert folder.posts.is_file()
+
+    # Also verify walk elaborate + dig options directly.
+    choices = iter(["l", "d", "k"])
+    monkeypatch.setattr(walk_mod, "_ask", lambda *a, **k: next(choices))
+    dug: list[str] = []
+    elaborated: list[str] = []
+
+    def fake_elaborate(fid: str) -> str:
+        elaborated.append(fid)
+        return "full details"
+
+    def fake_dig(fid: str) -> SimpleNamespace:
+        dug.append(fid)
+        return SimpleNamespace(
+            verdict="confirmed",
+            priority="P1",
+            challenge="verified",
+            plausibility="real",
+            dominance="distinct",
+            specificity="introduced",
+            rationale="keep",
+        )
+
+    wres = walk_mod.walk(
+        [walk_mod.DraftComment(path="app.py", line=6, body="bug", finding_id="F1")],
+        [],
+        interactive=True,
+        max_comments=5,
+        elaborate_fn=fake_elaborate,
+        dig_fn=fake_dig,
+    )
+    assert elaborated == ["F1"]
+    assert dug == ["F1"]
+    assert len(wres.kept) == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_exit", "delivery_status"),
+    [
+        ("api_failed", 5, "failed"),
+        ("unconfirmed", 5, "unconfirmed"),
+        ("stale", 5, "failed"),
+        ("posted", 1, "posted"),
+        ("audit_failed", 1, "posted"),
+        ("duplicate", 1, "duplicate"),
+        ("live_duplicate", 1, "duplicate"),
+        ("late_duplicate", 1, "duplicate"),
+        ("cancelled", 1, "cancelled"),
+        ("json", 1, None),
+    ],
+)
+def test_review_cli_preserves_severity_and_records_delivery_outcomes(
+    repo_with_branch: Path,
+    magoo_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_exit: int,
+    delivery_status: str | None,
+) -> None:
+    from magoo.report import post as post_mod
+    from magoo.targets import pr as pr_target
+
+    root = repo_with_branch
+    folder = _seed_pr_run(root, tmp_path)
+    target = branch_target.resolve(root, "feature")
+    target.kind = "pr"
+    target.pull_request = PullRequestIdentity(42, "acme/demo", "head-sha-1", "base-sha-1")
+    result = pipeline.SessionResult(
+        run_id=folder.id,
+        exit_code=1,
+        run_dir=folder.path,
+        plan=Plan.model_validate(store.read_json(folder.plan)),
+        receipts=RunReceipts.model_validate(store.read_json(folder.receipts)),
+        outcome=load_outcome(folder),
+        target=target,
+    )
+    monkeypatch.setattr(pr_target, "resolve", lambda *_args, **_kwargs: target)
+    monkeypatch.setattr(api, "preflight", _preflight)
+    monkeypatch.setattr(pipeline, "prepare_run", lambda **_: folder)
+    monkeypatch.setattr(pipeline, "execute_run", lambda *_args, **_kwargs: result)
+    posts: list[object] = []
+    reads = 0
+    drafts, _ = walk_mod.parse_drafts(folder.comments_draft_md.read_text(encoding="utf-8"))
+    existing: dict[str, object] = {
+        "path": drafts[0].path,
+        "line": drafts[0].line,
+        "side": "RIGHT",
+        "body": drafts[0].body,
+    }
+
+    def fetch_snapshot(*_args: object) -> walk_mod.DeliverySnapshot:
+        nonlocal reads
+        reads += 1
+        if case == "json":
+            pytest.fail("JSON mode attempted to deliver")
+        head = "new-head" if case == "stale" else "head-sha-1"
+        matched = case == "live_duplicate" or (case == "late_duplicate" and reads == 2)
+        return walk_mod.DeliverySnapshot(head, "base-sha-1", [existing] if matched else [])
+
+    def send_review(*args: object) -> None:
+        if case == "api_failed":
+            raise walk_mod.PostError("GitHub rejected the review")
+        if case == "unconfirmed":
+            raise walk_mod.UnconfirmedPostError("Check the pull request before retrying.")
+        posts.append(args)
+
+    monkeypatch.setattr(walk_mod, "fetch_delivery_snapshot", fetch_snapshot)
+    monkeypatch.setattr(walk_mod, "post_review", send_review)
+    if case == "cancelled":
+        monkeypatch.setattr(
+            walk_mod, "walk_items", lambda *_args, **_kwargs: walk_mod.WalkResult(cancelled=True)
+        )
+    elif case == "duplicate":
+        assert post_mod.execute_post(folder, repo_root=root, auto=True)["posted"]
+    elif case == "audit_failed":
+
+        def fail_audit(*_args: object, **_kwargs: object) -> None:
+            raise PermissionError("audit file is read-only")
+
+        monkeypatch.setattr(post_mod, "_record_post", fail_audit)
+
+    mode = "walk" if case == "cancelled" else "auto"
+    args = ["pr", "42", "--post", mode, "--tool", "claude", "-r", "quick", "-C", str(root)]
+    if case == "json":
+        args.append("--json")
+    cli = CliRunner().invoke(app, args)
+
+    assert cli.exit_code == expected_exit, cli.output
+    state = folder.read_state()
+    assert state["exit_code"] == 1
+    if delivery_status is None:
+        assert "delivery" not in state
+        assert json.loads(cli.stdout)["exit_code"] == 1
+    else:
+        assert state["delivery"]["status"] == delivery_status
+    if case == "api_failed":
+        assert "GitHub rejected" in state["delivery"]["error"]
+        assert (folder.path / "review-payload.json").is_file()
+    if case == "stale":
+        assert "advanced from the reviewed head" in state["delivery"]["error"]
+    if case == "audit_failed":
+        assert "audit file is read-only" in state["delivery"]["audit_error"]
+        assert "GitHub accepted the review" in cli.output
+    if case == "unconfirmed":
+        assert "Check the pull request" in state["delivery"]["error"]
+    if case in {"live_duplicate", "late_duplicate"}:
+        assert not folder.posts.exists()
+        assert reads == (1 if case == "live_duplicate" else 2)
+    assert len(posts) == int(case in {"posted", "audit_failed", "duplicate"})

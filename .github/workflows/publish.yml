@@ -1,0 +1,72 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    outputs:
+      tag: ${{ steps.tag.outputs.value }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Resolve the triggering tag
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must be exactly vMAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          echo "value=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: refs/tags/${{ steps.tag.outputs.value }}
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "latest"
+      - name: Set up Python
+        run: uv python install 3.13
+      - name: Install locked dependencies
+        run: uv sync --all-extras --locked --python 3.13
+      - name: Validate tagged release metadata
+        run: >-
+          uv run --no-sync --python 3.13 python scripts/release_preflight.py
+          --tag "${{ steps.tag.outputs.value }}"
+      - name: Run the full quality gate for the tagged commit
+        run: ./scripts/check-all.sh
+      - name: Build and smoke-test tagged distributions
+        run: ./scripts/check-package.sh --out-dir dist
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+
+  release-notes:
+    needs: publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.publish.outputs.tag }}

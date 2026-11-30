@@ -1,0 +1,464 @@
+"""Lifecycle & management commands: resume, report, runs, note, dismiss, post, recipe, setup."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import webbrowser
+from importlib import resources
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from magoo.cli import options as opt
+from magoo.ui.console import console
+
+recipe_app = typer.Typer(help="Manage review recipes.", no_args_is_help=True)
+
+_PROJECT_SKILL_ROOTS: dict[str, Path] = {
+    "claude": Path(".claude/skills"),
+    "codex": Path(".agents/skills"),
+    "antigravity": Path(".agents/skills"),
+    "cursor": Path(".cursor/skills"),
+    "copilot": Path(".github/skills"),
+}
+
+_GLOBAL_SKILL_ROOTS: dict[str, Path] = {
+    "claude": Path(".claude/skills"),
+    "codex": Path(".agents/skills"),
+    "antigravity": Path(".gemini/antigravity-cli/skills"),
+    "cursor": Path(".cursor/skills"),
+    "copilot": Path(".github/skills"),
+}
+
+_BUNDLED_SKILLS: tuple[tuple[str, str], ...] = (
+    ("magoo", "SKILL.md"),
+    ("magoo-recipe", "magoo-recipe/SKILL.md"),
+)
+
+
+def _repo_root(repo: Path) -> Path:
+    from magoo.git.repo import GitError, get_repo_root
+
+    try:
+        return get_repo_root(repo.resolve())
+    except GitError:
+        return repo.resolve()
+
+
+def cmd_runs(
+    repo: opt.RepoOpt = Path("."),
+    as_json: opt.Json = False,
+) -> None:
+    """List Magoo runs recorded for this repository."""
+    from magoo import store
+    from magoo.findings.evidence import FindingError, load_outcome
+
+    root = _repo_root(repo)
+    rows = []
+    for run_id in store.run_ids(root):
+        folder = store.RunFolder(root, run_id)
+        state = folder.read_state()
+        counts: dict[str, int] = {}
+        with contextlib.suppress(FindingError):
+            counts = load_outcome(folder).counts()
+        rows.append(
+            {
+                "run": run_id,
+                "status": state.get("status", "unknown"),
+                "recipe": state.get("recipe", ""),
+                "target": state.get("target", ""),
+                "started": state.get("started", ""),
+                "counts": counts,
+                "run_dir": str(folder.path),
+            }
+        )
+    if as_json:
+        console.raw(json.dumps({"runs": rows}, indent=2))
+        return
+    if not rows:
+        console.info("No runs recorded for this repository yet.")
+        return
+    console.rule(f"Magoo runs · {root.name}")
+    for row in rows:
+        c = row["counts"]
+        c_str = " · ".join(f"{p}:{c[p]}" for p in ("P0", "P1", "P2", "P3") if c.get(p)) if c else ""
+        console.info(
+            f"#{row['run']} [{row['status']}] {row['recipe']} · {row['target']}"
+            + (f" ({c_str})" if c_str else "")
+        )
+
+
+def cmd_report(
+    run_ref: Annotated[str, typer.Argument(help="Run number or `last`.")] = "last",
+    open_browser: Annotated[
+        bool, typer.Option("--open", help="Open report.html in the default browser.")
+    ] = False,
+    repo: opt.RepoOpt = Path("."),
+    as_json: opt.Json = False,
+) -> None:
+    """Print the report for a past run."""
+    from magoo import store
+    from magoo.engine.plan import Plan
+    from magoo.engine.receipts import RunReceipts
+    from magoo.findings.evidence import FindingError, load_completed_outcome, load_outcome
+    from magoo.report import html as html_report
+    from magoo.report.render import render_outcome, render_receipt_summary
+
+    root = _repo_root(repo)
+    try:
+        folder = store.find_run(root, run_ref)
+        plan = Plan.model_validate(store.read_json(folder.plan))
+        receipts = RunReceipts.model_validate(store.read_json(folder.receipts))
+        outcome = (
+            load_completed_outcome(folder) if plan.requires_full_phases else load_outcome(folder)
+        )
+    except (store.StoreError, FindingError, ValueError) as exc:
+        console.error(str(exc))
+        raise typer.Exit(1) from exc
+
+    data = html_report.write_reports(folder, plan, receipts, outcome)
+    if as_json:
+        console.raw(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+    render_receipt_summary(receipts)
+    render_outcome(outcome, run_id=folder.id, run_dir=str(folder.path))
+    if open_browser:
+        webbrowser.open(folder.report_html.as_uri())
+        console.info(f"Opened {folder.report_html}")
+
+
+def cmd_resume(
+    run_ref: Annotated[
+        str, typer.Argument(help="Stopped or partial run number, or `last`.")
+    ] = "last",
+    repo: opt.RepoOpt = Path("."),
+    as_json: opt.Json = False,
+) -> None:
+    """Resume a stopped, failed, or partial run, reusing completed stages."""
+    from magoo import store
+    from magoo.cli.review import _as_json
+    from magoo.engine import pipeline
+    from magoo.git.repo import GitError
+    from magoo.report.render import render_result
+
+    root = _repo_root(repo)
+    with console.json_mode(as_json):
+        try:
+            folder = store.find_run(root, run_ref)
+        except store.StoreError as exc:
+            console.error(str(exc))
+            raise typer.Exit(1) from exc
+
+        if folder.read_state().get("status") != "done":
+            console.step(f"Resuming run #{folder.id} (reusing completed stages from events.jsonl)")
+        import threading
+
+        progress_lock = threading.Lock()
+
+        def _progress(message: str) -> None:
+            with progress_lock:
+                console.detail(message)
+
+        try:
+            result = pipeline.execute_run(folder, resume=True, on_progress=_progress)
+        except (GitError, OSError, RuntimeError) as exc:
+            from magoo.cli.review import _exit_error
+
+            _exit_error(str(exc), as_json=as_json, cause=exc)
+        if as_json:
+            console.raw(_as_json(result))
+        else:
+            render_result(result)
+        raise typer.Exit(result.exit_code)
+
+
+def cmd_note(
+    finding_id: Annotated[str, typer.Argument(help="Finding ID, e.g. F1.")],
+    text: Annotated[str, typer.Option("--text", "-t", help="Note describing what changed.")],
+    run_ref: Annotated[str, typer.Option("--run", help="Run number or `last`.")] = "last",
+    repo: opt.RepoOpt = Path("."),
+    as_json: opt.Json = False,
+) -> None:
+    """Record an author note on a finding (verified on the next `--prior` run)."""
+    from magoo import store
+    from magoo.findings.evidence import FindingError, add_note
+
+    root = _repo_root(repo)
+    try:
+        folder = store.find_run(root, run_ref)
+        updated = add_note(folder, finding_id, text)
+    except (store.StoreError, FindingError) as exc:
+        console.error(str(exc))
+        raise typer.Exit(1) from exc
+    if as_json:
+        console.raw(json.dumps(updated.model_dump(mode="json"), indent=2))
+        return
+    console.success(f"Recorded note on {updated.id} (run #{folder.id}).")
+
+
+def cmd_dismiss(
+    finding_id: Annotated[str, typer.Argument(help="Finding ID, e.g. F3.")],
+    note: Annotated[str, typer.Option("--note", "-n", help="Reason for dismissing the finding.")],
+    run_ref: Annotated[str, typer.Option("--run", help="Run number or `last`.")] = "last",
+    repo: opt.RepoOpt = Path("."),
+    as_json: opt.Json = False,
+) -> None:
+    """Dismiss an open finding with an explicit author reason."""
+    from magoo import store
+    from magoo.findings.evidence import FindingError, dismiss_finding
+
+    root = _repo_root(repo)
+    try:
+        folder = store.find_run(root, run_ref)
+        updated = dismiss_finding(folder, finding_id, note)
+    except (store.StoreError, FindingError) as exc:
+        console.error(str(exc))
+        raise typer.Exit(1) from exc
+    if as_json:
+        console.raw(json.dumps(updated.model_dump(mode="json"), indent=2))
+        return
+    console.success(f"Dismissed {updated.id} (run #{folder.id}): {note}")
+
+
+def cmd_post(
+    run_ref: Annotated[str, typer.Argument(help="Run number or `last`.")] = "last",
+    finding: Annotated[
+        list[str] | None,
+        typer.Option("--finding", "-f", help="Finding ID to include (repeatable)."),
+    ] = None,
+    walk: Annotated[
+        bool, typer.Option("--walk", help="Interactively keep/edit/skip/elaborate/dig.")
+    ] = False,
+    markdown: Annotated[
+        bool, typer.Option("--markdown", help="Print Markdown review without posting.")
+    ] = False,
+    confirm: Annotated[
+        str | None,
+        typer.Option("--confirm", help="Digest confirming the exact previewed payload."),
+    ] = None,
+    auto: Annotated[
+        bool, typer.Option("--auto", help="Post unattended without confirmation (CI).")
+    ] = False,
+    max_comments: opt.MaxComments = None,
+    repo: opt.RepoOpt = Path("."),
+    as_json: opt.Json = False,
+) -> None:
+    """Preview, walk, or post a completed run's findings on its pull request."""
+    from magoo import store
+    from magoo.engine.pipeline import run_dig
+    from magoo.report import post as post_mod
+
+    root = _repo_root(repo)
+    with console.json_mode(as_json):
+        try:
+            folder = store.find_run(root, run_ref)
+            res = post_mod.execute_post(
+                folder,
+                repo_root=root,
+                finding_ids=finding,
+                walk_interactive=walk,
+                markdown_only=markdown,
+                confirm_digest=confirm,
+                auto=auto,
+                max_comments=max_comments,
+                dig_fn=lambda fid: run_dig(folder, fid),
+            )
+        except (store.StoreError, post_mod.PostServiceError) as exc:
+            console.error(str(exc))
+            if as_json:
+                status = exc.status if isinstance(exc, post_mod.PostServiceError) else "failed"
+                console.raw(json.dumps({"error": str(exc), "status": status}, indent=2))
+            raise typer.Exit(1) from exc
+
+        if as_json:
+            console.raw(json.dumps(res, indent=2, ensure_ascii=False))
+            return
+
+        if markdown:
+            console.raw(str(res.get("markdown", "")))
+            return
+
+        if res.get("posted"):
+            console.success(
+                f"Posted {res['items']} item(s) to {res['pr']} (digest {res['digest']})."
+            )
+            return
+
+        if res.get("needs_confirmation"):
+            for warn in res.get("warnings") or []:
+                console.warn(str(warn))
+            console.untrusted(str(res.get("markdown", "")))
+            console.hint(f"To post this exact review: {res['confirm_command']}")
+            raise typer.Exit(3)
+
+        console.info(str(res.get("message") or "Nothing posted."))
+
+
+@recipe_app.command("list")
+def recipe_list(
+    repo: opt.RepoOpt = Path("."),
+    as_json: opt.Json = False,
+) -> None:
+    """List project, personal, and built-in starter recipes."""
+    from magoo.recipes.loader import list_recipes, trusted_tree_for_head
+
+    root = _repo_root(repo)
+    grouped = list_recipes(root, trusted_tree=trusted_tree_for_head(root))
+    if as_json:
+        console.raw(json.dumps(grouped, indent=2))
+        return
+    console.rule("Recipes")
+    console.kv("starters", ", ".join(grouped["starters"]) or "(none)")
+    console.kv("user (~/.magoo)", ", ".join(grouped["user"]) or "(none)")
+    console.kv("project (.magoo)", ", ".join(grouped["project"]) or "(none)")
+
+
+@recipe_app.command("show")
+def recipe_show(
+    name: Annotated[str, typer.Argument(help="Recipe name or YAML path.")],
+    repo: opt.RepoOpt = Path("."),
+) -> None:
+    """Print the raw YAML for a recipe."""
+    from magoo.recipes.loader import RecipeError, load_recipe, trusted_tree_for_head
+
+    root = _repo_root(repo)
+    try:
+        loaded = load_recipe(root, name, trusted_tree=trusted_tree_for_head(root))
+    except RecipeError as exc:
+        console.error(str(exc))
+        raise typer.Exit(1) from exc
+    console.raw(loaded.text.rstrip())
+
+
+@recipe_app.command("new")
+def recipe_new(
+    name: Annotated[str, typer.Argument(help="Name for the new recipe.")],
+    starter: Annotated[
+        str | None, typer.Option("--from", help="Starter recipe to copy (e.g. deep, standard).")
+    ] = None,
+    personal: Annotated[
+        bool, typer.Option("--user", help="Write to ~/.magoo/recipes/ instead of .magoo/recipes/.")
+    ] = False,
+    interactive: Annotated[
+        bool,
+        typer.Option("--interactive", "-i", help="Build the recipe interactively in the terminal."),
+    ] = False,
+    repo: opt.RepoOpt = Path("."),
+) -> None:
+    """Create a new custom YAML recipe."""
+    from magoo.cli.recipe_wizard import build_recipe_interactive
+    from magoo.recipes.loader import PROJECT_RECIPES_DIR, RecipeError, magoo_home, new_recipe
+
+    root = _repo_root(repo)
+    target_dir = magoo_home() / "recipes" if personal else root / PROJECT_RECIPES_DIR
+    try:
+        if interactive:
+            written = build_recipe_interactive(name, target_dir=target_dir)
+            if written is None:
+                return
+        else:
+            written = new_recipe(target_dir, name, starter=starter)
+    except RecipeError as exc:
+        console.error(str(exc))
+        raise typer.Exit(1) from exc
+    console.success(f"Created recipe: {written}")
+    console.hint(f"Inspect resolved seats with: magoo explain -r {written}")
+
+
+def cmd_tools(as_json: opt.Json = False) -> None:
+    """List installed headless Crossby AI tools, known models, and supported efforts."""
+    from magoo.engine import catalog
+    from magoo.engine.runner import supports_response_schema
+
+    entries = [
+        {**item, "supports_response_schema": supports_response_schema(str(item["id"]))}
+        for item in catalog.tools()
+    ]
+    if as_json:
+        console.raw(json.dumps({"tools": entries}, indent=2, ensure_ascii=False))
+        return
+    if not entries:
+        console.warn("No headless Crossby AI tools discovered.")
+        return
+    console.rule("Crossby AI Tools")
+    for item in entries:
+        status = "installed" if item["installed"] else "not installed"
+        schema_note = "native JSON schema" if item["supports_response_schema"] else "JSON-from-text"
+        header = f"{item['name']} ({item['id']}) · {status} · {schema_note}"
+        if item["installed"]:
+            console.success(header)
+        else:
+            console.info(header)
+        if item["efforts"]:
+            console.detail(f"efforts: {', '.join(item['efforts'])}")
+        models = item["models"]
+        if models:
+            model_strs = [
+                f"{m['id']}" + (f" [{m['tier']}]" if m.get("tier") else "") for m in models
+            ]
+            console.detail(f"models : {', '.join(model_strs)}")
+        elif item["takes_model"]:
+            console.detail("models : explicit model ID required (no built-in list)")
+
+
+def cmd_setup(
+    tool: Annotated[
+        str,
+        typer.Option(
+            "--tool",
+            "-t",
+            help=(
+                "Install Magoo's coding-agent skills for: "
+                "claude, codex, antigravity, cursor, copilot, or all."
+            ),
+        ),
+    ] = "all",
+    global_install: Annotated[
+        bool,
+        typer.Option(
+            "--global",
+            "-g",
+            "--user",
+            help="Install skills into user home directories instead of this repository.",
+        ),
+    ] = False,
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing SKILL.md.")] = False,
+    repo: opt.RepoOpt = Path("."),
+) -> None:
+    """Install the Magoo review and recipe-builder skills into this project or user home."""
+    roots_map = _GLOBAL_SKILL_ROOTS if global_install else _PROJECT_SKILL_ROOTS
+    base = Path.home() if global_install else _repo_root(repo)
+    choice = tool.strip().lower()
+    if choice == "all":
+        skill_roots = list(dict.fromkeys(roots_map.values()))
+    elif choice in roots_map:
+        skill_roots = [roots_map[choice]]
+    else:
+        valid = ", ".join([*roots_map, "all"])
+        console.error(f"Unknown tool `{tool}`. Choose from: {valid}.")
+        raise typer.Exit(1)
+
+    skill_pkg = resources.files("magoo.skill")
+    skill_payloads = [
+        (skill_dir, skill_pkg.joinpath(rel_resource).read_text(encoding="utf-8"))
+        for skill_dir, rel_resource in _BUNDLED_SKILLS
+    ]
+
+    written: list[Path] = []
+    skipped: list[Path] = []
+    for root_rel in skill_roots:
+        for skill_dir, skill_text in skill_payloads:
+            dest = base / root_rel / skill_dir / "SKILL.md"
+            if dest.exists() and not force:
+                skipped.append(dest)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(skill_text, encoding="utf-8")
+            written.append(dest)
+
+    for path in written:
+        console.success(f"Installed skill: {path}")
+    for path in skipped:
+        console.info(f"Already exists (pass --force to update): {path}")

@@ -1,0 +1,178 @@
+"""Tests for the upgraded interactive ``magoo start`` TUI wizard."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from crossby import api
+from crossby.api import (
+    CliProvenance,
+    PreflightReport,
+    Restriction,
+    RestrictionChannel,
+    RestrictionState,
+)
+from crossby.services import confirm as crossby_confirm
+from crossby.ui import prompts as crossby_prompts
+from typer.testing import CliRunner
+
+from magoo.cli import review as review_cli
+from magoo.cli import start as start_cli
+from magoo.cli.main import app
+from magoo.engine import catalog
+
+
+def _fake_preflight(request: api.AskRequest, **_kwargs: object) -> PreflightReport:
+    return PreflightReport(
+        provenance=CliProvenance(tool=request.backend.tool, installed_version="1.0.0"),
+        restrictions=(
+            Restriction(channel=RestrictionChannel.FILE_EDITS, state=RestrictionState.ENFORCED),
+            Restriction(channel=RestrictionChannel.SHELL_WRITES, state=RestrictionState.ENFORCED),
+        ),
+        unmet=(),
+    )
+
+
+def _fake_tools() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "claude",
+            "name": "Claude Code",
+            "installed": True,
+            "models": [{"id": "claude-opus-5.5", "tier": "high", "family": "anthropic"}],
+            "takes_model": True,
+            "efforts": ["low", "medium", "high"],
+        },
+        {
+            "id": "codex",
+            "name": "OpenAI Codex",
+            "installed": True,
+            "models": [{"id": "gpt-6.2", "tier": "high", "family": "openai"}],
+            "takes_model": True,
+            "efforts": ["medium", "high", "xhigh"],
+        },
+    ]
+
+
+def test_start_tui_editable_defaults_previews_plan_and_delegates_all_options(
+    repo_with_branch: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(crossby_prompts, "is_tty", lambda: True)
+    monkeypatch.setattr(catalog, "tools", _fake_tools)
+    monkeypatch.setattr(api, "preflight", _fake_preflight)
+
+    # Initial 2 picks: target = Branch ("feature", base=""), recipe = "standard" (index 1).
+    selects = iter([2, 1])
+    inputs = iter(["feature", ""])
+    monkeypatch.setattr(crossby_prompts, "select", lambda *_a, **_k: next(selects))
+    monkeypatch.setattr(crossby_prompts, "input_prompt", lambda *_a, **_k: next(inputs))
+    monkeypatch.setattr(crossby_prompts, "confirm", lambda *_a, **_k: True)
+
+    seen_field_names: list[str] = []
+
+    def fake_confirm_defaults(fields: list[Any], *, title: str = "") -> dict[str, Any]:
+        assert "Review configuration" in title
+        seen_field_names.extend(f.name for f in fields)
+        state = {f.name: f.current_value for f in fields}
+        # Simulate user customizing seats, scope, providers, reporting, and delivery.
+        state["stage_seats"] = start_cli.StageOverrides(
+            baseline_tool="codex",
+            baseline_model="gpt-6.2",
+            seats=("security:claude:claude-opus-5.5:high",),
+            challenge_tool="claude",
+            rigor="strict",
+            synthesizer_tool="claude",
+            final_challenge_tool="codex",
+            final_challenge_model="gpt-6.2",
+            final_challenge_effort="high",
+            seat_options=('final-challenge={"instructions":"Verify the call path."}',),
+        )
+        state["scope"] = start_cli.ScopeOptions(
+            weight=("security",),
+            instruction=("check auth",),
+            no_auto_context=True,
+            release_context="hotfix",
+        )
+        state["providers"] = ("openai", "anthropic")
+        state["reporting"] = start_cli.ReportingOptions(
+            min_priority="P1", confidence=80, max_findings=5, verbosity="concise", timeout=600
+        )
+        state["delivery"] = start_cli.DeliveryOptions(
+            post="walk", max_comments=7, keep_worktree=True
+        )
+        return state
+
+    monkeypatch.setattr(crossby_confirm, "confirm_defaults", fake_confirm_defaults)
+
+    delegated: dict[str, Any] = {}
+
+    def fake_review_branch(**kwargs: Any) -> None:
+        delegated.update(kwargs)
+
+    monkeypatch.setattr(review_cli, "review_branch", fake_review_branch)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["start", "-C", str(repo_with_branch)])
+    assert res.exit_code == 0, res.output
+    assert set(seen_field_names) == {
+        "target",
+        "recipe",
+        "global_override",
+        "stage_seats",
+        "scope",
+        "prior",
+        "providers",
+        "reporting",
+        "delivery",
+    }
+    assert delegated["branch"] == "feature"
+    assert delegated["recipe"] == "standard"
+    assert delegated["baseline_tool"] == "codex"
+    assert delegated["seat"] == ["security:claude:claude-opus-5.5:high"]
+    assert delegated["synthesizer_tool"] == "claude"
+    assert delegated["final_challenge_tool"] == "codex"
+    assert delegated["final_challenge_model"] == "gpt-6.2"
+    assert delegated["final_challenge_effort"] == "high"
+    assert delegated["seat_options"] == ['final-challenge={"instructions":"Verify the call path."}']
+    assert delegated["no_auto_context"] is True
+    assert delegated["providers"] == ["openai", "anthropic"]
+    assert delegated["rigor"] == "strict"
+    assert delegated["weight"] == ["security"]
+    assert delegated["instruction"] == ["check auth"]
+    assert delegated["release_context"] == "hotfix"
+    assert delegated["min_priority"] == "P1"
+    assert delegated["confidence"] == 80
+    assert delegated["max_findings"] == 5
+    assert delegated["verbosity"] == "concise"
+    assert delegated["timeout"] == 600
+    assert delegated["post"] == "walk"
+    assert delegated["max_comments"] == 7
+    assert delegated["keep_worktree"] is True
+
+
+def test_start_tui_blocks_launch_when_preflight_refuses_plan(
+    repo_with_branch: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(crossby_prompts, "is_tty", lambda: True)
+    monkeypatch.setattr(catalog, "tools", _fake_tools)
+    monkeypatch.setattr(api, "preflight", _fake_preflight)
+
+    selects = iter([2, 1])
+    inputs = iter(["feature", ""])
+    monkeypatch.setattr(crossby_prompts, "select", lambda *_a, **_k: next(selects))
+    monkeypatch.setattr(crossby_prompts, "input_prompt", lambda *_a, **_k: next(inputs))
+
+    def fake_confirm_defaults(fields: list[Any], *, title: str = "") -> dict[str, Any]:
+        state = {f.name: f.current_value for f in fields}
+        # Restrict providers to google while standard runs on claude -> refusal!
+        state["global_override"] = start_cli.GlobalToolOverride(tool="claude")
+        state["providers"] = ("google",)
+        return state
+
+    monkeypatch.setattr(crossby_confirm, "confirm_defaults", fake_confirm_defaults)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["start", "-C", str(repo_with_branch)])
+    assert res.exit_code == 2
