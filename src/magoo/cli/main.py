@@ -23,7 +23,7 @@ from magoo.cli.start import start
 
 app = typer.Typer(
     name="magoo",
-    help="Repeatable, multi-tool adversarial AI code review with verifiable phase receipts.",
+    help="Adversarial code review across AI tools and models, powered by Crossby.",
     no_args_is_help=True,
     add_completion=True,
 )
@@ -62,7 +62,7 @@ def main(
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
 ) -> None:
-    """Repeatable, multi-tool adversarial AI code review with verifiable phase receipts."""
+    """Adversarial code review across AI tools and models, powered by Crossby."""
     from magoo.logging_setup import configure
 
     configure(verbose=verbose)

@@ -14,7 +14,7 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-from release_preflight import ROOT, check_versions
+from release_preflight import DISTRIBUTION_NAME, ROOT, check_versions
 
 
 def required_skill_files() -> tuple[str, ...]:
@@ -52,9 +52,9 @@ def inspect_wheel(wheel: Path, *, version: str, required_files: tuple[str, ...])
 
         metadata_file, raw_metadata = _metadata_from_wheel(archive)
         metadata = BytesParser().parsebytes(raw_metadata)
-        if metadata["Name"] != "magoo" or metadata["Version"] != version:
+        if metadata["Name"] != DISTRIBUTION_NAME or metadata["Version"] != version:
             raise RuntimeError(
-                "Wheel metadata does not match source version: "
+                "Wheel name or version does not match the project metadata: "
                 f"Name={metadata['Name']!r}, Version={metadata['Version']!r}"
             )
 
@@ -154,7 +154,7 @@ def main() -> int:
         version = check_distribution(args.dist_dir, args.installed_python)
     except RuntimeError as exc:
         parser.error(str(exc))
-    print(f"Distribution check passed for magoo {version}")
+    print(f"Distribution check passed for {DISTRIBUTION_NAME} {version}")
     return 0
 
 

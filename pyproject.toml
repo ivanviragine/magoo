@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "magoo"
+name = "magoo-pr"
 version = "0.1.0"
-description = "Repeatable, adversarial AI code review that refuses incomplete method runs"
+description = "Adversarial code review across AI tools and models, powered by Crossby."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -47,10 +47,10 @@ dev = [
 magoo = "magoo.cli.main:cli_main"
 
 [project.urls]
-Homepage = "https://github.com/ivanviragine/magoo"
-Repository = "https://github.com/ivanviragine/magoo"
-Documentation = "https://github.com/ivanviragine/magoo#readme"
-Issues = "https://github.com/ivanviragine/magoo/issues"
+Homepage = "https://github.com/ivanviragine/magoo-pr"
+Repository = "https://github.com/ivanviragine/magoo-pr"
+Documentation = "https://github.com/ivanviragine/magoo-pr#readme"
+Issues = "https://github.com/ivanviragine/magoo-pr/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/magoo"]

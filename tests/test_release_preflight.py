@@ -24,8 +24,10 @@ def _version_files(
     project_file = tmp_path / "pyproject.toml"
     lock_file = tmp_path / "uv.lock"
     init_file.write_text(f'__version__ = "{init}"\n', encoding="utf-8")
-    project_file.write_text(f'[project]\nversion = "{project}"\n', encoding="utf-8")
-    lock_file.write_text(f'[[package]]\nname = "magoo"\nversion = "{lock}"\n', encoding="utf-8")
+    project_file.write_text(
+        f'[project]\nname = "magoo-pr"\nversion = "{project}"\n', encoding="utf-8"
+    )
+    lock_file.write_text(f'[[package]]\nname = "magoo-pr"\nversion = "{lock}"\n', encoding="utf-8")
     return {"init_file": init_file, "pyproject_file": project_file, "lock_file": lock_file}
 
 

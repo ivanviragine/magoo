@@ -14,6 +14,7 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+DISTRIBUTION_NAME = "magoo-pr"
 INIT_FILE = ROOT / "src" / "magoo" / "__init__.py"
 PYPROJECT_FILE = ROOT / "pyproject.toml"
 LOCK_FILE = ROOT / "uv.lock"
@@ -44,21 +45,25 @@ def read_source_versions(
     project = pyproject.get("project")
     if not isinstance(project, dict):
         raise RuntimeError(f"Missing [project] table in {pyproject_file}")
+    if project.get("name") != DISTRIBUTION_NAME:
+        raise RuntimeError(f"Expected project name {DISTRIBUTION_NAME!r} in {pyproject_file}")
 
     lock = tomllib.loads(lock_file.read_text(encoding="utf-8"))
     packages = lock.get("package")
     if not isinstance(packages, list):
         raise RuntimeError(f"Missing [[package]] entries in {lock_file}")
-    magoo_entries = [
-        item for item in packages if isinstance(item, dict) and item.get("name") == "magoo"
+    distribution_entries = [
+        item
+        for item in packages
+        if isinstance(item, dict) and item.get("name") == DISTRIBUTION_NAME
     ]
-    if len(magoo_entries) != 1:
-        raise RuntimeError(f"Expected exactly one magoo package entry in {lock_file}")
+    if len(distribution_entries) != 1:
+        raise RuntimeError(f"Expected exactly one {DISTRIBUTION_NAME} package entry in {lock_file}")
 
     return {
         "src/magoo/__init__.py": _require_version(init_match.group(1), source=init_file),
         "pyproject.toml": _require_version(project.get("version"), source=pyproject_file),
-        "uv.lock": _require_version(magoo_entries[0].get("version"), source=lock_file),
+        "uv.lock": _require_version(distribution_entries[0].get("version"), source=lock_file),
     }
 
 

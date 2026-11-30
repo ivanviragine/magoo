@@ -1,4 +1,4 @@
-# Contributing to Magoo
+# Contributing to Magoo PR
 
 ## Development setup
 
@@ -6,7 +6,7 @@ Requires Python 3.11+, [uv](https://docs.astral.sh/uv/), and Git. PR-target
 tests use local Git remotes.
 
 ```bash
-git clone https://github.com/ivanviragine/magoo.git
+git clone https://github.com/ivanviragine/magoo-pr.git
 cd magoo
 uv sync --all-extras --locked
 ```
@@ -65,12 +65,13 @@ creates an annotated tag and pushes only that tag when `--push` is supplied.
 Before running it, complete this external checklist:
 
 - Confirm the exact `main` commit has green required CI checks.
-- Confirm that the `magoo` distribution name is available on PyPI. A pending
+- Confirm that the `magoo-pr` distribution name is available on PyPI. A pending
   publisher does not reserve a name; if it is unavailable, stop and make a
   distribution-name decision without renaming the `magoo` import or console
   command by accident.
-- Configure PyPI's pending Trusted Publisher for owner `ivanviragine`,
-  repository `magoo`, workflow `publish.yml`, and environment `pypi`.
+- Configure PyPI's pending Trusted Publisher for project `magoo-pr`, owner
+  `ivanviragine`, repository `magoo-pr`, workflow `publish.yml`, and
+  environment `pypi`.
 - Configure the GitHub `pypi` environment with a deployment rule that allows
   version tags matching `v*`. The publishing job requests short-lived PyPI
   credentials through GitHub Actions OIDC.
@@ -88,7 +89,7 @@ run for an existing tag, dispatch the workflow at that same tag ref.
 gh workflow run publish.yml --ref v0.1.0 -f tag=v0.1.0
 ```
 
-After publishing, install `magoo==0.1.0` in a clean environment and run `magoo --version`,
+After publishing, install `magoo-pr==0.1.0` in a clean environment and run `magoo --version`,
 `magoo --help`, and `./scripts/check-package.sh` from the tagged checkout
 before enabling automation. GitHub Releases intentionally contain generated
 release notes only; PyPI is the sole source of distribution files.

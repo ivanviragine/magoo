@@ -1,12 +1,17 @@
-# Magoo
+# Magoo PR
 
-**Give every AI code review a second opinion, then try to disprove its findings.**
+**Adversarial code review across AI tools and models, powered by Crossby.**
 
-Magoo reviews Git changes with a blind, diff-only baseline and independent,
-lens-focused reviewers. A fresh challenger tries to refute their drafts. After
-reconciliation, a **second challenge checks the proposed report**, including
-findings promoted from the baseline. Magoo publishes a report only when the
-required turns and evidence accounting pass its receipt checks.
+Magoo PR uses Crossby to run independent review passes with Claude Code,
+Codex, Antigravity CLI, and other supported tools. Mix tools and models in
+the same review by assigning them to different lenses and stages.
+[Crossby](https://github.com/ivanviragine/crossby)
+
+Each review starts with a blind, diff-only baseline and lens-focused reviewers.
+A fresh challenger tries to refute their drafts. After reconciliation,
+a **second challenge checks the proposed report**, including findings promoted
+from the baseline. Magoo PR produces a report only when receipts verify that
+the required turns completed and every candidate was accounted for.
 
 - **Get evidence you can act on.** Findings include the location, trigger,
   impact, and suggested action. The report records why candidates were dropped
@@ -23,7 +28,7 @@ required turns and evidence accounting pass its receipt checks.
 ## Get started
 
 ```bash
-uv tool install git+https://github.com/ivanviragine/magoo.git
+uv tool install git+https://github.com/ivanviragine/magoo-pr.git
 magoo tools
 magoo local -r quick
 magoo report last --open
@@ -31,9 +36,8 @@ magoo report last --open
 
 You need Python 3.11+, Git, and at least one headless AI CLI supported by Crossby
 (Claude Code, Codex, Antigravity CLI, Cursor, Copilot, or OpenCode) with provider
-authentication. Magoo installs Crossby as a dependency. GitHub PR reviews and
+authentication. Magoo PR installs Crossby as a dependency. GitHub PR reviews and
 posting also require an authenticated `gh` CLI.
-[Crossby](https://github.com/ivanviragine/crossby)
 
 `magoo local` captures uncommitted changes in a disposable worktree and leaves
 your checkout, index, branch, and stash alone. Each recipe runs the full review
