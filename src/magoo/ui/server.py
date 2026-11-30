@@ -22,7 +22,11 @@ class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class _Review(_Input):
+class _Tab(_Input):
+    tab: int = Field(gt=0)
+
+
+class _Review(_Tab):
     target: str = Field(min_length=1, max_length=512)
     recipe: str = ""
     tool: str = ""
@@ -30,7 +34,7 @@ class _Review(_Input):
     effort: str = ""
 
 
-class _Start(_Input):
+class _Start(_Tab):
     preview: str
 
 
@@ -47,6 +51,7 @@ class _PreviewPost(_Input):
 
 
 class _ConfirmPost(_Input):
+    run: int = Field(gt=0)
     approval: str
 
 
@@ -178,7 +183,7 @@ class _Handler(BaseHTTPRequestHandler):
                     }
                 )
             elif path == "/api/status":
-                self._json({"job": workspace.current(), "runs": workspace.runs()})
+                self._json({"tabs": workspace.review_tabs(), "runs": workspace.runs()})
             elif path == "/api/recipe":
                 self._json(workspace.recipe(parse_qs(request.query).get("ref", [""])[0]))
             elif path == "/api/drafts":
@@ -210,14 +215,18 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             body = self._body()
             if self.path == "/api/preview":
-                workspace.preview(**_Review.model_validate_json(body).model_dump())
-                self._json(workspace.current(), HTTPStatus.ACCEPTED)
+                state = workspace.preview(**_Review.model_validate_json(body).model_dump())
+                self._json(state, HTTPStatus.ACCEPTED)
             elif self.path == "/api/start":
-                workspace.start(_Start.model_validate_json(body).preview)
-                self._json(workspace.current(), HTTPStatus.ACCEPTED)
+                start = _Start.model_validate_json(body)
+                self._json(workspace.start(start.tab, start.preview), HTTPStatus.ACCEPTED)
             elif self.path == "/api/stop":
-                workspace.stop()
-                self._json(workspace.current())
+                self._json(workspace.stop(_Tab.model_validate_json(body).tab))
+            elif self.path == "/api/new-tab":
+                _Input.model_validate_json(body)
+                self._json(workspace.new_tab(), HTTPStatus.CREATED)
+            elif self.path == "/api/close-tab":
+                self._json({"tabs": workspace.close_tab(_Tab.model_validate_json(body).tab)})
             elif self.path == "/api/open-report":
                 run = _OpenReport.model_validate_json(body).run
                 self._json({"url": self.server.issue_report_ticket(run)})
@@ -228,9 +237,11 @@ class _Handler(BaseHTTPRequestHandler):
                 request = _PreviewPost.model_validate_json(body)
                 self._json(workspace.preview_post(request.run, request.bodies))
             elif self.path == "/api/post":
-                self._json(workspace.confirm_post(_ConfirmPost.model_validate_json(body).approval))
+                approval = _ConfirmPost.model_validate_json(body)
+                self._json(workspace.confirm_post(approval.run, approval.approval))
             elif self.path == "/api/cancel-post":
-                workspace.cancel_post(_ConfirmPost.model_validate_json(body).approval)
+                approval = _ConfirmPost.model_validate_json(body)
+                workspace.cancel_post(approval.run, approval.approval)
                 self._json({"status": "cancelled"})
             else:
                 self._json({"error": "Page not found."}, HTTPStatus.NOT_FOUND)

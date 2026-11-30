@@ -21,47 +21,53 @@
       </nav>
     </aside>
     <main id="main" hidden>
+      <div class="review-tab-bar">
+        <div id="review-tabs" role="tablist" aria-label="Review tabs"></div>
+        <button id="new-tab" type="button">+ New review</button>
+      </div>
       <section id="review">
-        <h1>Review a pull request</h1>
-        <form id="launch" class="panel">
-          <label>Pull request
-            <input name="target" placeholder="https://github.com/owner/repo/pull/123 or 123"
-                   required maxlength="512" autocomplete="off">
-          </label>
-          <div class="field">
-            <label for="review-recipe">Recipe</label>
-            <select id="review-recipe" name="recipe"></select>
-          </div>
-          <details id="customize">
-            <summary>Customize tool, model, and effort</summary>
-            <div class="fields">
-              <div class="field">
-                <label for="tool">AI tool</label><select id="tool" name="tool"></select>
-              </div>
-              <label id="model-field" hidden>Model
-                <input id="model" name="model" list="models" placeholder="Recipe default"
-                       maxlength="256" autocomplete="off">
-                <datalist id="models"></datalist>
-              </label>
-              <div class="field" id="effort-field" hidden>
-                <label for="effort">Effort</label><select id="effort" name="effort"></select>
-              </div>
+        <div id="review-panel" role="tabpanel">
+          <h1>Review a pull request</h1>
+          <form id="launch" class="panel">
+            <label>Pull request
+              <input name="target" placeholder="https://github.com/owner/repo/pull/123 or 123"
+                     required maxlength="512" autocomplete="off">
+            </label>
+            <div class="field">
+              <label for="review-recipe">Recipe</label>
+              <select id="review-recipe" name="recipe"></select>
             </div>
-          </details>
-          <div class="actions">
-            <button id="preview" class="primary">Preview plan</button>
-            <button id="start" type="button" disabled>Start review</button>
-          </div>
-        </form>
-        <section id="job" class="panel" hidden aria-labelledby="job-status">
-          <div class="section-heading">
-            <h2 id="job-status" aria-live="polite"></h2>
-            <button id="stop" type="button" hidden>Stop review</button>
-          </div>
-          <p id="progress"></p>
-          <pre id="plan" hidden tabindex="0"></pre>
-          <div id="job-actions" class="actions"></div>
-        </section>
+            <details id="customize">
+              <summary>Customize tool, model, and effort</summary>
+              <div class="fields">
+                <div class="field">
+                  <label for="tool">AI tool</label><select id="tool" name="tool"></select>
+                </div>
+                <label id="model-field" hidden>Model
+                  <input id="model" name="model" list="models" placeholder="Recipe default"
+                         maxlength="256" autocomplete="off">
+                  <datalist id="models"></datalist>
+                </label>
+                <div class="field" id="effort-field" hidden>
+                  <label for="effort">Effort</label><select id="effort" name="effort"></select>
+                </div>
+              </div>
+            </details>
+            <div class="actions">
+              <button id="preview" class="primary">Preview plan</button>
+              <button id="start" type="button" disabled>Start review</button>
+            </div>
+          </form>
+          <section id="job" class="panel" hidden aria-labelledby="job-status">
+            <div class="section-heading">
+              <h2 id="job-status" aria-live="polite"></h2>
+              <button id="stop" type="button" hidden>Stop review</button>
+            </div>
+            <p id="progress"></p>
+            <pre id="plan" hidden tabindex="0"></pre>
+            <div id="job-actions" class="actions"></div>
+          </section>
+        </div>
       </section>
       <section id="runs" hidden>
         <h1>Recent runs</h1>

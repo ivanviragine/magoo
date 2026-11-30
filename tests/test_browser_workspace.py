@@ -7,7 +7,8 @@ from collections.abc import Iterator
 from functools import partial
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Thread
+from queue import Queue
+from threading import Event, Thread
 from typing import Any
 
 import pytest
@@ -135,8 +136,8 @@ def _request(
         connection.close()
 
 
-def _wait_for_worker(server: ReviewServer) -> None:
-    worker = server.workspace.worker
+def _wait_for_worker(server: ReviewServer, tab: int = 1) -> None:
+    worker = server.workspace.tabs[tab].worker
     assert worker is not None
     worker.join(timeout=10)
     assert not worker.is_alive()
@@ -164,18 +165,23 @@ def test_browser_recipe_review_and_exact_post_workflow(
     assert _request(server, "/api/recipe", save_recipe)[0] == 400
     assert _request(server, "/api/recipe", {**save_recipe, "name": "../outside"})[0] == 400
 
-    options = {"target": "https://github.com/acme/demo/pull/123", "recipe": ref, "tool": "claude"}
+    options = {
+        "tab": 1,
+        "target": "https://github.com/acme/demo/pull/123",
+        "recipe": ref,
+        "tool": "claude",
+    }
     assert _request(server, "/api/preview", options)[0] == 202
     _wait_for_worker(server)
-    job = _request(server, "/api/status")[1]["job"]
+    job = _request(server, "/api/status")[1]["tabs"][0]
     assert job["status"] == "ready", job
     assert "GitHub delivery: draft" in job["plan"]
     assert server.workspace.runs() == []
-    assert _request(server, "/api/start", {"preview": "outdated"})[0] == 400
-    assert _request(server, "/api/start", {"preview": job["preview"]})[0] == 202
-    assert _request(server, "/api/start", {"preview": job["preview"]})[0] == 400
+    assert _request(server, "/api/start", {"tab": 1, "preview": "outdated"})[0] == 400
+    assert _request(server, "/api/start", {"tab": 1, "preview": job["preview"]})[0] == 202
+    assert _request(server, "/api/start", {"tab": 1, "preview": job["preview"]})[0] == 400
     _wait_for_worker(server)
-    job = _request(server, "/api/status")[1]["job"]
+    job = _request(server, "/api/status")[1]["tabs"][0]
     assert job["status"] == "done", job
     assert job["exit_code"] == 1
 
@@ -194,40 +200,56 @@ def test_browser_recipe_review_and_exact_post_workflow(
     assert status == 200, preview
     assert edit in preview["markdown"]
     assert posted == []
-    assert _request(server, "/api/cancel-post", {"approval": preview["approval"]})[0] == 200
-    assert _request(server, "/api/post", {"approval": preview["approval"]})[0] == 400
+    assert (
+        _request(server, "/api/cancel-post", {"run": job["run"], "approval": preview["approval"]})[
+            0
+        ]
+        == 200
+    )
+    assert (
+        _request(server, "/api/post", {"run": job["run"], "approval": preview["approval"]})[0]
+        == 400
+    )
     assert posted == []
 
     status, preview = _request(server, "/api/preview-post", selection)
     assert status == 200, preview
     head = current["head"]
     current["head"] = "changed"
-    assert _request(server, "/api/post", {"approval": preview["approval"]})[0] == 400
+    assert (
+        _request(server, "/api/post", {"run": job["run"], "approval": preview["approval"]})[0]
+        == 400
+    )
     assert posted == []
     current["head"] = head
 
     status, preview = _request(server, "/api/preview-post", selection)
     assert status == 200, preview
-    status, delivered = _request(server, "/api/post", {"approval": preview["approval"]})
+    status, delivered = _request(
+        server, "/api/post", {"run": job["run"], "approval": preview["approval"]}
+    )
     assert status == 200 and delivered["posted"] is True
     assert len(posted) == 1
 
     assert posted[0]["event"] == "COMMENT"
     assert posted[0]["commit_id"] == head
     assert posted[0]["comments"] == [{"path": "app.py", "line": 6, "side": "RIGHT", "body": edit}]
-    assert _request(server, "/api/post", {"approval": preview["approval"]})[0] == 400
+    assert (
+        _request(server, "/api/post", {"run": job["run"], "approval": preview["approval"]})[0]
+        == 400
+    )
     assert len(posted) == 1
 
 
 def test_browser_offers_inline_drafts_for_findings_beyond_the_saved_cap(
     server: ReviewServer,
 ) -> None:
-    assert _request(server, "/api/preview", {"target": "123", "tool": "claude"})[0] == 202
+    assert _request(server, "/api/preview", {"tab": 1, "target": "123", "tool": "claude"})[0] == 202
     _wait_for_worker(server)
-    job = server.workspace.current()
-    assert _request(server, "/api/start", {"preview": job["preview"]})[0] == 202
+    job = server.workspace.review_tabs()[0]
+    assert _request(server, "/api/start", {"tab": 1, "preview": job["preview"]})[0] == 202
     _wait_for_worker(server)
-    run_id = server.workspace.current()["run"]
+    run_id = server.workspace.review_tabs()[0]["run"]
     run = store.find_run(server.workspace.root, run_id)
     plan = store.read_json(run.plan)
     plan["reporting"]["max_comments"] = 1
@@ -252,3 +274,86 @@ def test_browser_offers_inline_drafts_for_findings_beyond_the_saved_cap(
     assert status == 200, preview
     assert "#### `util.py:2` (RIGHT)" in preview["markdown"]
     assert "    return None" in preview["markdown"]
+
+
+def test_review_tabs_run_concurrently_with_separate_cancellation_and_previews(
+    server: ReviewServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    execute = pipeline.execute_run
+    entered: Queue[store.RunFolder] = Queue()
+    release = Event()
+
+    def gated_review(run: store.RunFolder, **kwargs: Any) -> pipeline.SessionResult:
+        def ask(request: AskRequest, **options: Any) -> AskResult:
+            if "blind baseline code review" in request.prompt:
+                entered.put(run)
+                assert release.wait(15)
+            return _ask(request, **options)
+
+        return execute(run, ask=ask, **kwargs)
+
+    monkeypatch.setattr(pipeline, "execute_run", gated_review)
+    status, second = _request(server, "/api/new-tab", {})
+    assert status == 201
+    second_tab = second["tab"]
+    try:
+        for tab, ref in ((1, "123"), (second_tab, "https://github.com/acme/demo/pull/123")):
+            assert (
+                _request(server, "/api/preview", {"tab": tab, "target": ref, "tool": "claude"})[0]
+                == 202
+            )
+            _wait_for_worker(server, tab)
+        first, second = server.workspace.review_tabs()
+        assert first["preview"] != second["preview"]
+        assert (
+            _request(server, "/api/start", {"tab": second_tab, "preview": first["preview"]})[0]
+            == 400
+        )
+        for job in (first, second):
+            assert (
+                _request(server, "/api/start", {"tab": job["tab"], "preview": job["preview"]})[0]
+                == 202
+            )
+
+        runs = [entered.get(timeout=10), entered.get(timeout=10)]
+        assert len({run.id for run in runs}) == 2
+        assert all(run.worktree.is_dir() for run in runs)
+        assert _request(server, "/api/close-tab", {"tab": 1})[0] == 400
+        assert _request(server, "/api/stop", {"tab": 1})[0] == 200
+        first, second = server.workspace.review_tabs()
+        assert first["status"] == "stopping"
+        assert second["status"] == "running"
+    finally:
+        release.set()
+
+    for tab in (1, second_tab):
+        _wait_for_worker(server, tab)
+    first, second = server.workspace.review_tabs()
+    assert [first["status"], second["status"]] == ["stopped", "done"]
+    assert "interrupted by user" in first["message"]
+    assert all(not run.worktree.exists() for run in runs)
+    assert _request(server, "/api/close-tab", {"tab": 1})[1]["tabs"] == [second]
+    assert {run["id"] for run in server.workspace.runs()} == {first["run"], second["run"]}
+
+    assert (
+        _request(server, "/api/preview", {"tab": second_tab, "target": "123", "tool": "claude"})[0]
+        == 202
+    )
+    _wait_for_worker(server, second_tab)
+    job = server.workspace.review_tabs()[0]
+    assert _request(server, "/api/start", {"tab": second_tab, "preview": job["preview"]})[0] == 202
+    _wait_for_worker(server, second_tab)
+    latest = server.workspace.review_tabs()[0]
+    assert latest["status"] == "done"
+
+    approvals = []
+    for review in (second, latest):
+        status, preview = _request(
+            server, "/api/preview-post", {"run": review["run"], "bodies": {"F1": "Edited"}}
+        )
+        assert status == 200, preview
+        approvals.append({"run": review["run"], "approval": preview["approval"]})
+    assert _request(server, "/api/cancel-post", approvals[0])[0] == 200
+    assert _request(server, "/api/post", approvals[0])[0] == 400
+    assert _request(server, "/api/post", approvals[1])[1]["posted"]
