@@ -36,6 +36,22 @@ h2 { font-size: 1.18rem; }
 #project { color: var(--muted); font: .86rem var(--mono); overflow-wrap: anywhere; }
 .layout { max-width: 83rem; margin-inline: auto; display: grid; grid-template-columns: 195px minmax(0, 1fr); gap: clamp(1rem, 4vw, 3rem); padding: clamp(1rem, 4vw, 3rem); }
 main { min-width: 0; }
+.review-tab-bar {
+  display: flex;
+  align-items: stretch;
+  gap: .35rem;
+  margin-bottom: 1.15rem;
+  border-bottom: 1px solid var(--border);
+}
+#review-tabs { display: flex; flex: 1; min-width: 0; gap: .25rem; overflow-x: auto; scrollbar-width: thin; }
+.review-tab { display: flex; align-items: center; flex: 0 0 auto; border-bottom: 2px solid transparent; }
+.review-tab:has([aria-selected="true"]) { border-bottom-color: var(--accent); background: var(--subtle); }
+.review-tab button, #new-tab { border-color: transparent; background: transparent; }
+.review-tab [role="tab"] { display: flex; align-items: center; gap: .4rem; text-align: left; }
+.review-tab-label { max-width: 11rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.review-tab-status { color: var(--muted); font-size: .74rem; white-space: nowrap; }
+.review-tab .close-tab { min-width: 30px; padding-inline: .25rem; font-size: 1.1rem; }
+#new-tab { white-space: nowrap; color: var(--accent); }
 nav { display: grid; gap: .35rem; position: sticky; top: 1rem; }
 nav button { text-align: left; background: transparent; border-color: transparent; }
 nav button[aria-current] { background: var(--subtle); color: var(--accent); border-color: var(--border); }

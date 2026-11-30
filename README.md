@@ -19,8 +19,10 @@ magoo ui
 ```
 
 Paste a PR link or enter its number, choose a recipe, preview the plan, and
-start the review. After it finishes, open the report or walk through the
-draft comments. You can edit and copy comments, then confirm one GitHub review.
+start the review. Use **New review** to run another PR in its own tab. Each tab
+shows its own progress and can be stopped independently. After a review finishes,
+open its report or walk through the draft comments. You can edit and copy
+comments, then confirm one GitHub review.
 Use **Recipes** to read existing YAML or save a project draft from a template.
 
 To review from the terminal, pass your PR URL.

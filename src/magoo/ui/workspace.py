@@ -6,7 +6,8 @@ import contextlib
 import re
 import secrets
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any
@@ -35,13 +36,27 @@ class PreparedReview:
 @dataclass(frozen=True, slots=True)
 class PostPreview:
     token: str
-    run_id: int
     bodies: dict[str, str]
     digest: str
 
 
+@dataclass(slots=True)
+class ReviewTab:
+    id: int
+    job: dict[str, Any] = field(default_factory=lambda: {"status": "idle"})
+    cancel: Event = field(default_factory=Event)
+    worker: Thread | None = None
+    prepared: PreparedReview | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        return {"tab": self.id, **self.job}
+
+
+_BUSY = frozenset({"checking", "starting", "running", "stopping"})
+
+
 class Workspace:
-    """Own one active review and one pending delivery preview for a fixed repo."""
+    """Own independent review tabs and delivery previews for a fixed repo."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -49,12 +64,10 @@ class Workspace:
         self.lock = Lock()
         self.delivery_lock = Lock()
         self.recipe_lock = Lock()
-        self.cancel = Event()
         self.closed = False
-        self.worker: Thread | None = None
-        self.prepared: PreparedReview | None = None
-        self.pending: PostPreview | None = None
-        self.job: dict[str, Any] = {"status": "idle"}
+        self.tabs = {1: ReviewTab(1)}
+        self.next_tab = 2
+        self.pending: dict[int, PostPreview] = {}
 
     def recipes(self) -> dict[str, list[str]]:
         return loader.list_recipes(self.root, trusted_tree=loader.trusted_tree_for_head(self.root))
@@ -142,15 +155,49 @@ class Workspace:
                 )
         return latest
 
-    def current(self) -> dict[str, Any]:
+    def review_tabs(self) -> list[dict[str, Any]]:
         with self.lock:
-            return dict(self.job)
+            return [tab.snapshot() for tab in self.tabs.values()]
 
-    def _update(self, **changes: Any) -> None:
+    def _tab(self, tab_id: int) -> ReviewTab:
+        if self.closed:
+            raise ValueError("Magoo is shutting down.")
+        tab = self.tabs.get(tab_id)
+        if tab is None:
+            raise ValueError("That review tab is closed.")
+        return tab
+
+    def _new_tab(self) -> ReviewTab:
+        tab = ReviewTab(self.next_tab)
+        self.next_tab += 1
+        self.tabs[tab.id] = tab
+        return tab
+
+    def new_tab(self) -> dict[str, Any]:
         with self.lock:
-            self.job.update(changes)
+            if self.closed:
+                raise ValueError("Magoo is shutting down.")
+            return self._new_tab().snapshot()
 
-    def preview(self, *, target: str, recipe: str, tool: str, model: str, effort: str) -> None:
+    def close_tab(self, tab_id: int) -> list[dict[str, Any]]:
+        with self.lock:
+            tab = self._tab(tab_id)
+            if tab.job["status"] in _BUSY:
+                raise ValueError(
+                    "Wait for the preflight or stop the review before closing its tab."
+                )
+            del self.tabs[tab.id]
+            if not self.tabs:
+                self._new_tab()
+            return [item.snapshot() for item in self.tabs.values()]
+
+    def _update(self, tab: ReviewTab, **changes: Any) -> None:
+        with self.lock:
+            tab.job.update(changes)
+
+    def preview(
+        self, *, tab: int, target: str, recipe: str, tool: str, model: str, effort: str
+    ) -> dict[str, Any]:
         reference = pr.normalize_pr_reference(target)
         if recipe and not self._recipes_include(recipe):
             raise ValueError("Choose a recipe from this repository's list.")
@@ -173,23 +220,26 @@ class Workspace:
         overrides = {k: v for k, v in {"tool": tool, "model": model, "effort": effort}.items() if v}
         overrides["post"] = "draft"
         with self.lock:
-            if self.closed:
-                raise ValueError("Magoo is shutting down.")
-            if self.worker and self.worker.is_alive():
-                raise ValueError("A review or preflight is already running.")
-            self.prepared = None
-            self.job = {
+            review = self._tab(tab)
+            if review.job["status"] in _BUSY:
+                raise ValueError("This tab already has a review or preflight running.")
+            review.prepared = None
+            review.job = {
                 "status": "checking",
                 "preview": secrets.token_urlsafe(16),
                 "options": options,
             }
-            self._spawn(self._preflight, reference, recipe, overrides)
+            self._spawn(review, lambda: self._preflight(review, reference, recipe, overrides))
+            return review.snapshot()
 
-    def _spawn(self, task: Any, *args: Any) -> None:
-        self.worker = Thread(target=task, args=args, daemon=False)
-        self.worker.start()
+    @staticmethod
+    def _spawn(tab: ReviewTab, task: Callable[[], None]) -> None:
+        tab.worker = Thread(target=task, daemon=False)
+        tab.worker.start()
 
-    def _preflight(self, reference: str, recipe: str, overrides: dict[str, str]) -> None:
+    def _preflight(
+        self, tab: ReviewTab, reference: str, recipe: str, overrides: dict[str, str]
+    ) -> None:
         try:
             target = pr.resolve(self.root, reference)
             config = loader.resolve_run_config(
@@ -199,30 +249,31 @@ class Workspace:
                 overrides=overrides,
             )
             if target.is_empty():
-                self._update(status="empty", message="No changes to review.")
+                self._update(tab, status="empty", message="No changes to review.")
                 return
             plan, inputs = build_plan(repo_root=self.root, target=target, config=config)
             with self.lock:
                 if plan.refusals:
-                    self.job.update(status="refused", plan=render_plan(plan))
+                    tab.job.update(status="refused", plan=render_plan(plan))
                 else:
-                    self.prepared = PreparedReview(target, config, plan, inputs)
-                    self.job.update(status="ready", plan=render_plan(plan))
+                    tab.prepared = PreparedReview(target, config, plan, inputs)
+                    tab.job.update(status="ready", plan=render_plan(plan))
         except (RuntimeError, OSError, ValueError) as exc:
-            self._update(status="failed", message=str(exc))
+            self._update(tab, status="failed", message=str(exc))
 
-    def start(self, preview: str) -> None:
+    def start(self, tab_id: int, preview: str) -> dict[str, Any]:
         with self.lock:
-            if self.closed:
-                raise ValueError("Magoo is shutting down.")
-            if self.prepared is None or self.job.get("preview") != preview:
-                raise ValueError("Preview the review plan before starting.")
-            prepared, self.prepared = self.prepared, None
-            self.cancel = Event()
-            self.job.update(status="starting", progress="Preparing the reviewed snapshot")
-            self._spawn(self._review, prepared)
+            tab = self._tab(tab_id)
+            prepared = tab.prepared
+            if prepared is None or tab.job.get("preview") != preview:
+                raise ValueError("Preview the review plan in this tab before starting.")
+            tab.prepared = None
+            tab.cancel = Event()
+            tab.job.update(status="starting", progress="Preparing the reviewed snapshot")
+            self._spawn(tab, lambda: self._review(tab, prepared))
+            return tab.snapshot()
 
-    def _review(self, prepared: PreparedReview) -> None:
+    def _review(self, tab: ReviewTab, prepared: PreparedReview) -> None:
         try:
             folder = pipeline.prepare_run(
                 repo_root=self.root,
@@ -231,37 +282,47 @@ class Workspace:
                 plan=prepared.plan,
                 inputs=prepared.inputs,
             )
-            self._update(status="running", run=folder.id)
+            with self.lock:
+                tab.job.update(run=folder.id)
+                if not tab.cancel.is_set():
+                    tab.job.update(status="running")
             result = pipeline.execute_run(
                 folder,
-                cancel=self.cancel,
+                cancel=tab.cancel,
                 target=prepared.target,
                 config=prepared.config,
-                on_progress=lambda message: self._update(progress=message),
+                on_progress=lambda message: self._update(tab, progress=message),
             )
             state = folder.read_state()
             self._update(
+                tab,
                 status="done" if result.trustworthy else state.get("status", "failed"),
                 message=state.get("reason") or "",
                 exit_code=result.exit_code,
             )
         except (RuntimeError, OSError, ValueError) as exc:
-            self._update(status="failed", message=str(exc))
+            self._update(tab, status="failed", message=str(exc))
 
-    def stop(self) -> None:
+    def stop(self, tab_id: int) -> dict[str, Any]:
         with self.lock:
-            if self.job["status"] not in {"starting", "running"}:
-                raise ValueError("No review is running.")
-            self.cancel.set()
+            tab = self._tab(tab_id)
+            if tab.job["status"] not in {"starting", "running"}:
+                raise ValueError("No review is running in this tab.")
+            tab.cancel.set()
+            tab.job.update(status="stopping", progress="Waiting for the review to stop")
+            return tab.snapshot()
 
     def close(self) -> None:
         with self.lock:
             self.closed = True
-            self.cancel.set()
-        if self.worker is not None:
-            self.worker.join()
+            tabs = list(self.tabs.values())
+            for tab in tabs:
+                tab.cancel.set()
+        for tab in tabs:
+            if tab.worker is not None:
+                tab.worker.join()
         with self.delivery_lock:
-            self.pending = None
+            self.pending.clear()
 
     def report(self, run_id: int) -> str:
         run = self._run(run_id)
@@ -313,27 +374,29 @@ class Workspace:
         with self.delivery_lock:
             if self.closed:
                 raise ValueError("Magoo is shutting down.")
-            self.pending = None
+            self.pending.pop(run_id, None)
             result = self._post(run_id, bodies, preview_only=True)
             if result.get("needs_confirmation"):
                 token = secrets.token_urlsafe(24)
-                self.pending = PostPreview(token, run_id, bodies, result["digest"])
+                self.pending[run_id] = PostPreview(token, bodies, result["digest"])
                 return {**result, "approval": token}
             return result
 
-    def confirm_post(self, token: str) -> dict[str, Any]:
+    def confirm_post(self, run_id: int, token: str) -> dict[str, Any]:
         with self.delivery_lock:
             if self.closed:
                 raise ValueError("Magoo is shutting down.")
-            if self.pending is None or self.pending.token != token:
+            preview = self.pending.get(run_id)
+            if preview is None or preview.token != token:
                 raise ValueError("Preview the current batch before posting.")
-            preview, self.pending = self.pending, None
-            return self._post(preview.run_id, preview.bodies, confirm_digest=preview.digest)
+            del self.pending[run_id]
+            return self._post(run_id, preview.bodies, confirm_digest=preview.digest)
 
-    def cancel_post(self, token: str) -> None:
+    def cancel_post(self, run_id: int, token: str) -> None:
         with self.delivery_lock:
-            if self.pending is not None and self.pending.token == token:
-                self.pending = None
+            preview = self.pending.get(run_id)
+            if preview is not None and preview.token == token:
+                del self.pending[run_id]
 
     def _post(
         self,

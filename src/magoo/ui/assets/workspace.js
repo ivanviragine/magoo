@@ -11,12 +11,18 @@ if (incoming) {
 }
 const token = sessionStorage.getItem("magoo-token") || "";
 let config;
-let currentJob;
+const tabStates = new Map();
+const tabStorage = "magoo-tab-" + token;
+const busyStatuses = new Set(["checking", "starting", "running", "stopping"]);
+let activeTab;
+let tabKey;
 let jobKey;
+let generation = 0;
 let runKey;
-let dirty = false;
 let loadedRecipe;
 let commentRun;
+let commentRequest = 0;
+const commentEdits = new Map();
 let comments;
 let draftRows = [];
 let approval;
@@ -66,7 +72,10 @@ function makeButton(label, action, primary = false) {
 }
 
 function page(name) {
-  for (const section of $("main").children) section.hidden = section.id !== name;
+  if (name !== "comments") commentRequest++;
+  for (const section of document.querySelectorAll("main > section")) {
+    section.hidden = section.id !== name;
+  }
   for (const button of nav) {
     if (button.dataset.page === name) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
@@ -131,6 +140,7 @@ const statuses = {
   ready: "Plan ready",
   refused: "Plan refused",
   starting: "Starting review",
+  stopping: "Stopping review",
   running: "Review running",
   failed: "Review incomplete",
   stopped: "Review stopped",
@@ -138,22 +148,89 @@ const statuses = {
   empty: "No changes to review",
 };
 
-function showJob(job) {
-  currentJob = job;
+const tabBadges = {
+  checking: "Checking", ready: "Ready", refused: "Refused", starting: "Starting",
+  running: "Running", stopping: "Stopping", failed: "Incomplete", stopped: "Stopped",
+  done: "Complete", empty: "No changes",
+};
+
+function tabLabel(job) {
+  const reference = job.options?.target;
+  if (!reference) return "Review " + job.tab;
+  const number = reference.split("/").at(-1);
+  return "PR #" + number + (job.run ? " · Run " + job.run : "");
+}
+
+function renderTabs() {
+  const jobs = [...tabStates.values()].map(state => state.job);
+  const key = JSON.stringify([activeTab, jobs.map(job => [job.tab, tabLabel(job), job.status])]);
+  if (key === tabKey) return;
+  tabKey = key;
+  const focused = document.activeElement?.id;
+  const strip = $("review-tabs");
+  const restoreFocus = strip.contains(document.activeElement);
+  strip.replaceChildren();
+  for (const job of jobs) {
+    const selected = job.tab === activeTab;
+    const label = tabLabel(job);
+    const status = tabBadges[job.status] || "";
+    const wrapper = document.createElement("div");
+    wrapper.className = "review-tab";
+    wrapper.setAttribute("role", "presentation");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = "review-tab-" + job.tab;
+    button.title = job.options?.target || label;
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-controls", "review-panel");
+    button.setAttribute("aria-selected", String(selected));
+    button.setAttribute("aria-label", [label, status, "tab " + job.tab].filter(Boolean).join(", "));
+    button.tabIndex = selected ? 0 : -1;
+    const title = document.createElement("span");
+    title.className = "review-tab-label";
+    title.textContent = label;
+    const badge = document.createElement("span");
+    badge.className = "review-tab-status";
+    badge.textContent = status;
+    button.append(title, badge);
+    button.onclick = () => activateTab(job.tab);
+    const close = makeButton("×", async () => {
+      const {tabs} = await api("close-tab", {tab: job.tab});
+      generation++;
+      syncTabs(tabs);
+      if (!$("review").hidden) $("review-tab-" + activeTab)?.focus();
+    });
+    close.id = "close-tab-" + job.tab;
+    close.className = "close-tab";
+    close.setAttribute("aria-label", "Close " + label + ", tab " + job.tab);
+    close.hidden = busyStatuses.has(job.status);
+    wrapper.append(button, close);
+    strip.append(wrapper);
+  }
+  if (restoreFocus) ($(focused) || $("review-tab-" + activeTab))?.focus({preventScroll: true});
+}
+
+function renderActive() {
+  const state = tabStates.get(activeTab);
+  if (!state) return;
+  const {job, dirty, request} = state;
+  const busy = busyStatuses.has(job.status) || Boolean(request);
+  for (const input of launch.querySelectorAll("input, select")) input.disabled = busy;
   $("job").hidden = job.status === "idle";
-  $("preview").disabled = ["checking", "starting", "running"].includes(job.status);
-  $("start").disabled = dirty || job.status !== "ready";
+  $("preview").disabled = busy;
+  $("start").disabled = busy || dirty || job.status !== "ready";
   $("stop").hidden = !["running", "starting"].includes(job.status);
+  $("stop").disabled = Boolean(request);
   const label = statuses[job.status] || job.status;
   if ($("job-status").textContent !== label) $("job-status").textContent = label;
   const progress = dirty && job.status === "ready"
     ? "Settings changed. Preview the new plan."
-    : (job.message || (job.status === "running" ? job.progress : ""));
+    : (job.message || (busyStatuses.has(job.status) ? job.progress : ""));
   $("progress").textContent = progress || "";
   $("progress").hidden = !progress;
   $("plan").textContent = job.plan || "";
-  $("plan").hidden = !job.plan || job.status === "done" || job.status === "running";
-  const key = JSON.stringify([job.status, job.run]);
+  $("plan").hidden = !job.plan || busyStatuses.has(job.status) || job.status === "done";
+  const key = JSON.stringify([activeTab, job.status, job.run]);
   if (key !== jobKey) {
     jobKey = key;
     const finished = ["done", "failed", "stopped"].includes(job.status);
@@ -163,38 +240,132 @@ function showJob(job) {
   }
 }
 
-launch.addEventListener("input", () => {
-  dirty = true;
-  if (currentJob) showJob(currentJob);
-});
+function restoreOptions(state) {
+  const options = state.options;
+  launch.elements.target.value = options.target || "";
+  $("review-recipe").value = options.recipe || "";
+  $("tool").value = options.tool || "";
+  toolControls();
+  $("model").value = options.model || "";
+  $("effort").value = options.effort || "";
+  $("customize").open = state.customize ?? Boolean(options.tool);
+}
 
-launch.addEventListener("submit", async event => {
-  event.preventDefault();
-  $("preview").disabled = true;
-  $("start").disabled = true;
-  try {
-    const result = await api("preview", Object.fromEntries(new FormData(launch)));
-    dirty = false;
-    showJob(result);
-  } catch (error) {
-    dirty = true;
-    $("preview").disabled = false;
-    notify(error.message);
+function activateTab(id, showReview = true) {
+  const state = tabStates.get(id);
+  if (!state) return;
+  if (id !== activeTab) {
+    const previous = tabStates.get(activeTab);
+    if (previous) previous.customize = $("customize").open;
+    activeTab = id;
+    sessionStorage.setItem(tabStorage, String(id));
+    restoreOptions(state);
+    $("review-panel").setAttribute("aria-labelledby", "review-tab-" + id);
   }
+  if (showReview) page("review");
+  renderTabs();
+  renderActive();
+}
+
+function readJob(job) {
+  const state = tabStates.get(job.tab);
+  if (state) {
+    if (job.preview !== state.job.preview && !state.dirty && !state.request) {
+      state.options = job.options || {};
+      if (job.tab === activeTab) restoreOptions(state);
+    }
+    state.job = job;
+  } else {
+    tabStates.set(job.tab, {job, options: job.options || {}, dirty: false});
+  }
+}
+
+function syncTabs(jobs) {
+  const ids = new Set(jobs.map(job => job.tab));
+  const order = [...tabStates.keys()];
+  const previousIndex = order.indexOf(activeTab);
+  for (const id of order) {
+    if (!ids.has(id)) tabStates.delete(id);
+  }
+  for (const job of jobs) readJob(job);
+  const selected = ids.has(activeTab) ? activeTab
+    : jobs[Math.min(Math.max(previousIndex, 0), jobs.length - 1)]?.tab;
+  const preferred = activeTab === undefined ? Number(sessionStorage.getItem(tabStorage)) : selected;
+  activateTab(ids.has(preferred) ? preferred : selected, false);
+}
+
+function captureOptions() {
+  const state = tabStates.get(activeTab);
+  if (!state) return;
+  state.options = Object.fromEntries(
+    ["target", "recipe", "tool", "model", "effort"].map(name => [name, launch.elements[name].value])
+  );
+  state.dirty = true;
+  renderActive();
+}
+
+launch.addEventListener("input", captureOptions);
+launch.addEventListener("change", captureOptions);
+
+$("review-tabs").addEventListener("keydown", event => {
+  if (event.target.getAttribute("role") !== "tab") return;
+  const ids = [...tabStates.keys()];
+  const index = ids.indexOf(activeTab);
+  const next = {
+    ArrowLeft: (index + ids.length - 1) % ids.length,
+    ArrowRight: (index + 1) % ids.length,
+    Home: 0,
+    End: ids.length - 1,
+  }[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  activateTab(ids[next]);
+  $("review-tab-" + activeTab).focus();
 });
 
-$("start").onclick = async () => {
-  if (dirty || currentJob?.status !== "ready") return;
-  $("start").disabled = true;
+command($("new-tab"), async () => {
+  const job = await api("new-tab", {});
+  generation++;
+  readJob(job);
+  activateTab(job.tab);
+  launch.elements.target.focus();
+});
+
+async function tabAction(action, body = {}) {
+  const id = activeTab;
+  const state = tabStates.get(id);
+  if (!state || state.request) return;
+  state.request = action;
+  renderActive();
   try {
-    showJob(await api("start", {preview: currentJob.preview}));
+    const result = await api(action, {tab: id, ...body});
+    generation++;
+    if (tabStates.has(id)) {
+      readJob(result);
+      if (action === "preview") state.dirty = false;
+    }
   } catch (error) {
     notify(error.message);
-    poll();
+  } finally {
+    state.request = undefined;
+    renderTabs();
+    renderActive();
+  }
+}
+
+launch.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!$("preview").disabled) tabAction("preview", Object.fromEntries(new FormData(launch)));
+});
+
+$("start").onclick = () => {
+  const state = tabStates.get(activeTab);
+  if (state?.job.status === "ready" && !state.dirty) {
+    tabAction("start", {preview: state.job.preview});
   }
 };
 
-command($("stop"), async () => { showJob(await api("stop", {})); });
+$("stop").onclick = () => tabAction("stop");
 
 async function readReport(id) {
   const {url} = await api("open-report", {run: id});
@@ -243,22 +414,13 @@ function showRuns(runs) {
 }
 
 let polling = false;
-async function poll(restore = false) {
+async function poll() {
   if (polling) return;
   polling = true;
+  const requestGeneration = generation;
   try {
-    const {job, runs} = await api("status");
-    if (restore && job.options) {
-      const options = job.options;
-      launch.elements.target.value = options.target;
-      $("review-recipe").value = options.recipe;
-      $("tool").value = options.tool;
-      toolControls();
-      $("model").value = options.model;
-      $("effort").value = options.effort;
-      $("customize").open = Boolean(options.tool);
-    }
-    showJob(job);
+    const {tabs, runs} = await api("status");
+    if (requestGeneration === generation) syncTabs(tabs);
     showRuns(runs);
   } catch (error) {
     notify(error.message);
@@ -318,8 +480,7 @@ $("recipe-editor").addEventListener("submit", async event => {
 
 $("use-recipe").onclick = () => {
   $("review-recipe").value = loadedRecipe.ref;
-  dirty = true;
-  if (currentJob) showJob(currentJob);
+  captureOptions();
   page("review");
   launch.elements.target.focus();
 };
@@ -337,11 +498,19 @@ function updateCommentCount() {
 }
 
 async function openComments(id) {
+  const request = ++commentRequest;
   if (commentRun === id && comments) {
     page("comments");
     return;
   }
   const result = await api("drafts?run=" + id);
+  if (request !== commentRequest) return;
+  if (commentRun !== undefined) {
+    commentEdits.set(commentRun, new Map(draftRows.map(row => [
+      row.id, {keep: row.keep.checked, text: row.editor.value},
+    ])));
+  }
+  const edits = commentEdits.get(id);
   commentRun = id;
   comments = result;
   draftRows = [];
@@ -366,14 +535,15 @@ async function openComments(id) {
     header.className = "draft-heading";
     const keep = document.createElement("input");
     keep.type = "checkbox";
-    keep.checked = index < comments.cap;
+    const edited = edits?.get(item.id);
+    keep.checked = edited?.keep ?? index < comments.cap;
     keep.addEventListener("change", updateCommentCount);
     const label = document.createElement("label");
     label.className = "keep";
     label.append(keep, `Keep ${item.priority} ${item.id} · ${item.title}`);
     const editor = document.createElement("textarea");
     editor.setAttribute("aria-label", "Draft " + item.id);
-    editor.value = item.body;
+    editor.value = edited?.text ?? item.body;
     editor.rows = 5;
     editor.spellcheck = false;
     const copyButton = makeButton("Copy", () => copy(editor.value));
@@ -399,12 +569,18 @@ $("comment-form").addEventListener("submit", async event => {
   if ($("preview-post").disabled) return;
   $("preview-post").disabled = true;
   try {
-    const result = await api("preview-post", {run: commentRun, bodies});
+    const run = commentRun;
+    const request = commentRequest;
+    const result = await api("preview-post", {run, bodies});
+    if (request !== commentRequest) {
+      if (result.approval) await api("cancel-post", {run, approval: result.approval});
+      return;
+    }
     if (!result.approval) {
       notify(result.message || "No comments are ready to post.");
       return;
     }
-    approval = result.approval;
+    approval = {run, approval: result.approval};
     $("payload").textContent = result.markdown;
     $("confirm-target").textContent = `${result.items} comments · reviewed commit ${comments.head}`;
     $("confirm-error").textContent = (result.warnings || []).join(" ");
@@ -420,9 +596,9 @@ $("comment-form").addEventListener("submit", async event => {
 command($("copy-preview"), () => copy($("payload").textContent));
 $("cancel-post").onclick = () => $("confirm-post").close();
 $("confirm-post").addEventListener("close", () => {
-  const token = approval;
+  const batch = approval;
   approval = undefined;
-  if (token) api("cancel-post", {approval: token}).catch(error => notify(error.message));
+  if (batch) api("cancel-post", batch).catch(error => notify(error.message));
 });
 $("confirm-post").addEventListener("cancel", event => {
   if ($("cancel-post").disabled) event.preventDefault();
@@ -432,9 +608,9 @@ $("send-review").onclick = async () => {
   $("send-review").disabled = true;
   $("cancel-post").disabled = true;
   try {
-    const token = approval;
+    const batch = approval;
     approval = undefined;
-    const result = await api("post", {approval: token});
+    const result = await api("post", batch);
     $("confirm-post").close();
     if (result.posted || result.status === "unconfirmed" || result.status === "duplicate") {
       comments.posting_available = false;
@@ -461,7 +637,7 @@ async function connect() {
     toolControls();
     $("startup").hidden = true;
     $("main").hidden = false;
-    await poll(true);
+    await poll();
     setInterval(poll, 1100);
   } catch (error) {
     $("startup").textContent = error.message;
