@@ -150,7 +150,7 @@ def bump_since_last_tag() -> str | None:
     latest = latest_release_tag()
     if latest is None:
         return None
-    messages = _git_output("log", "--format=%B%x00", f"{latest}..HEAD").split("\0")
+    messages = _git_output("log", "-z", "--format=%B", f"{latest}..HEAD").split("\0")
     return bump_from_messages(messages)
 
 

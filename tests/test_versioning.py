@@ -44,21 +44,14 @@ def test_bump_from_messages_uses_the_highest_conventional_commit(
 
 
 def test_bump_since_last_tag_uses_every_commit_after_the_latest_tag(
-    monkeypatch: pytest.MonkeyPatch,
+    repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    def git_output(*args: str) -> str:
-        calls.append(args)
-        if args[0] == "tag":
-            return "v0.2.0\nv0.1.0\n"
-        assert args == ("log", "--format=%B%x00", "v0.2.0..HEAD")
-        return "fix: correct a regression\x00feat: add a target\x00"
-
-    monkeypatch.setattr(versioning, "_git_output", git_output)
+    monkeypatch.setattr(versioning, "ROOT", repo)
+    git("tag", "v0.2.0", cwd=repo)
+    git("commit", "--allow-empty", "-qm", "feat: add a target", cwd=repo)
+    git("commit", "--allow-empty", "-qm", "fix: correct a regression", cwd=repo)
 
     assert versioning.bump_since_last_tag() == "minor"
-    assert calls[0][0] == "tag"
 
 
 def test_bump_since_last_tag_skips_automation_without_a_release_baseline(

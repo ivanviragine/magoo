@@ -2,6 +2,9 @@
 
 **Adversarial code review across AI tools and models, powered by Crossby.**
 
+<img src="https://raw.githubusercontent.com/ivanviragine/magoo-pr/main/docs/images/magoo-pr.jpeg"
+     width="400" alt="Magoo PR mascot inspecting code with a magnifying glass">
+
 Magoo PR uses Crossby to run independent review passes with Claude Code,
 Codex, Antigravity CLI, and other supported tools. Mix tools and models in
 the same review by assigning them to different lenses and stages.
@@ -28,7 +31,7 @@ the required turns completed and every candidate was accounted for.
 ## Get started
 
 ```bash
-uv tool install git+https://github.com/ivanviragine/magoo-pr.git
+uv tool install magoo-pr
 magoo tools
 magoo local -r quick
 magoo report last --open
