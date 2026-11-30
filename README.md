@@ -2,8 +2,10 @@
 
 **Adversarial pull request review across AI tools and models, powered by Crossby.**
 
-<img src="https://raw.githubusercontent.com/ivanviragine/magoo-pr/main/docs/images/magoo-pr.jpeg"
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ivanviragine/magoo-pr/main/docs/images/magoo-pr.jpeg"
      width="400" alt="Magoo PR mascot inspecting code with a magnifying glass">
+</p>
 
 ## Review a pull request
 
