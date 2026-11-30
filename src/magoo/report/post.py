@@ -201,6 +201,7 @@ def prepared_drafts(
     cap: int,
     saved_cap: int,
     use_saved: bool,
+    supplement_unsaved: bool = False,
     expected_diff_sha256: str | None = None,
 ) -> list[walk_mod.DraftComment | walk_mod.BodyNote]:
     """Read the saved drafts or regenerate the selected subset for review."""
@@ -211,7 +212,7 @@ def prepared_drafts(
         else render_comments_draft_md(findings, max_comments=cap)
     )
     raw_drafts, _ = walk_mod.parse_drafts(draft_text)
-    if has_saved_drafts and cap > saved_cap:
+    if has_saved_drafts and (supplement_unsaved or cap > saved_cap):
         saved_ids = walk_mod.draft_finding_ids(draft_text)
         additional = [f for f in findings if f.id.upper() not in saved_ids]
         extra_drafts, _ = walk_mod.parse_drafts(
@@ -246,9 +247,10 @@ def load_draft_review(
     drafts = prepared_drafts(
         run,
         findings,
-        cap=cap,
+        cap=max(cap, len(findings)),
         saved_cap=cap,
         use_saved=True,
+        supplement_unsaved=True,
         expected_diff_sha256=plan.target.diff_sha256,
     )
     return cap, list(zip(findings, drafts, strict=True))
@@ -294,6 +296,7 @@ def execute_post(
         cap=cap,
         saved_cap=saved_cap,
         use_saved=not finding_ids or edited_bodies is not None,
+        supplement_unsaved=edited_bodies is not None,
         expected_diff_sha256=plan.target.diff_sha256 if edited_bodies is not None else None,
     )
     if edited_bodies is not None:

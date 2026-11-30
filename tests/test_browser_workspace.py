@@ -22,7 +22,9 @@ from tests.test_pipeline_and_receipts import (
     _reviewer_payload,
 )
 
+from magoo import store
 from magoo.engine import pipeline
+from magoo.findings.evidence import load_outcome
 from magoo.method.lenses import LENSES
 from magoo.report import walk
 from magoo.targets import branch
@@ -209,8 +211,44 @@ def test_browser_recipe_review_and_exact_post_workflow(
     status, delivered = _request(server, "/api/post", {"approval": preview["approval"]})
     assert status == 200 and delivered["posted"] is True
     assert len(posted) == 1
+
     assert posted[0]["event"] == "COMMENT"
     assert posted[0]["commit_id"] == head
     assert posted[0]["comments"] == [{"path": "app.py", "line": 6, "side": "RIGHT", "body": edit}]
     assert _request(server, "/api/post", {"approval": preview["approval"]})[0] == 400
     assert len(posted) == 1
+
+
+def test_browser_offers_inline_drafts_for_findings_beyond_the_saved_cap(
+    server: ReviewServer,
+) -> None:
+    assert _request(server, "/api/preview", {"target": "123", "tool": "claude"})[0] == 202
+    _wait_for_worker(server)
+    job = server.workspace.current()
+    assert _request(server, "/api/start", {"preview": job["preview"]})[0] == 202
+    _wait_for_worker(server)
+    run_id = server.workspace.current()["run"]
+    run = store.find_run(server.workspace.root, run_id)
+    plan = store.read_json(run.plan)
+    plan["reporting"]["max_comments"] = 1
+    store.write_json(run.plan, plan)
+    outcome = load_outcome(run)
+    later = outcome.findings[0].model_copy(
+        update={"id": "F2", "location": "util.py:2", "suggestion": "    return None"}
+    )
+    outcome.findings.append(later)
+    store.write_json(run.findings_json, outcome.model_dump(mode="json"))
+    assert "F2" not in run.comments_draft_md.read_text(encoding="utf-8")
+
+    status, drafts = _request(server, f"/api/drafts?run={run_id}")
+    assert status == 200, drafts
+    assert drafts["cap"] == 1
+    draft = drafts["comments"][1]
+    assert draft["placement"] == "util.py:2"
+    assert "    return None" in draft["body"]
+    status, preview = _request(
+        server, "/api/preview-post", {"run": run_id, "bodies": {"F2": draft["body"]}}
+    )
+    assert status == 200, preview
+    assert "#### `util.py:2` (RIGHT)" in preview["markdown"]
+    assert "    return None" in preview["markdown"]
