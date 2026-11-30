@@ -20,6 +20,7 @@ from magoo.cli.manage import (
 )
 from magoo.cli.review import review_app
 from magoo.cli.start import start
+from magoo.cli.ui import ui
 
 app = typer.Typer(
     name="magoo",
@@ -34,6 +35,7 @@ app.add_typer(check_app, name="check")
 app.add_typer(recipe_app, name="recipe")
 app.command("explain")(explain)
 app.command("start")(start)
+app.command("ui")(ui)
 app.command("resume")(cmd_resume)
 app.command("report")(cmd_report)
 app.command("runs")(cmd_runs)

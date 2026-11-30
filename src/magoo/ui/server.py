@@ -1,0 +1,238 @@
+"""Loopback HTTP transport for the project review workspace."""
+
+from __future__ import annotations
+
+import json
+import secrets
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
+from pathlib import Path
+from threading import Lock
+from time import monotonic
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from magoo.ui.workspace import Workspace
+
+
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _Review(_Input):
+    target: str = Field(min_length=1, max_length=512)
+    recipe: str = ""
+    tool: str = ""
+    model: str = Field(default="", max_length=256)
+    effort: str = ""
+
+
+class _Start(_Input):
+    preview: str
+
+
+class _Recipe(_Input):
+    name: str
+    text: str
+    draft: str = ""
+    revision: str = ""
+
+
+class _PreviewPost(_Input):
+    run: int = Field(gt=0)
+    bodies: dict[str, str] = Field(min_length=1)
+
+
+class _ConfirmPost(_Input):
+    approval: str
+
+
+class _OpenReport(_Input):
+    run: int = Field(gt=0)
+
+
+_ASSETS = {
+    "/": ("index.html", "text/html"),
+    "/workspace.css": ("workspace.css", "text/css"),
+    "/workspace.js": ("workspace.js", "text/javascript"),
+}
+_MAX_BODY = 512 * 1024
+
+
+class ReviewServer(ThreadingHTTPServer):
+    """Serve one repository to a local browser holding the session token."""
+
+    def __init__(self, root: Path, port: int = 0) -> None:
+        self.workspace = Workspace(root)
+        self.token = secrets.token_urlsafe(32)
+        self.report_lock = Lock()
+        self.report_tickets: dict[str, tuple[float, int]] = {}
+        super().__init__(("127.0.0.1", port), _Handler)
+        self.host = f"127.0.0.1:{self.server_port}"
+        self.origin = f"http://{self.host}"
+        self.timeout = 0.25
+
+    @property
+    def url(self) -> str:
+        return f"{self.origin}/#token={self.token}"
+
+    def issue_report_ticket(self, run: int) -> str:
+        with self.report_lock:
+            now = monotonic()
+            self.report_tickets = {
+                key: value for key, value in self.report_tickets.items() if value[0] > now
+            }
+            if len(self.report_tickets) >= 20:
+                self.report_tickets.pop(next(iter(self.report_tickets)))
+            ticket = secrets.token_urlsafe(24)
+            self.report_tickets[ticket] = (now + 15 * 60, run)
+        return f"/report/{ticket}"
+
+    def report_for_ticket(self, ticket: str) -> int | None:
+        with self.report_lock:
+            result = self.report_tickets.get(ticket)
+        return result[1] if result is not None and result[0] > monotonic() else None
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server: ReviewServer
+
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(10)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Request URLs and headers can contain access tokens or project details.
+        pass
+
+    def _authorize(self, *, api: bool) -> bool:
+        origin = self.headers.get("Origin")
+        if (
+            self.headers.get("Host") != self.server.host
+            or (origin is not None and origin != self.server.origin)
+            or (self.command == "POST" and origin != self.server.origin)
+        ):
+            self._json(
+                {"error": "Request must come from the local Magoo page."}, HTTPStatus.FORBIDDEN
+            )
+            return False
+        supplied = self.headers.get("X-Magoo-Token", "").encode()
+        if api and not secrets.compare_digest(supplied, self.server.token.encode()):
+            self._json(
+                {"error": "Open Magoo using the URL printed in the terminal."},
+                HTTPStatus.UNAUTHORIZED,
+            )
+            return False
+        return True
+
+    def _send(
+        self,
+        body: bytes,
+        content_type: str,
+        status: HTTPStatus = HTTPStatus.OK,
+        *,
+        report: bool = False,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        if report:
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        elif content_type == "text/html":
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            )
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, data: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+        self._send(json.dumps(data).encode("utf-8"), "application/json", status)
+
+    def do_GET(self) -> None:
+        request = urlsplit(self.path)
+        path = request.path
+        report = path.startswith("/report/")
+        if not self._authorize(api=path not in _ASSETS and not report):
+            return
+        workspace = self.server.workspace
+        try:
+            if path in _ASSETS:
+                name, content_type = _ASSETS[path]
+                asset = resources.files("magoo.ui").joinpath("assets", name).read_bytes()
+                self._send(asset, content_type)
+            elif path == "/api/config":
+                self._json(
+                    {
+                        "project": workspace.root.name,
+                        "tools": list(workspace.tools.values()),
+                        "recipes": workspace.recipes(),
+                    }
+                )
+            elif path == "/api/status":
+                self._json({"job": workspace.current(), "runs": workspace.runs()})
+            elif path == "/api/recipe":
+                self._json(workspace.recipe(parse_qs(request.query).get("ref", [""])[0]))
+            elif path == "/api/drafts":
+                run_id = int(parse_qs(request.query).get("run", [""])[0])
+                self._json(workspace.drafts(run_id))
+            elif report:
+                run = self.server.report_for_ticket(path.removeprefix("/report/"))
+                if run is None:
+                    self._json({"error": "Open the report again from Runs."}, HTTPStatus.NOT_FOUND)
+                else:
+                    self._send(workspace.report(run).encode("utf-8"), "text/html", report=True)
+            else:
+                self._json({"error": "Page not found."}, HTTPStatus.NOT_FOUND)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def _body(self) -> bytes:
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Use a JSON request body.")
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= _MAX_BODY:
+            raise ValueError("The request body must be between 1 byte and 512 KiB.")
+        return self.rfile.read(length)
+
+    def do_POST(self) -> None:
+        if not self._authorize(api=True):
+            return
+        workspace = self.server.workspace
+        try:
+            body = self._body()
+            if self.path == "/api/preview":
+                workspace.preview(**_Review.model_validate_json(body).model_dump())
+                self._json(workspace.current(), HTTPStatus.ACCEPTED)
+            elif self.path == "/api/start":
+                workspace.start(_Start.model_validate_json(body).preview)
+                self._json(workspace.current(), HTTPStatus.ACCEPTED)
+            elif self.path == "/api/stop":
+                workspace.stop()
+                self._json(workspace.current())
+            elif self.path == "/api/open-report":
+                run = _OpenReport.model_validate_json(body).run
+                self._json({"url": self.server.issue_report_ticket(run)})
+            elif self.path == "/api/recipe":
+                reference = workspace.save_recipe(**_Recipe.model_validate_json(body).model_dump())
+                self._json({"reference": reference, "recipes": workspace.recipes()})
+            elif self.path == "/api/preview-post":
+                request = _PreviewPost.model_validate_json(body)
+                self._json(workspace.preview_post(request.run, request.bodies))
+            elif self.path == "/api/post":
+                self._json(workspace.confirm_post(_ConfirmPost.model_validate_json(body).approval))
+            elif self.path == "/api/cancel-post":
+                workspace.cancel_post(_ConfirmPost.model_validate_json(body).approval)
+                self._json({"status": "cancelled"})
+            else:
+                self._json({"error": "Page not found."}, HTTPStatus.NOT_FOUND)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)

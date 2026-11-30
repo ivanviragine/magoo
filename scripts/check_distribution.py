@@ -27,7 +27,13 @@ def required_skill_files() -> tuple[str, ...]:
     )
 
 
-_REPORT_RESOURCES = ("magoo/report/assets/report.css", "magoo/report/assets/report.js")
+_BROWSER_RESOURCES = (
+    "magoo/report/assets/report.css",
+    "magoo/report/assets/report.js",
+    "magoo/ui/assets/index.html",
+    "magoo/ui/assets/workspace.css",
+    "magoo/ui/assets/workspace.js",
+)
 
 
 def _single_distribution(dist_dir: Path, suffix: str) -> Path:
@@ -112,7 +118,7 @@ def smoke_test_install(python: Path, *, version: str, required_files: tuple[str,
         )
 
     help_output = _run_installed(python, "--help").stdout
-    for command in ("pr", "local", "branch", "stash", "explain"):
+    for command in ("pr", "local", "branch", "stash", "explain", "ui"):
         if command not in help_output:
             raise RuntimeError(f"Installed magoo --help is missing the {command!r} command")
 
@@ -140,7 +146,7 @@ for relative_path in json.loads(sys.argv[1]):
 def check_distribution(dist_dir: Path, installed_python: Path) -> str:
     """Run every artifact and installed-wheel assertion, returning the checked version."""
     version = check_versions()
-    resources = (*required_skill_files(), *_REPORT_RESOURCES)
+    resources = (*required_skill_files(), *_BROWSER_RESOURCES)
     inspect_wheel(_single_distribution(dist_dir, ".whl"), version=version, required_files=resources)
     inspect_sdist(_single_distribution(dist_dir, ".tar.gz"), required_files=resources)
     smoke_test_install(installed_python, version=version, required_files=resources)

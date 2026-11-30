@@ -1,0 +1,74 @@
+:root {
+  color-scheme: light dark;
+  --canvas: #f3f6fa;
+  --surface: #fff;
+  --subtle: #eaf0f7;
+  --border: #c6d1df;
+  --ink: #18253a;
+  --muted: #50617a;
+  --accent: #164e9c;
+  --primary: #1758ae;
+  --primary-ink: #fff;
+  --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #10151e;
+    --surface: #171f2d;
+    --subtle: #202b3c;
+    --border: #46546c;
+    --ink: #edf2fb;
+    --muted: #b0bfd4;
+    --accent: #a5caff;
+    --primary: #a5caff;
+    --primary-ink: #152744;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--canvas); color: var(--ink); font: 15px/1.55 system-ui, sans-serif; }
+h1, h2, h3, p { margin: 0; overflow-wrap: anywhere; }
+h1 { margin-bottom: 1rem; font-size: clamp(1.65rem, 4vw, 2.4rem); letter-spacing: -.035em; line-height: 1.15; }
+h2 { font-size: 1.18rem; }
+.topbar { display: flex; align-items: center; flex-wrap: wrap; gap: .7rem 1rem; padding: .9rem clamp(1rem, 4vw, 3rem); min-height: 62px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.brand { font-size: 1.05rem; }
+.brand span { color: var(--accent); margin-right: .25rem; }
+#project { color: var(--muted); font: .86rem var(--mono); overflow-wrap: anywhere; }
+.layout { max-width: 83rem; margin-inline: auto; display: grid; grid-template-columns: 195px minmax(0, 1fr); gap: clamp(1rem, 4vw, 3rem); padding: clamp(1rem, 4vw, 3rem); }
+main { min-width: 0; }
+nav { display: grid; gap: .35rem; position: sticky; top: 1rem; }
+nav button { text-align: left; background: transparent; border-color: transparent; }
+nav button[aria-current] { background: var(--subtle); color: var(--accent); border-color: var(--border); }
+.panel { display: grid; min-width: 0; gap: .9rem; padding: clamp(.85rem, 3vw, 1.5rem); margin-bottom: .85rem; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .65rem; margin-top: .7rem; }
+.field, label { display: grid; min-width: 0; gap: .3rem; }
+label { font-weight: 600; }
+label.keep { display: flex; align-items: start; gap: .5rem; }
+label.keep input { margin-top: .35rem; }
+input, textarea, button, select { font: inherit; padding: .44rem .65rem; border: 1px solid var(--border); border-radius: 6px; color: var(--ink); background: var(--surface); }
+textarea { width: 100%; min-height: 5rem; resize: vertical; }
+textarea, pre, code { font-family: var(--mono); font-size: .86rem; font-weight: 400; }
+pre { margin: .35rem 0; padding: .7rem; background: var(--subtle); border-radius: 5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow-y: auto; }
+button { cursor: pointer; min-height: 36px; font-size: .9rem; font-weight: 650; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { cursor: default; opacity: .58; }
+button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+summary { cursor: pointer; }
+.actions, .section-heading, .run-row, .draft-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.section-heading, .run-row, .draft-heading { justify-content: space-between; }
+.section-heading h1 { margin-bottom: 0; }
+#comments > .section-heading { margin-bottom: 1rem; }
+.run-row + .run-row, .draft + .draft { border-top: 1px solid var(--border); padding-top: .8rem; }
+.draft { margin-bottom: .8rem; }
+.draft textarea { margin-top: .45rem; }
+.muted { color: var(--muted); font-size: .85rem; }
+.status { padding: .13rem .4rem; border-radius: 4px; background: var(--subtle); font-size: .82rem; }
+#notice { position: fixed; bottom: .8rem; right: .8rem; max-width: min(94vw, 36rem); padding: .65rem 1rem; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); box-shadow: 0 4px 25px #10152133; }
+dialog { max-width: min(50rem, 95vw); width: 100%; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 10px; padding: 1rem; }
+dialog::backdrop { background: #0a102a99; }
+dialog > * + * { margin-top: .65rem; }
+@media (max-width: 680px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  nav { display: flex; flex-wrap: wrap; position: static; }
+}
