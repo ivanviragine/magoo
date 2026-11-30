@@ -44,7 +44,7 @@ def test_inspect_wheel_refuses_a_missing_skill_reference(tmp_path: Path) -> None
     wheel = tmp_path / "magoo_pr-0.1.0-py3-none-any.whl"
     _write_wheel(wheel, ("magoo/skill/SKILL.md",))
 
-    with pytest.raises(RuntimeError, match="missing bundled skill files"):
+    with pytest.raises(RuntimeError, match="missing runtime resources"):
         check_distribution.inspect_wheel(
             wheel,
             version="0.1.0",

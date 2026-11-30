@@ -58,7 +58,7 @@ def post_digest(payload: dict[str, object], identity: PullRequestIdentity | None
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:12]
 
 
-def _previous_posts(run: store.RunFolder) -> list[dict[str, Any]]:
+def previous_posts(run: store.RunFolder) -> list[dict[str, Any]]:
     if not run.posts.is_file():
         return []
     out: list[dict[str, Any]] = []
@@ -89,10 +89,12 @@ def _record_post(
         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def _pr_identity_from_run(run: store.RunFolder) -> PullRequestIdentity | None:
+def pr_identity_from_run(run: store.RunFolder) -> PullRequestIdentity | None:
     if not run.target_meta.is_file():
         return None
     meta = store.read_json(run.target_meta)
+    if not isinstance(meta, dict):
+        return None
     pr = meta.get("pull_request")
     if not isinstance(pr, dict):
         return None
@@ -144,6 +146,26 @@ def _filter_canonical_drafts(
             continue
         kept.append(draft)
     return kept
+
+
+def review_items(
+    drafts: list[walk_mod.DraftComment], findings: list[Finding], index: DiffIndex
+) -> list[walk_mod.DraftComment | walk_mod.BodyNote]:
+    """Build offline review items using the canonical findings and reviewed diff."""
+    drafts_by_id = {d.finding_id: d for d in _filter_canonical_drafts(drafts, findings)}
+    items: list[walk_mod.DraftComment | walk_mod.BodyNote] = []
+    for finding in findings:
+        draft = drafts_by_id.get(finding.id)
+        if draft is not None:
+            items.append(walk_mod.resolve_draft(draft, index))
+        else:
+            items.append(
+                walk_mod.BodyNote(
+                    body=f"**{finding.priority} {finding.id} `{finding.location}`** — "
+                    f"{finding.title}. {finding.evidence} **Action:** {finding.action}"
+                )
+            )
+    return items
 
 
 def _summary_for(run_id: int, plan: Plan, outcome: RunOutcome) -> str:
@@ -217,27 +239,13 @@ def execute_post(
         supplement = render_comments_draft_md(additional, max_comments=cap)
         extra_drafts, _ = walk_mod.parse_drafts(supplement)
         raw_drafts.extend(extra_drafts)
-    drafts = _filter_canonical_drafts(raw_drafts, selected)
     findings_by_id = {f.id: f for f in selected}
     diff_text = run.diff.read_text(encoding="utf-8") if run.diff.is_file() else ""
-    index = DiffIndex.parse(diff_text)
-    drafts_by_id = {draft.finding_id: draft for draft in drafts}
-    items: list[walk_mod.DraftComment | walk_mod.BodyNote] = []
-    for finding in selected:
-        draft = drafts_by_id.get(finding.id)
-        if draft is not None:
-            items.append(walk_mod.resolve_draft(draft, index))
-        else:
-            items.append(
-                walk_mod.BodyNote(
-                    body=f"**{finding.priority} {finding.id} `{finding.location}`** — "
-                    f"{finding.title}. {finding.evidence} **Action:** {finding.action}"
-                )
-            )
+    items = review_items(raw_drafts, selected, DiffIndex.parse(diff_text))
 
-    identity = _pr_identity_from_run(run)
+    identity = pr_identity_from_run(run)
     warnings: list[str] = []
-    for prev in _previous_posts(run):
+    for prev in previous_posts(run):
         warnings.append(
             f"Run #{run.id} was already posted to {prev.get('base_nwo')}#{prev.get('pr')} "
             f"on {str(prev.get('at', ''))[:10]} ({prev.get('digest')})."
@@ -441,7 +449,7 @@ def execute_post(
     audit_error = None
     try:
         with store.run_lock(run, "post"):
-            if any(item.get("digest") == digest for item in _previous_posts(run)):
+            if any(item.get("digest") == digest for item in previous_posts(run)):
                 return {
                     "run": run.id,
                     "posted": False,

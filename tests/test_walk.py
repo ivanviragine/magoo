@@ -19,7 +19,7 @@ from tests.conftest import git
 from magoo.findings.models import Finding
 from magoo.method.artifacts import render_comments_draft_md
 from magoo.report import walk as walk_mod
-from magoo.report.diff import DiffAnchor
+from magoo.report.diff import DiffAnchor, DiffIndex, DiffLine
 from magoo.report.walk import (
     DraftComment,
     build_review_payload,
@@ -332,6 +332,13 @@ diff --git a/a.py b/a.py
 
     assert invalid == []
     assert valid[0].to_payload()["side"] == "LEFT"
+    index = DiffIndex.parse(diff, include_text=True)
+    excerpt = index.excerpt("a.py", 3, None, None)
+    assert excerpt is not None
+    anchor, lines = excerpt
+    assert anchor.side == "LEFT"
+    assert lines[-1] == DiffLine(3, "LEFT", "-three")
+    assert DiffIndex.parse(DIFF, include_text=True).excerpt("a.py", 2, None, None) is None
 
 
 def test_multiline_anchor_must_stay_on_one_side_and_in_one_hunk() -> None:

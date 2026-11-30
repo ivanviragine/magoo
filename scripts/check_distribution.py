@@ -27,6 +27,9 @@ def required_skill_files() -> tuple[str, ...]:
     )
 
 
+_REPORT_RESOURCES = ("magoo/report/assets/report.css", "magoo/report/assets/report.js")
+
+
 def _single_distribution(dist_dir: Path, suffix: str) -> Path:
     candidates = sorted(dist_dir.glob(f"*{suffix}"))
     if len(candidates) != 1:
@@ -43,12 +46,12 @@ def _metadata_from_wheel(archive: zipfile.ZipFile) -> tuple[str, bytes]:
 
 
 def inspect_wheel(wheel: Path, *, version: str, required_files: tuple[str, ...]) -> None:
-    """Assert that a wheel exposes correct metadata, script entry point, and skill data."""
+    """Assert that a wheel exposes correct metadata, entry point, and runtime data."""
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
         missing = sorted(set(required_files) - names)
         if missing:
-            raise RuntimeError(f"Wheel is missing bundled skill files: {', '.join(missing)}")
+            raise RuntimeError(f"Wheel is missing runtime resources: {', '.join(missing)}")
 
         metadata_file, raw_metadata = _metadata_from_wheel(archive)
         metadata = BytesParser().parsebytes(raw_metadata)
@@ -68,7 +71,7 @@ def inspect_wheel(wheel: Path, *, version: str, required_files: tuple[str, ...])
 
 
 def inspect_sdist(sdist: Path, *, required_files: tuple[str, ...]) -> None:
-    """Assert that the source archive retains every runtime skill resource too."""
+    """Assert that the source archive retains every runtime resource too."""
     with tarfile.open(sdist, "r:gz") as archive:
         names = {member.name for member in archive.getmembers() if member.isfile()}
     missing = [
@@ -78,7 +81,7 @@ def inspect_sdist(sdist: Path, *, required_files: tuple[str, ...]) -> None:
     ]
     if missing:
         raise RuntimeError(
-            f"Source distribution is missing bundled skill files: {', '.join(missing)}"
+            f"Source distribution is missing runtime resources: {', '.join(missing)}"
         )
 
 
@@ -101,7 +104,7 @@ def _run_installed(python: Path, *args: str) -> subprocess.CompletedProcess[str]
 
 
 def smoke_test_install(python: Path, *, version: str, required_files: tuple[str, ...]) -> None:
-    """Verify the installed wheel starts and can access its own skill resources."""
+    """Verify the installed wheel starts and can access its own runtime resources."""
     reported_version = _run_installed(python, "--version").stdout.strip()
     if reported_version != f"magoo {version}":
         raise RuntimeError(
@@ -137,7 +140,7 @@ for relative_path in json.loads(sys.argv[1]):
 def check_distribution(dist_dir: Path, installed_python: Path) -> str:
     """Run every artifact and installed-wheel assertion, returning the checked version."""
     version = check_versions()
-    resources = required_skill_files()
+    resources = (*required_skill_files(), *_REPORT_RESOURCES)
     inspect_wheel(_single_distribution(dist_dir, ".whl"), version=version, required_files=resources)
     inspect_sdist(_single_distribution(dist_dir, ".tar.gz"), required_files=resources)
     smoke_test_install(installed_python, version=version, required_files=resources)

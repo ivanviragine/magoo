@@ -25,6 +25,11 @@ the report and draft comments local. Open the full report after the run.
 magoo report last --open
 ```
 
+The browser report opens the highest-priority blocking finding and keeps the
+rest collapsible. Search by finding ID, title, or file, then inspect the reviewed
+lines and the final challenge. Copy a finding, code suggestion, or draft comment
+to use in your editor or coding agent.
+
 When you’re ready to share findings, run `magoo post last --walk` to keep, edit,
 or skip each draft comment and approve the final GitHub review.
 [GitHub comment delivery](docs/comment-delivery.md)

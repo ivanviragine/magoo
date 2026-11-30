@@ -105,17 +105,45 @@ def cmd_report(
     from magoo.engine.receipts import RunReceipts
     from magoo.findings.evidence import FindingError, load_completed_outcome, load_outcome
     from magoo.report import html as html_report
+    from magoo.report.browser import render_html
     from magoo.report.render import render_outcome, render_receipt_summary
 
     root = _repo_root(repo)
+    plan: Plan | None = None
+    receipts: RunReceipts | None = None
     try:
         folder = store.find_run(root, run_ref)
+    except store.StoreError as exc:
+        console.error(str(exc))
+        raise typer.Exit(1) from exc
+
+    try:
         plan = Plan.model_validate(store.read_json(folder.plan))
         receipts = RunReceipts.model_validate(store.read_json(folder.receipts))
         outcome = (
             load_completed_outcome(folder) if plan.requires_full_phases else load_outcome(folder)
         )
+        if open_browser and not as_json and folder.read_state().get("status") != "done":
+            raise FindingError(f"Run {folder.id} did not complete.")
     except (store.StoreError, FindingError, ValueError) as exc:
+        if open_browser and not as_json and plan is not None:
+            state: dict[str, object] = {}
+            with contextlib.suppress(store.StoreError):
+                state = folder.read_state()
+            # Keep diagnostics separate from the artifacts written by a running review.
+            diagnostic = folder.path / "report-incomplete.html"
+            diagnostic.write_text(
+                render_html(
+                    folder,
+                    plan,
+                    receipts,
+                    None,
+                    incomplete_reason=str(state.get("reason") or exc),
+                ),
+                encoding="utf-8",
+            )
+            webbrowser.open(diagnostic.as_uri())
+            console.info(f"Opened {diagnostic}")
         console.error(str(exc))
         raise typer.Exit(1) from exc
 

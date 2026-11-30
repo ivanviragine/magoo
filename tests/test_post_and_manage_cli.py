@@ -236,6 +236,15 @@ def test_runs_report_note_dismiss_explain_recipe_and_setup(
     rep_res = runner.invoke(app, ["report", "last", "-C", str(repo_with_branch), "--json"])
     assert rep_res.exit_code == 0
     assert json.loads(rep_res.stdout)["counts"]["P1"] == 1
+    report = folder.report_html.read_text(encoding="utf-8")
+    assert report.index("1 finding to fix before merge") < report.index("id='review-evidence'")
+    assert "<details open><summary>" in report
+    assert "Reviewed hunk · new 6" in report
+    assert "Final challenge <span>Confirmed</span>" in report
+    assert "app.py:6 executes division with no zero check." in report
+    assert "Inline candidate · app.py:6" in report
+    assert "Copy suggestion for F1" in report
+    assert "magoo post 1 --walk --finding=F1" in report
 
     note_res = runner.invoke(
         app, ["note", "F1", "--text", "fixed locally", "-C", str(repo_with_branch)]
@@ -268,6 +277,31 @@ def test_runs_report_note_dismiss_explain_recipe_and_setup(
     assert setup_res.exit_code == 0
     assert (repo_with_branch / ".claude" / "skills" / "magoo" / "SKILL.md").is_file()
     assert (repo_with_branch / ".claude" / "skills" / "magoo-recipe" / "SKILL.md").is_file()
+
+
+def test_report_opens_failed_gate_diagnostics_without_replacing_findings(
+    repo_with_branch: Path,
+    magoo_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path)
+    original = folder.report_html.read_bytes()
+    folder.update_state(status="failed", reason="Final challenge failed <during retry>")
+    opened: list[str] = []
+    monkeypatch.setattr("magoo.cli.manage.webbrowser.open", opened.append)
+
+    result = CliRunner().invoke(app, ["report", "last", "--open", "-C", str(repo_with_branch)])
+
+    assert result.exit_code == 1
+    diagnostic = folder.path / "report-incomplete.html"
+    assert opened == [diagnostic.as_uri()]
+    report = diagnostic.read_text(encoding="utf-8")
+    assert "Review incomplete" in report
+    assert "Final challenge failed &lt;during retry&gt;" in report
+    assert "id='draft-comments'" not in report
+    assert "<h1>No open findings reported</h1>" not in report
+    assert folder.report_html.read_bytes() == original
 
 
 def test_tools_report_open_setup_global_and_interactive_recipe_wizard(
