@@ -57,6 +57,7 @@ class _ConfirmPost(_Input):
 
 class _OpenReport(_Input):
     run: int = Field(gt=0)
+    embedded: bool = False
 
 
 _ASSETS = {
@@ -74,7 +75,7 @@ class ReviewServer(ThreadingHTTPServer):
         self.workspace = Workspace(root)
         self.token = secrets.token_urlsafe(32)
         self.report_lock = Lock()
-        self.report_tickets: dict[str, tuple[float, int]] = {}
+        self.report_tickets: dict[str, tuple[float, int, bool]] = {}
         super().__init__(("127.0.0.1", port), _Handler)
         self.host = f"127.0.0.1:{self.server_port}"
         self.origin = f"http://{self.host}"
@@ -84,7 +85,7 @@ class ReviewServer(ThreadingHTTPServer):
     def url(self) -> str:
         return f"{self.origin}/#token={self.token}"
 
-    def issue_report_ticket(self, run: int) -> str:
+    def issue_report_ticket(self, run: int, *, embedded: bool) -> str:
         with self.report_lock:
             now = monotonic()
             self.report_tickets = {
@@ -93,13 +94,13 @@ class ReviewServer(ThreadingHTTPServer):
             if len(self.report_tickets) >= 20:
                 self.report_tickets.pop(next(iter(self.report_tickets)))
             ticket = secrets.token_urlsafe(24)
-            self.report_tickets[ticket] = (now + 15 * 60, run)
+            self.report_tickets[ticket] = (now + 15 * 60, run, embedded)
         return f"/report/{ticket}"
 
-    def report_for_ticket(self, ticket: str) -> int | None:
+    def report_for_ticket(self, ticket: str) -> tuple[int, bool] | None:
         with self.report_lock:
             result = self.report_tickets.get(ticket)
-        return result[1] if result is not None and result[0] > monotonic() else None
+        return (result[1], result[2]) if result is not None and result[0] > monotonic() else None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -140,6 +141,7 @@ class _Handler(BaseHTTPRequestHandler):
         status: HTTPStatus = HTTPStatus.OK,
         *,
         report: bool = False,
+        embedded: bool = False,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
@@ -147,14 +149,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        if report:
+        self.send_header("X-Frame-Options", "SAMEORIGIN" if embedded else "DENY")
+        if embedded:
+            self.send_header(
+                "Content-Security-Policy", "frame-ancestors 'self'; sandbox allow-scripts"
+            )
+        elif report:
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         elif content_type == "text/html":
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; frame-src 'self'",
             )
         self.end_headers()
         self.wfile.write(body)
@@ -190,11 +196,13 @@ class _Handler(BaseHTTPRequestHandler):
                 run_id = int(parse_qs(request.query).get("run", [""])[0])
                 self._json(workspace.drafts(run_id))
             elif report:
-                run = self.server.report_for_ticket(path.removeprefix("/report/"))
-                if run is None:
+                ticket = self.server.report_for_ticket(path.removeprefix("/report/"))
+                if ticket is None:
                     self._json({"error": "Open the report again from Runs."}, HTTPStatus.NOT_FOUND)
                 else:
-                    self._send(workspace.report(run).encode("utf-8"), "text/html", report=True)
+                    run, embedded = ticket
+                    html = workspace.report(run, embedded=embedded)
+                    self._send(html.encode("utf-8"), "text/html", report=True, embedded=embedded)
             else:
                 self._json({"error": "Page not found."}, HTTPStatus.NOT_FOUND)
         except (ValueError, RuntimeError, OSError) as exc:
@@ -228,8 +236,10 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/close-tab":
                 self._json({"tabs": workspace.close_tab(_Tab.model_validate_json(body).tab)})
             elif self.path == "/api/open-report":
-                run = _OpenReport.model_validate_json(body).run
-                self._json({"url": self.server.issue_report_ticket(run)})
+                report = _OpenReport.model_validate_json(body)
+                self._json(
+                    {"url": self.server.issue_report_ticket(report.run, embedded=report.embedded)}
+                )
             elif self.path == "/api/recipe":
                 reference = workspace.save_recipe(**_Recipe.model_validate_json(body).model_dump())
                 self._json({"reference": reference, "recipes": workspace.recipes()})

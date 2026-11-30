@@ -9,8 +9,8 @@
 </head>
 <body>
   <header class="topbar">
-    <strong class="brand"><span aria-hidden="true">◉</span> Magoo PR</strong>
-    <span id="project"></span>
+    <div class="brand"><span class="brand-mark" aria-hidden="true">M</span><strong>Magoo PR</strong></div>
+    <span id="project" class="repo-context"></span>
   </header>
   <div class="layout">
     <aside>
@@ -27,15 +27,32 @@
       </div>
       <section id="review">
         <div id="review-panel" role="tabpanel">
-          <h1>Review a pull request</h1>
+          <div class="page-heading"><h1>Review a pull request</h1></div>
+          <section id="job" class="panel job-panel" hidden aria-labelledby="job-status">
+            <div class="section-heading">
+              <div>
+                <h2 id="job-status" aria-live="polite"></h2>
+                <p id="job-context" class="muted"></p>
+              </div>
+              <button id="stop" type="button" hidden>Stop review</button>
+            </div>
+            <p id="progress"></p>
+            <details id="plan-details" hidden>
+              <summary>Review plan</summary>
+              <pre id="plan" tabindex="0"></pre>
+            </details>
+            <div id="job-actions" class="actions"></div>
+          </section>
           <form id="launch" class="panel">
-            <label>Pull request
-              <input name="target" placeholder="https://github.com/owner/repo/pull/123 or 123"
-                     required maxlength="512" autocomplete="off">
-            </label>
-            <div class="field">
-              <label for="review-recipe">Recipe</label>
-              <select id="review-recipe" name="recipe"></select>
+            <div class="launch-fields">
+              <label>Pull request
+                <input name="target" placeholder="GitHub PR URL or number"
+                       required maxlength="512" autocomplete="off">
+              </label>
+              <div class="field">
+                <label for="review-recipe">Recipe</label>
+                <select id="review-recipe" name="recipe"></select>
+              </div>
             </div>
             <details id="customize">
               <summary>Customize tool, model, and effort</summary>
@@ -53,20 +70,11 @@
                 </div>
               </div>
             </details>
-            <div class="actions">
+            <div class="actions panel-actions">
               <button id="preview" class="primary">Preview plan</button>
               <button id="start" type="button" disabled>Start review</button>
             </div>
           </form>
-          <section id="job" class="panel" hidden aria-labelledby="job-status">
-            <div class="section-heading">
-              <h2 id="job-status" aria-live="polite"></h2>
-              <button id="stop" type="button" hidden>Stop review</button>
-            </div>
-            <p id="progress"></p>
-            <pre id="plan" hidden tabindex="0"></pre>
-            <div id="job-actions" class="actions"></div>
-          </section>
         </div>
       </section>
       <section id="runs" hidden>
@@ -99,16 +107,31 @@
           </div>
         </form>
       </section>
-      <section id="comments" hidden>
-        <div class="section-heading">
-          <h1>Draft comments</h1>
-          <button id="comment-report" type="button">Read report</button>
-        </div>
-        <form id="comment-form" class="panel">
-          <p id="comment-target"></p>
-          <p id="comment-count" class="muted"></p>
-          <div id="comment-list"></div>
+      <section id="report" hidden>
+        <div class="section-heading page-heading">
+          <div><h1>Review report</h1><p id="report-run" class="muted"></p></div>
           <div class="actions">
+            <button id="report-popout" type="button">Open in new tab</button>
+            <button id="report-post" class="primary" type="button" hidden>Post to GitHub</button>
+          </div>
+        </div>
+        <iframe id="report-frame" title="Magoo review report" sandbox="allow-scripts"
+                allow="clipboard-write *"></iframe>
+      </section>
+      <section id="comments" hidden>
+        <div class="section-heading page-heading">
+          <div><h1>Post to GitHub</h1><p id="comment-target" class="muted"></p></div>
+          <div class="actions">
+            <a id="comment-pr" class="button-link" target="_blank" rel="noopener noreferrer" hidden>Open pull request ↗</a>
+            <button id="comment-report" type="button">Read report</button>
+          </div>
+        </div>
+        <p id="delivery-status" class="delivery-status" role="status" hidden></p>
+        <p id="comment-error" class="inline-error" role="alert" hidden></p>
+        <form id="comment-form" class="panel">
+          <div class="section-heading"><h2>Draft comments</h2><p id="comment-count" class="muted"></p></div>
+          <div id="comment-list"></div>
+          <div class="actions panel-actions">
             <button id="copy-batch" type="button">Copy kept comments</button>
             <button id="preview-post" class="primary">Preview GitHub review</button>
           </div>
@@ -120,6 +143,7 @@
   <p id="notice" role="status" hidden></p>
   <dialog id="confirm-post" aria-labelledby="confirm-title">
     <h2 id="confirm-title">Confirm GitHub review</h2>
+    <a id="confirm-pr" target="_blank" rel="noopener noreferrer" hidden></a>
     <p id="confirm-target"></p>
     <pre id="payload" tabindex="0"></pre>
     <p id="confirm-error" role="alert"></p>

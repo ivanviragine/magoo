@@ -21,11 +21,13 @@ let generation = 0;
 let runKey;
 let loadedRecipe;
 let commentRun;
-let commentRequest = 0;
+let navigation = 0;
+let reportRun;
 const commentEdits = new Map();
 let comments;
 let draftRows = [];
 let approval;
+let preparingPreview = false;
 let noticeTimeout;
 
 async function api(path, body) {
@@ -72,12 +74,13 @@ function makeButton(label, action, primary = false) {
 }
 
 function page(name) {
-  if (name !== "comments") commentRequest++;
+  navigation++;
   for (const section of document.querySelectorAll("main > section")) {
     section.hidden = section.id !== name;
   }
+  const section = ["report", "comments"].includes(name) ? "review" : name;
   for (const button of nav) {
-    if (button.dataset.page === name) button.setAttribute("aria-current", "page");
+    if (button.dataset.page === section) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
 }
@@ -191,6 +194,7 @@ function renderTabs() {
     title.textContent = label;
     const badge = document.createElement("span");
     badge.className = "review-tab-status";
+    badge.dataset.state = job.status;
     badge.textContent = status;
     button.append(title, badge);
     button.onclick = () => activateTab(job.tab);
@@ -217,8 +221,15 @@ function renderActive() {
   const busy = busyStatuses.has(job.status) || Boolean(request);
   for (const input of launch.querySelectorAll("input, select")) input.disabled = busy;
   $("job").hidden = job.status === "idle";
+  $("job").dataset.state = job.status;
+  $("job-context").textContent = [
+    job.run ? "Run " + job.run : "",
+    job.options?.target ? "PR #" + job.options.target.split("/").at(-1) : "",
+  ].filter(Boolean).join(" · ");
   $("preview").disabled = busy;
   $("start").disabled = busy || dirty || job.status !== "ready";
+  $("preview").classList.toggle("primary", $("start").disabled);
+  $("start").classList.toggle("primary", !$("start").disabled);
   $("stop").hidden = !["running", "starting"].includes(job.status);
   $("stop").disabled = Boolean(request);
   const label = statuses[job.status] || job.status;
@@ -229,11 +240,13 @@ function renderActive() {
   $("progress").textContent = progress || "";
   $("progress").hidden = !progress;
   $("plan").textContent = job.plan || "";
-  $("plan").hidden = !job.plan || busyStatuses.has(job.status) || job.status === "done";
+  $("plan-details").hidden = !job.plan || busyStatuses.has(job.status);
   const key = JSON.stringify([activeTab, job.status, job.run]);
   if (key !== jobKey) {
     jobKey = key;
+    $("plan-details").open = ["ready", "refused"].includes(job.status);
     const finished = ["done", "failed", "stopped"].includes(job.status);
+    $("job-actions").hidden = !(finished && job.run);
     $("job-actions").replaceChildren(...(finished && job.run
       ? runActions({id: job.run, status: job.status, target: "pr:"})
       : []));
@@ -367,9 +380,19 @@ $("start").onclick = () => {
 
 $("stop").onclick = () => tabAction("stop");
 
-async function readReport(id) {
-  const {url} = await api("open-report", {run: id});
-  // Keep the launch form and any comment edits in place when the report opens.
+async function readReport(id, allowPost) {
+  const request = ++navigation;
+  const {url} = await api("open-report", {run: id, embedded: true});
+  if (request !== navigation) return;
+  reportRun = id;
+  $("report-run").textContent = "Run " + id;
+  $("report-post").hidden = !allowPost;
+  $("report-frame").src = url;
+  page("report");
+}
+
+command($("report-popout"), async () => {
+  const {url} = await api("open-report", {run: reportRun});
   const link = document.createElement("a");
   link.href = url;
   link.target = "_blank";
@@ -377,14 +400,16 @@ async function readReport(id) {
   document.body.append(link);
   link.click();
   link.remove();
-}
+});
+
+command($("report-post"), () => openComments(reportRun));
 
 function runActions(run) {
-  const buttons = [makeButton(run.status === "done" ? "Read report" : "Inspect run",
-    () => readReport(run.id), run.status === "done")];
-  if (run.status === "done" && run.target.startsWith("pr:")) {
-    buttons.push(makeButton("Review comments", () => openComments(run.id)));
-  }
+  const completed = run.status === "done";
+  const allowPost = completed && run.target.startsWith("pr:");
+  const buttons = [makeButton(completed ? "Read report" : "Inspect run",
+    () => readReport(run.id, allowPost), completed && !allowPost)];
+  if (allowPost) buttons.push(makeButton("Post to GitHub", () => openComments(run.id), true));
   return buttons;
 }
 
@@ -491,20 +516,50 @@ function keptBodies() {
 }
 
 function updateCommentCount() {
-  const count = Object.keys(keptBodies()).length;
-  $("comment-count").textContent = `${count} kept · ${comments.cap} maximum`;
+  const bodies = Object.values(keptBodies());
+  const count = bodies.length;
+  const blank = bodies.some(body => !body.trim());
+  const cap = comments.cap;
+  $("comment-count").textContent = `${count} selected · ${cap} maximum`;
   $("copy-batch").disabled = !count;
-  $("preview-post").disabled = !comments.posting_available || !count || count > comments.cap;
+  $("preview-post").disabled = preparingPreview || !comments.posting_available ||
+    !count || count > cap || blank;
+  const reason = count > cap ? `Select up to ${cap} comments.`
+    : blank ? "Fill in or skip empty comments." : "";
+  $("preview-post").title = reason;
+  $("comment-count").textContent += reason ? " · " + reason : "";
+}
+
+function commentError(message = "") {
+  $("comment-error").textContent = message;
+  $("comment-error").hidden = !message;
+}
+
+function showDelivery() {
+  const warning = comments.warning;
+  const posted = comments.posted_at;
+  const status = $("delivery-status");
+  status.hidden = !warning && !posted;
+  status.dataset.state = warning ? "warning" : "posted";
+  status.textContent = warning || (posted
+    ? `Review posted to GitHub · ${new Date(posted).toLocaleString()}`
+    : "");
+}
+
+function setPRLink(element, label) {
+  element.hidden = !comments.url;
+  if (comments.url) element.href = comments.url;
+  element.textContent = label;
 }
 
 async function openComments(id) {
-  const request = ++commentRequest;
+  const request = ++navigation;
   if (commentRun === id && comments) {
     page("comments");
     return;
   }
   const result = await api("drafts?run=" + id);
-  if (request !== commentRequest) return;
+  if (request !== navigation) return;
   if (commentRun !== undefined) {
     commentEdits.set(commentRun, new Map(draftRows.map(row => [
       row.id, {keep: row.keep.checked, text: row.editor.value},
@@ -514,7 +569,12 @@ async function openComments(id) {
   commentRun = id;
   comments = result;
   draftRows = [];
-  $("comment-target").textContent = `Run ${id} · ${comments.destination} · ${comments.head}`;
+  $("comment-target").textContent =
+    `${comments.destination} · Run ${id} · ${comments.head.slice(0, 10)}`;
+  $("comment-target").title = comments.head;
+  setPRLink($("comment-pr"), "Open pull request ↗");
+  commentError();
+  showDelivery();
   const container = $("comment-list");
   container.replaceChildren();
   if (!comments.comments.length) container.textContent = "No open findings to post.";
@@ -522,11 +582,6 @@ async function openComments(id) {
     const reason = document.createElement("p");
     reason.textContent = comments.posting_reason || "Review the PR against its current base to post.";
     container.append(reason);
-  }
-  if (comments.warning) {
-    const warning = document.createElement("p");
-    warning.textContent = comments.warning;
-    container.append(warning);
   }
   for (const [index, item] of comments.comments.entries()) {
     const article = document.createElement("article");
@@ -546,6 +601,7 @@ async function openComments(id) {
     editor.value = edited?.text ?? item.body;
     editor.rows = 5;
     editor.spellcheck = false;
+    editor.addEventListener("input", updateCommentCount);
     const copyButton = makeButton("Copy", () => copy(editor.value));
     copyButton.setAttribute("aria-label", "Copy draft " + item.id);
     header.append(label, copyButton);
@@ -560,35 +616,43 @@ async function openComments(id) {
   page("comments");
 }
 
-command($("comment-report"), () => readReport(commentRun));
+command($("comment-report"), () => readReport(commentRun, true));
 command($("copy-batch"), () => copy(Object.values(keptBodies()).join("\n\n---\n\n")));
 
 $("comment-form").addEventListener("submit", async event => {
   event.preventDefault();
   const bodies = keptBodies();
   if ($("preview-post").disabled) return;
+  preparingPreview = true;
   $("preview-post").disabled = true;
+  $("preview-post").textContent = "Preparing preview…";
+  commentError();
   try {
     const run = commentRun;
-    const request = commentRequest;
+    const request = navigation;
     const result = await api("preview-post", {run, bodies});
-    if (request !== commentRequest) {
+    if (request !== navigation) {
       if (result.approval) await api("cancel-post", {run, approval: result.approval});
       return;
     }
     if (!result.approval) {
-      notify(result.message || "No comments are ready to post.");
+      commentError(result.message || "No comments are ready to post.");
       return;
     }
     approval = {run, approval: result.approval};
     $("payload").textContent = result.markdown;
-    $("confirm-target").textContent = `${result.items} comments · reviewed commit ${comments.head}`;
+    setPRLink($("confirm-pr"), comments.destination + " ↗");
+    const noun = result.items === 1 ? "comment" : "comments";
+    $("confirm-target").textContent =
+      `${result.items} ${noun} · reviewed commit ${comments.head}`;
     $("confirm-error").textContent = (result.warnings || []).join(" ");
     $("send-review").disabled = false;
     $("confirm-post").showModal();
   } catch (error) {
-    notify(error.message);
+    commentError(error.message);
   } finally {
+    preparingPreview = false;
+    $("preview-post").textContent = "Preview GitHub review";
     updateCommentCount();
   }
 });
@@ -606,6 +670,7 @@ $("confirm-post").addEventListener("cancel", event => {
 $("send-review").onclick = async () => {
   if (!approval) return;
   $("send-review").disabled = true;
+  $("send-review").textContent = "Posting review…";
   $("cancel-post").disabled = true;
   try {
     const batch = approval;
@@ -616,13 +681,22 @@ $("send-review").onclick = async () => {
       comments.posting_available = false;
       updateCommentCount();
     }
-    notify(result.posted
-      ? ["Posted one review to GitHub.", result.audit_error].filter(Boolean).join(" ")
-      : result.message || "No comments were posted.");
+    if (result.posted) {
+      comments.posted_at = result.posted_at;
+      comments.warning = "";
+      showDelivery();
+      if (result.audit_error) commentError(result.audit_error);
+    } else if (result.status === "unconfirmed") {
+      comments.warning = result.message;
+      showDelivery();
+    } else {
+      commentError(result.message || "No comments were posted.");
+    }
   } catch (error) {
     $("confirm-error").textContent = error.message;
   } finally {
     approval = undefined;
+    $("send-review").textContent = "Post review to GitHub";
     $("cancel-post").disabled = false;
   }
 };

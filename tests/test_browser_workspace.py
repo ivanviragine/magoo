@@ -113,6 +113,7 @@ def _request(
     token: bool = True,
     origin: str | None = None,
     host: str | None = None,
+    response_headers: dict[str, str] | None = None,
 ) -> tuple[int, Any]:
     connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
     headers = {"Host": host or server.host}
@@ -128,6 +129,8 @@ def _request(
             headers=headers,
         )
         response = connection.getresponse()
+        if response_headers is not None:
+            response_headers.update(response.getheaders())
         payload = response.read().decode()
         if response.getheader("Content-Type", "").startswith("application/json"):
             return response.status, json.loads(payload)
@@ -189,10 +192,26 @@ def test_browser_recipe_review_and_exact_post_workflow(
     status, report = _request(server, ticket, token=False)
     assert status == 200
     assert "Final challenge <span>Confirmed</span>" in report
+    assert "Copy walk command" in report
+    embedded_headers: dict[str, str] = {}
+    embedded = _request(server, "/api/open-report", {"run": job["run"], "embedded": True})[1]
+    status, report = _request(
+        server, embedded["url"], token=False, response_headers=embedded_headers
+    )
+    assert status == 200
+    assert "Use Post to GitHub above the report" in report
+    assert "Copy walk command" not in report
+    assert embedded_headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert (
+        embedded_headers["Content-Security-Policy"]
+        == "frame-ancestors 'self'; sandbox allow-scripts"
+    )
     status, drafts = _request(server, f"/api/drafts?run={job['run']}")
     assert status == 200, drafts
     assert drafts["comments"][0]["placement"] == "app.py:6"
     assert drafts["destination"] == "acme/demo#123"
+    assert drafts["url"] == "https://github.com/acme/demo/pull/123"
+    assert drafts["posted_at"] is None
 
     edit = "Please guard division by zero.\n\n```suggestion\n    return 0\n```"
     selection = {"run": job["run"], "bodies": {"F1": edit}}
@@ -230,6 +249,9 @@ def test_browser_recipe_review_and_exact_post_workflow(
     )
     assert status == 200 and delivered["posted"] is True
     assert len(posted) == 1
+    status, drafts = _request(server, f"/api/drafts?run={job['run']}")
+    assert status == 200
+    assert drafts["posted_at"] == delivered["posted_at"]
 
     assert posted[0]["event"] == "COMMENT"
     assert posted[0]["commit_id"] == head
