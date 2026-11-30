@@ -1,0 +1,548 @@
+"""Render a portable, findings-first browser report from saved run artifacts."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import html
+import json
+import re
+import shlex
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+from magoo import store
+from magoo.engine.plan import Plan
+from magoo.engine.receipts import (
+    BaselineReceipt,
+    ChallengerReceipt,
+    FinalChallengeReceipt,
+    ReconcilerReceipt,
+    ReviewerReceipt,
+    RunReceipts,
+)
+from magoo.findings.models import Finding, RunOutcome, TurnRef
+from magoo.method.schemas import FinalChallengeVerdict
+from magoo.report import post, walk
+from magoo.report.diff import DiffIndex
+from magoo.targets.base import PullRequestIdentity
+
+StageReceipt = BaselineReceipt | ReviewerReceipt | ChallengerReceipt | ReconcilerReceipt
+
+
+def _esc(value: object) -> str:
+    return html.escape(str(value))
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+
+
+def _hash(source: str) -> str:
+    return base64.b64encode(hashlib.sha256(source.encode()).digest()).decode()
+
+
+def _pr_url(pr: PullRequestIdentity | None) -> str:
+    if (
+        pr is not None
+        and re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", pr.hostname)
+        and re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", pr.base_nwo)
+        and not pr.base_nwo.endswith(("/.", "/.."))
+        and pr.number > 0
+    ):
+        return f"https://{pr.hostname}/{pr.base_nwo}/pull/{pr.number}"
+    return ""
+
+
+def _copy(label: str, value: str, finding_id: str) -> str:
+    payload = _esc(json.dumps(value))
+    return (
+        f"<button type='button' hidden data-copy='{payload}' "
+        f"aria-label='{_esc(label)} for {_esc(finding_id)}'>{_esc(label)}</button>"
+    )
+
+
+def _list(title: str, items: list[str]) -> str:
+    if not items:
+        return ""
+    return f"<h3>{title}</h3><ul>" + "".join(f"<li>{_esc(item)}</li>" for item in items) + "</ul>"
+
+
+def _artifact(path: Path) -> str:
+    body = _read(path)
+    if not body:
+        return ""
+    return (
+        f"<details id='artifact-{path.stem}'><summary>{path.name}</summary>"
+        f"<pre>{_esc(body)}</pre></details>"
+    )
+
+
+def _excerpt(index: DiffIndex, finding: Finding) -> str:
+    location = walk.parse_anchor(finding.location)
+    match = index.excerpt(*location, finding.side) if location else None
+    if match is None:
+        if finding.quote:
+            return f"<p class='muted'>Saved reviewer quote</p><pre>{_esc(finding.quote)}</pre>"
+        return "<p class='muted'>No exact hunk at this location in the saved diff.</p>"
+    anchor, rows = match
+    start = anchor.start_line or anchor.line
+    side = "old" if anchor.side == "LEFT" else "new"
+    line_range = str(anchor.line) if start == anchor.line else f"{start}-{anchor.line}"
+    lines = []
+    for row in rows:
+        selected = row.side == anchor.side and start <= row.number <= anchor.line
+        changed = {"+": "added", "-": "removed"}.get(row.text[:1], "")
+        lines.append(
+            f"<span class='diff-line {changed}{' selected' if selected else ''}'>"
+            f"<span class='line-number'>{row.number}</span>{_esc(row.text)}</span>"
+        )
+    clipped = not any(row.side == anchor.side and row.number == anchor.line for row in rows)
+    truncation = "<p class='muted'>The affected range continues beyond this excerpt.</p>"
+    return (
+        f"<p class='muted'>Reviewed hunk · {side} {line_range}</p>"
+        f"<pre class='diff' tabindex='0' aria-label='Reviewed diff'><code>"
+        f"{chr(10).join(lines)}</code></pre>{truncation if clipped else ''}"
+    )
+
+
+def _turn_links(refs: list[TurnRef], run_id: int, sources: dict[str, tuple[str, str]]) -> str:
+    parts = []
+    for ref in refs:
+        entry = sources.get(ref.turn) if ref.run == run_id else None
+        label = f"{ref.participant} · turn {ref.turn} · run {ref.run}"
+        if entry:
+            key, _ = entry
+            parts.append(
+                f"<details data-turn='{key}'><summary>{_esc(label)}</summary>"
+                "<pre></pre><noscript>Enable JavaScript to read the saved turn.</noscript>"
+                "</details>"
+            )
+        else:
+            parts.append(f"<p class='muted'>{_esc(label)} · turn unavailable in this report</p>")
+    return "".join(parts)
+
+
+def _finding(
+    finding: Finding,
+    *,
+    verdict: FinalChallengeVerdict | None,
+    run_id: int,
+    revision: str,
+    index: DiffIndex,
+    sources: dict[str, tuple[str, str]],
+    has_draft_challenge: bool,
+    opened: bool = False,
+) -> str:
+    fid = finding.id
+    location = finding.location
+    parsed = walk.parse_anchor(location)
+    status = "" if finding.status == "open" else f"<span class='muted'>{finding.status}</span>"
+    evidence = finding.challenge_summary
+    if verdict:
+        # Phase 9 appends the exact final evidence to the earlier summary.
+        suffix = f"Final challenge: {verdict.evidence}"
+        if evidence.endswith(suffix):
+            evidence = evidence.removesuffix(suffix).rstrip()
+        verdict_label = verdict.verdict.capitalize()
+    else:
+        verdict_label = (
+            "No current verdict · carried forward"
+            if finding.first_run < run_id
+            else "Verdict unavailable"
+        )
+    final_text = f"<p>{_esc(verdict.evidence)}</p>" if verdict else ""
+    copy_body = [f"### [{finding.priority}] {fid} · {finding.title}"]
+    if revision:
+        copy_body.append(f"**Reviewed commit:** {revision}")
+    copy_body.extend(
+        [
+            f"**Location:** {location}",
+            f"**Evidence:** {finding.evidence}",
+            f"**Impact:** {finding.impact}",
+            f"**Suggested action:** {finding.action}",
+            f"**Final challenge:** {verdict_label}" + (f" — {verdict.evidence}" if verdict else ""),
+        ]
+    )
+    suggestion = ""
+    if finding.suggestion:
+        suggestion = (
+            f"<div class='item-actions'><h4>Code suggestion</h4>"
+            f"{_copy('Copy suggestion', finding.suggestion, fid)}</div>"
+            f"<pre><code>{_esc(finding.suggestion)}</code></pre>"
+        )
+    notes = [f"{entry.at} · {entry.text}" for entry in finding.notes]
+    notes.extend(finding.remarks)
+    history = [
+        f"Run {entry.run} · {entry.status}" + (f" · {entry.note}" if entry.note else "")
+        for entry in finding.history
+    ]
+    history_body = _list("Author notes", notes) + _list("Finding history", history)
+    if finding.dismissal:
+        history_body += (
+            f"<p>Dismissed · {_esc(finding.dismissal.at)} · {_esc(finding.dismissal.note)}</p>"
+        )
+    if resolved := finding.resolved_evidence:
+        history_body += (
+            f"<p>Resolution verified in run {resolved.run} · {_esc(resolved.kind)}</p>"
+            f"<pre>{_esc(resolved.text)}</pre>"
+        )
+    objections = []
+    for objection in finding.objections:
+        objections.append(
+            f"<p>{_esc(objection.participant)} · run {objection.run}</p>"
+            f"<p>{_esc(objection.text)}</p>{_turn_links([objection.turn], run_id, sources)}"
+        )
+    refs = finding.turns + ([finding.resolved_evidence.turn] if finding.resolved_evidence else [])
+    artifact_link = (
+        "<p><a href='#artifact-challenge'>Run-level draft challenge</a></p>"
+        if has_draft_challenge
+        else ""
+    )
+    earlier = f"<h4>Earlier challenge notes</h4><p>{_esc(evidence)}</p>" if evidence else ""
+    return (
+        f"<article class='finding' id='finding-{_esc(fid)}' "
+        f"data-status='{finding.status}' data-priority='{finding.priority}' "
+        f"data-file='{_esc(parsed[0] if parsed else location)}' "
+        f"data-search='{_esc(f'{fid} {finding.title} {location}')}'>"
+        f"<details{' open' if opened else ''}><summary>"
+        f"<span class='finding-title'><span class='priority {finding.priority.lower()}'>"
+        f"{finding.priority}</span> <code>{_esc(fid)}</code> "
+        f"<strong>{_esc(finding.title)}</strong> {status}</span>"
+        f"<code class='location'>{_esc(location)}</code></summary>"
+        f"<div class='finding-body'><p><strong>Trigger</strong> {_esc(finding.evidence)}</p>"
+        f"<p><strong>Impact</strong> {_esc(finding.impact)}</p>"
+        f"{_excerpt(index, finding)}{_copy('Copy location', location, fid) if location else ''}"
+        f"<h4>Suggested action</h4><p>{_esc(finding.action)}</p>{suggestion}"
+        f"<div class='verdict'><h4>Final challenge <span>{verdict_label}</span></h4>{final_text}"
+        f"<details><summary>Show evidence</summary>{earlier}{artifact_link}"
+        f"<p class='muted'>Confidence {finding.confidence}% · {_esc(finding.introduced)}"
+        f"{' · Raised by ' + _esc(', '.join(finding.raised_by)) if finding.raised_by else ''}</p>"
+        f"{''.join(objections)}{_turn_links(refs, run_id, sources)}</details></div>{history_body}"
+        "</div></details>"
+        f"<div class='row-action'>{_copy('Copy finding', chr(10).join(copy_body), fid)}</div>"
+        "</article>"
+    )
+
+
+def _review_evidence(
+    run: store.RunFolder, receipts: RunReceipts | None, outcome: RunOutcome | None
+) -> str:
+    parts = ["<section id='review-evidence'><h2>Review evidence</h2>"]
+    if receipts is None:
+        parts.append("<p>Stage receipts unavailable.</p>")
+    else:
+        parts.append(f"<p>Baseline isolation · {_esc(receipts.firewall_status)}</p>")
+        parts.append(_list("Gate reasons", receipts.reasons))
+        parts.append(_list("Warnings", receipts.warnings))
+        baseline = receipts.baseline
+        challenger = receipts.challenger
+        reconciler = receipts.reconciler
+        stages: list[tuple[str, StageReceipt | FinalChallengeReceipt, Path, str]] = [
+            (
+                "Baseline",
+                baseline,
+                run.baseline_md,
+                f"{len(baseline.concern_ids)} concerns"
+                + (f" · seal {baseline.sha256[:12]}" if baseline.sha256 else ""),
+            ),
+            *[
+                (
+                    f"Reviewer · {reviewer.seat_id}",
+                    reviewer,
+                    run.findings_draft_md,
+                    f"Lenses covered: {', '.join(reviewer.lenses_covered) or 'none'} · "
+                    f"Assigned: {', '.join(reviewer.lenses_assigned) or 'none'}",
+                )
+                for reviewer in receipts.reviewers
+            ],
+            (
+                "Draft challenge",
+                challenger,
+                run.challenge_md,
+                f"{len(challenger.verdicted_ids)} of {len(challenger.input_ids)} candidates "
+                "received a verdict",
+            ),
+            (
+                "Reconciliation and classification",
+                reconciler,
+                run.classification_md,
+                f"{len(reconciler.promoted_ids)} baseline findings promoted",
+            ),
+        ]
+        if final := receipts.final_challenge:
+            stages.append(("Final challenge", final, run.final_challenge_md, final.summary))
+        else:
+            parts.append("<p>Final challenge receipt unavailable.</p>")
+        for title, stage, source, description in stages:
+            artifact_link = (
+                f"<p><a href='#artifact-{source.stem}'>View {source.name}</a></p>"
+                if source.is_file()
+                else ""
+            )
+            parts.append(
+                f"<details><summary>{_esc(title)} · {_esc(stage.status)}</summary>"
+                f"<p>{_esc(stage.tool or 'Tool unavailable')} / "
+                f"{_esc(stage.model or 'model unavailable')} · {stage.duration_s:.1f}s</p>"
+                f"<p>{_esc(stage.error or description)}</p>{artifact_link}</details>"
+            )
+        if receipts.final_challenge and not outcome:
+            parts.append(
+                _list(
+                    "Recorded final challenge verdicts",
+                    [
+                        f"{v.id} · {v.verdict} · {v.evidence}"
+                        for v in receipts.final_challenge.verdicts
+                    ],
+                )
+            )
+    if outcome is not None:
+        parts.append(_list("Release checks", outcome.release_checks))
+        parts.append(
+            _list(
+                "Held back by reporting policy",
+                [
+                    f"{h.finding.id} · {h.finding.priority} · {h.finding.title} · {h.reason}"
+                    for h in outcome.held_back
+                ],
+            )
+        )
+        parts.append(_list("Refuted, unconfirmed, and dropped candidates", outcome.dropped))
+        for item in outcome.disagreements:
+            positions = "".join(
+                f"<p><strong>{_esc(p.participant)}</strong> {_esc(p.position)}</p>"
+                for p in item.positions
+            )
+            parts.append(
+                f"<details><summary>Disagreement · {_esc(item.topic)}</summary>"
+                f"{positions}</details>"
+            )
+    parts.append("<h3>Phase artifacts</h3>")
+    for path in (
+        run.baseline_md,
+        run.context_md,
+        run.comprehension_md,
+        run.deep_review_md,
+        run.findings_draft_md,
+        run.challenge_md,
+        run.findings_final_md,
+        run.reconciliation_md,
+        run.classification_md,
+        run.final_challenge_md,
+    ):
+        parts.append(_artifact(path))
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _draft_section(
+    run: store.RunFolder, index: DiffIndex, findings: list[Finding], pr: PullRequestIdentity | None
+) -> str:
+    parts = ["<section id='draft-comments'><h2>Draft comments</h2>"]
+    state = run.read_state()
+    delivery = state.get("delivery")
+    if isinstance(delivery, dict) and delivery.get("status") and delivery.get("at"):
+        parts.append(
+            f"<p>Recorded delivery · {_esc(delivery['status'])} · {_esc(delivery['at'])}</p>"
+        )
+        if delivery["status"] == "unconfirmed":
+            parts.append("<p>Check the pull request before attempting another submission.</p>")
+    for entry in post.previous_posts(run):
+        if entry.get("at"):
+            parts.append(f"<p>Submitted a GitHub review · {_esc(entry['at'])}</p>")
+    if pr and pr.comparison_base_sha is not None:
+        parts.append("<p>This review used a different base. Review the PR again to post.</p>")
+    elif pr:
+        parts.append(
+            "<p>Saved preview. The terminal walk prepares the current draft for approval.</p>"
+        )
+    draft_text = _read(run.comments_draft_md)
+    if not draft_text:
+        parts.append("<p>No saved comment drafts.</p></section>")
+        return "".join(parts)
+    raw, _ = walk.parse_drafts(draft_text)
+    saved_ids = walk.draft_finding_ids(draft_text)
+    selected = [f for f in findings if f.id.upper() in saved_ids]
+    if not selected:
+        parts.append("<p>No drafts for current open findings.</p>")
+    for finding, item in zip(selected, post.review_items(raw, selected, index), strict=True):
+        if isinstance(item, walk.DraftComment):
+            placement = f"Inline candidate · {item.path}:{item.line}"
+        else:
+            placement = "Review body note"
+        command = ""
+        if _pr_url(pr) and pr and pr.comparison_base_sha is None:
+            command = f"<span class='muted'>Run in {_esc(pr.base_nwo)}</span> " + _copy(
+                "Copy walk command",
+                shlex.join(["magoo", "post", str(run.id), "--walk", f"--finding={finding.id}"]),
+                finding.id,
+            )
+        parts.append(
+            f"<details><summary><code>{_esc(finding.id)}</code> {_esc(finding.title)}"
+            f"</summary><p>{_esc(placement)}</p><pre>{_esc(item.body)}</pre>"
+            f"<div class='item-actions'>{_copy('Copy draft', item.body, finding.id)}"
+            f"{command}</div></details>"
+        )
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def render_html(
+    run: store.RunFolder,
+    plan: Plan,
+    receipts: RunReceipts | None,
+    outcome: RunOutcome | None,
+    *,
+    usage: dict[str, Any] | None = None,
+    incomplete_reason: str = "",
+) -> str:
+    """Build one offline HTML file, with viewing controls enabled by local JavaScript."""
+    assets = resources.files("magoo.report").joinpath("assets")
+    style = assets.joinpath("report.css").read_text(encoding="utf-8")
+    script = assets.joinpath("report.js").read_text(encoding="utf-8")
+    policy = (
+        f"default-src 'none'; style-src 'sha256-{_hash(style)}'; "
+        f"script-src 'sha256-{_hash(script)}'; base-uri 'none'; form-action 'none'"
+    )
+    trusted = outcome is not None and receipts is not None and receipts.overall_passed
+    outcome = outcome if trusted else None
+    pr = None
+    if plan.target.kind == "pr":
+        with contextlib.suppress(store.StoreError, KeyError, TypeError, ValueError):
+            pr = post.pr_identity_from_run(run)
+    url = _pr_url(pr)
+    title = plan.target.label
+    project = pr.base_nwo if pr and url else run.root.name
+    revision = pr.reviewed_head_sha if pr else plan.target.checkout_revision or ""
+    head = f" · <code title='{_esc(revision)}'>{_esc(revision[:10])}</code>" if revision else ""
+    pr_link = f"<a href='{url}' rel='noreferrer'>Open PR #{pr.number} ↗</a>" if url and pr else ""
+    show_drafts = trusted and plan.target.kind == "pr"
+    counts = outcome.counts() if outcome else {}
+    open_count = sum(counts.values())
+    blocking = counts.get("P0", 0) + counts.get("P1", 0)
+    count_labels = " · ".join(f"{n} open {priority}" for priority, n in counts.items() if n)
+    if not trusted:
+        heading, badge = "Review incomplete", ""
+    elif blocking:
+        noun = "finding" if blocking == 1 else "findings"
+        heading, badge = f"{blocking} {noun} to fix before merge", "Review gates passed"
+    elif open_count:
+        noun = "finding" if open_count == 1 else "findings"
+        heading, badge = f"{open_count} open {noun}", "Review gates passed"
+    else:
+        heading, badge = "No open findings reported", "Review gates passed"
+    if trusted and not plan.requires_full_phases:
+        badge = "Saved review receipts passed"
+
+    parts = [
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>",
+        "<meta name='referrer' content='no-referrer'>",
+        f'<meta http-equiv="Content-Security-Policy" content="{policy}">',
+        f"<title>Magoo PR · Run {run.id} · {_esc(title)}</title><style>{style}</style></head>",
+        "<body><a class='skip' href='#findings'>Skip to findings</a>",
+        "<header class='topbar'><div class='brand'><span aria-hidden='true'>◉</span> Magoo PR"
+        f"</div><span class='project'>{_esc(project)}</span>{pr_link}</header>",
+        "<div class='layout'><aside class='rail'>",
+        f"<p class='run'>Run {run.id}{head}</p><p class='muted'>{_esc(title)}</p>",
+        f"<p class='recipe'>Recipe <code>{_esc(plan.recipe)}</code></p>",
+        "<nav aria-label='Report sections'>",
+        f"<a href='#findings'>Findings <span>{open_count}</span></a>" if trusted else "",
+        "<a href='#review-evidence'>Review evidence</a>",
+        "<a href='#draft-comments'>Draft comments</a>" if show_drafts else "",
+        "</nav></aside><main>",
+        f"<section id='findings'><div class='overview'><h1>{heading}</h1>",
+        f"<p class='counts'>{count_labels}</p>" if count_labels else "",
+        f"<p class='gate'>{badge}</p>" if badge else "",
+        f"<p class='incomplete'>{_esc(incomplete_reason)}</p>" if incomplete_reason else "",
+    ]
+    if usage and usage.get("count"):
+        cost = usage.get("reported_cost_usd")
+        cost_text = f" · ${cost:.2f} reported" if cost is not None else ""
+        parts.append(
+            f"<p class='muted'>{_esc(usage['count'])} sessions · "
+            f"{_esc(usage['session_seconds'])}s model time{cost_text}</p>"
+        )
+    parts.append("</div>")
+    diff_bytes = run.diff.read_bytes() if trusted and run.diff.is_file() else b""
+    diff = diff_bytes.decode("utf-8", errors="replace")
+    if store.sha256(diff_bytes) != plan.target.diff_sha256:
+        # Text writes can add CRLF on Windows. Accept the same normalized
+        # content as plan validation before using it as reviewed evidence.
+        diff = diff.replace("\r\n", "\n")
+        if store.sha256(diff.encode()) != plan.target.diff_sha256:
+            diff = ""
+    index = DiffIndex.parse(diff, include_text=True)
+    findings = sorted(outcome.findings, key=lambda f: (f.rank, f.number, f.id)) if outcome else []
+    open_findings = [f for f in findings if f.status == "open"]
+    history = [f for f in findings if f.status != "open"]
+    verdicts = (
+        {v.id: v for v in receipts.final_challenge.verdicts}
+        if receipts and receipts.final_challenge and receipts.final_challenge.status == "confirmed"
+        else {}
+    )
+    sources: dict[str, tuple[str, str]] = {}
+    if findings:
+        for i, (key, data) in enumerate(store.turns(run).items()):
+            sources[key] = (f"turn-{i}", str(data.get("text", "")))
+        parts.append(
+            "<div id='filters' hidden><div class='views' aria-label='Finding views'>"
+            f"<button id='view-open' aria-pressed='true'>Open {open_count}</button>"
+            f"<button id='view-history' aria-pressed='false'>History {len(history)}</button>"
+            "</div><div class='filter-fields'><label>Search findings"
+            "<input id='search' type='search' placeholder='ID, title, or path'></label>"
+            "<label>Priority<select id='priority'><option value=''>All priorities</option>"
+            "<option>P0</option><option>P1</option><option>P2</option><option>P3</option>"
+            "</select></label><label>File<select id='file'>"
+            "<option value=''>All files</option></select>"
+            "<button id='clear-filters'>Clear filters</button></div>"
+            "<p id='result-count' role='status' class='muted'></p></div>"
+        )
+        parts.extend(
+            [
+                "<div id='open-findings'><h2>Open findings</h2>",
+                "<p class='muted'>No open findings reported.</p>" if not open_findings else "",
+            ]
+        )
+        for items in (open_findings, history):
+            if items is history:
+                parts.append("</div><div id='history'><h2>Finding history</h2>")
+                if not history:
+                    parts.append("<p class='muted'>No findings in history.</p>")
+            for i, finding in enumerate(items):
+                parts.append(
+                    _finding(
+                        finding,
+                        verdict=verdicts.get(finding.id),
+                        run_id=run.id,
+                        revision=revision if plan.target.kind in ("pr", "branch") else "",
+                        index=index,
+                        sources=sources,
+                        has_draft_challenge=run.challenge_md.is_file(),
+                        opened=items is open_findings and i == 0 and finding.rank <= 1,
+                    )
+                )
+        parts.append("</div>")
+    parts.append("</section>")
+    parts.append(_review_evidence(run, receipts, outcome))
+    if show_drafts:
+        parts.append(_draft_section(run, index, open_findings, pr))
+    parts.extend(
+        [
+            "</main></div>",
+            "<div id='copy-status' role='status' class='sr-only'></div>",
+            "<dialog id='copy-fallback' aria-labelledby='copy-title'>"
+            "<h2 id='copy-title'>Copy text</h2><p>Press Ctrl+C or ⌘C to copy the selected text.</p>"
+            "<textarea readonly aria-label='Text to copy'></textarea>"
+            "<button type='button'>Close</button></dialog>",
+        ]
+    )
+    used_turns = set(re.findall(r"data-turn='(turn-\d+)'", "\n".join(parts)))
+    for key, body in sources.values():
+        if key not in used_turns:
+            continue
+        parts.append(f"<template id='{key}'>{_esc(body)}</template>")
+    parts.append(f"<script>{script}</script></body></html>")
+    return "\n".join(parts)

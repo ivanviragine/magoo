@@ -29,6 +29,14 @@ follow-up baselines via `--prior <N|last>`.
 | `report.json` | Machine-readable run summary including usage and filtered and held-back findings |
 | `posts.jsonl` | Audit trail of GitHub PR review submissions made by `magoo post` |
 
+Open the browser report with `magoo report last --open`. The report is a
+snapshot of the reviewed changes. It provides searchable, collapsible
+findings, exact diff excerpts where the line can be located, the recorded
+final-challenge verdict, and copy buttons for findings, suggestions and drafts.
+The Review evidence section contains phase receipts, exclusions and release
+checks. If the saved run failed or stopped before completion, `--open` can
+open `report-incomplete.html` alongside the saved artifacts for diagnosis.
+
 ## Validation and deterministic filtering
 
 Every structured stage output is validated against strict Pydantic schemas (with

@@ -43,6 +43,15 @@ class _Position:
     side: DiffSide
 
 
+@dataclass(frozen=True, slots=True)
+class DiffLine:
+    """One visible row of a reviewed hunk."""
+
+    number: int
+    side: DiffSide
+    text: str
+
+
 class DiffIndex:
     """Line/side index for a unified Git diff.
 
@@ -54,9 +63,10 @@ class DiffIndex:
 
     def __init__(self) -> None:
         self._positions: dict[tuple[str, int], set[_Position]] = {}
+        self._hunks: dict[int, list[DiffLine]] = {}
 
     @classmethod
-    def parse(cls, content: str) -> DiffIndex:
+    def parse(cls, content: str, *, include_text: bool = False) -> DiffIndex:
         index = cls()
         old_path = new_path = canonical_path = ""
         aliases: tuple[str, ...] = ()
@@ -67,7 +77,7 @@ class DiffIndex:
         in_file_header = False
         old_marker: str | None = None
 
-        for raw_line in content.splitlines():
+        for raw_line in content.split("\n"):
             if raw_line.startswith("diff --git "):
                 old_path, new_path = _diff_paths(raw_line)
                 in_hunk = False
@@ -94,6 +104,8 @@ class DiffIndex:
                     continue
                 aliases = tuple(dict.fromkeys(path for path in (old_path, new_path) if path))
                 hunk += 1
+                if include_text:
+                    index._hunks[hunk] = []
                 old_line = int(match.group("old"))
                 new_line = int(match.group("new"))
                 old_remaining = _count(match.group("old_count"))
@@ -106,14 +118,20 @@ class DiffIndex:
 
             prefix = raw_line[:1]
             if prefix == "+" and new_remaining:
+                if include_text:
+                    index._hunks[hunk].append(DiffLine(new_line, "RIGHT", raw_line))
                 index._add(aliases, new_line, canonical_path, hunk, "RIGHT")
                 new_line += 1
                 new_remaining -= 1
             elif prefix == "-" and old_remaining:
+                if include_text:
+                    index._hunks[hunk].append(DiffLine(old_line, "LEFT", raw_line))
                 index._add(aliases, old_line, canonical_path, hunk, "LEFT")
                 old_line += 1
                 old_remaining -= 1
             elif prefix == " " and old_remaining and new_remaining:
+                if include_text:
+                    index._hunks[hunk].append(DiffLine(new_line, "RIGHT", raw_line))
                 index._add(aliases, new_line, canonical_path, hunk, "RIGHT")
                 old_line += 1
                 new_line += 1
@@ -134,6 +152,46 @@ class DiffIndex:
     ) -> DiffAnchor | None:
         """Resolve an exact single- or multi-line anchor, or return ``None``."""
         final_line = end_line if end_line is not None else line
+        identity = self._resolve_position(path, line, final_line, side)
+        if identity is None:
+            return None
+        return DiffAnchor(
+            path=identity.canonical_path,
+            line=final_line,
+            side=identity.side,
+            start_line=line if line != final_line else None,
+        )
+
+    def excerpt(
+        self,
+        path: str,
+        line: int,
+        end_line: int | None,
+        side: DiffSide | None,
+    ) -> tuple[DiffAnchor, list[DiffLine]] | None:
+        """Return a bounded window around an anchor in the same reviewed hunk."""
+        final_line = end_line if end_line is not None else line
+        identity = self._resolve_position(path, line, final_line, side)
+        if identity is None or not (rows := self._hunks.get(identity.hunk)):
+            return None
+        first = next(
+            i for i, row in enumerate(rows) if row.number == line and row.side == identity.side
+        )
+        last = next(
+            i
+            for i, row in enumerate(rows)
+            if row.number == final_line and row.side == identity.side
+        )
+        anchor = DiffAnchor(identity.canonical_path, final_line, identity.side, line)
+        return anchor, rows[max(0, first - 2) : min(last + 3, first + 14)]
+
+    def _resolve_position(
+        self,
+        path: str,
+        line: int,
+        final_line: int,
+        side: DiffSide | None,
+    ) -> _Position | None:
         if line < 1 or final_line < line:
             return None
 
@@ -150,12 +208,7 @@ class DiffIndex:
             if identity not in self._positions.get((path, candidate_line), set()):
                 return None
 
-        return DiffAnchor(
-            path=identity.canonical_path,
-            line=final_line,
-            side=identity.side,
-            start_line=line if end_line is not None and end_line != line else None,
-        )
+        return identity
 
     def _add(
         self,
