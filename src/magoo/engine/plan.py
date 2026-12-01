@@ -287,6 +287,12 @@ def _resolve_prior(root: Path, reference: str | None) -> int | None:
     return folder.id
 
 
+def review_restrictions(tool: AIToolID, *, baseline: bool) -> frozenset[RestrictionChannel]:
+    if baseline and tool is AIToolID.CLAUDE:
+        return READ_ONLY | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
+    return READ_ONLY
+
+
 def _preflight_seat(
     *,
     seat_id: str,
@@ -334,9 +340,6 @@ def _preflight_seat(
     except routes.RouteError as exc:
         refusals.append(f"{seat_id}: route cannot be determined: {exc}")
 
-    required = READ_ONLY
-    if stage == "baseline" and tool_id is AIToolID.CLAUDE:
-        required = required | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
     version: str | None = None
     restrictions: dict[str, str] = {}
     try:
@@ -346,7 +349,7 @@ def _preflight_seat(
                 prompt="preflight",
                 workspace=api.ProjectWorkspace(path=Path(scratch)),
                 timeout_seconds=timeout,
-                require_blocked=required,
+                require_blocked=review_restrictions(tool_id, baseline=stage == "baseline"),
                 readable_dirs=(root.resolve(),)
                 if (has_extra_repos and stage != "baseline")
                 else (),

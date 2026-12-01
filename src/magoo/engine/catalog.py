@@ -67,14 +67,16 @@ def tools() -> list[dict[str, Any]]:
 
 def default_tool() -> str:
     """Return the first installed headless Crossby tool in preference order, else ``claude``."""
-    available = {item["id"]: bool(item["installed"]) for item in tools()}
-    for candidate in _DEFAULT_PREFERENCE:
-        if available.get(candidate):
-            return candidate
-    for tool_id, installed in available.items():
-        if installed:
-            return str(tool_id)
-    return "claude"
+    available = installed_tools()
+    return str(available[0]["id"]) if available else "claude"
+
+
+def installed_tools() -> list[dict[str, Any]]:
+    preferred = {name: index for index, name in enumerate(_DEFAULT_PREFERENCE)}
+    return sorted(
+        (item for item in tools() if item["installed"]),
+        key=lambda item: preferred.get(item["id"], len(preferred)),
+    )
 
 
 def skills(root: Path) -> list[str]:
