@@ -51,7 +51,7 @@ def _fake_tools() -> list[dict[str, Any]]:
             "id": "codex",
             "name": "OpenAI Codex",
             "installed": True,
-            "models": [{"id": "gpt-6.2", "tier": "high", "family": "openai"}],
+            "models": [{"id": "gpt-6.2-sol", "tier": "high", "family": "openai"}],
             "takes_model": True,
             "efforts": ["medium", "high", "xhigh"],
         },
@@ -81,13 +81,13 @@ def test_start_tui_editable_defaults_previews_plan_and_delegates_all_options(
         # Simulate user customizing seats, scope, providers, reporting, and delivery.
         state["stage_seats"] = start_cli.StageOverrides(
             baseline_tool="codex",
-            baseline_model="gpt-6.2",
+            baseline_model="gpt-6.2-sol",
             seats=("security:claude:claude-opus-5.5:high",),
             challenge_tool="claude",
             rigor="strict",
             synthesizer_tool="claude",
             final_challenge_tool="codex",
-            final_challenge_model="gpt-6.2",
+            final_challenge_model="gpt-6.2-sol",
             final_challenge_effort="high",
             seat_options=('final-challenge={"instructions":"Verify the call path."}',),
         )
@@ -135,7 +135,7 @@ def test_start_tui_editable_defaults_previews_plan_and_delegates_all_options(
     assert delegated["seat"] == ["security:claude:claude-opus-5.5:high"]
     assert delegated["synthesizer_tool"] == "claude"
     assert delegated["final_challenge_tool"] == "codex"
-    assert delegated["final_challenge_model"] == "gpt-6.2"
+    assert delegated["final_challenge_model"] == "gpt-6.2-sol"
     assert delegated["final_challenge_effort"] == "high"
     assert delegated["seat_options"] == ['final-challenge={"instructions":"Verify the call path."}']
     assert delegated["no_auto_context"] is True
@@ -191,7 +191,7 @@ def test_start_accepts_a_pr_link_and_exposes_tool_model_and_effort(
     url = "https://github.com/acme/demo/pull/42"
     arguments = ["start", "-C", str(root)]
     if seed_with_flags:
-        arguments += ["--tool", "codex", "--model", "gpt-6.2", "--effort", "high"]
+        arguments += ["--tool", "codex", "--model", "gpt-6.2-sol", "--effort", "high"]
     selects = iter([1, 1] if seed_with_flags else [1, 1, 2, 1, 2])
     inputs = iter(["https://github.com/acme/demo/issues/42", f"{url}/files#diff-abc", ""])
     monkeypatch.setattr(crossby_prompts, "is_tty", lambda: True)
@@ -220,7 +220,7 @@ def test_start_accepts_a_pr_link_and_exposes_tool_model_and_effort(
         global_field = next(f for f in fields if f.name == "global_override")
         assert global_field.label == "Global tool / model / effort"
         assert global_field.current_value == start_cli.GlobalToolOverride(
-            tool="codex", model="gpt-6.2", effort="high"
+            tool="codex", model="gpt-6.2-sol", effort="high"
         )
         return {f.name: f.current_value for f in fields}
 
@@ -234,7 +234,7 @@ def test_start_accepts_a_pr_link_and_exposes_tool_model_and_effort(
     assert delegated["number"] == url
     assert (delegated["tool"], delegated["model"], delegated["effort"]) == (
         "codex",
-        "gpt-6.2",
+        "gpt-6.2-sol",
         "high",
     )
     assert delegated["plan_id"]

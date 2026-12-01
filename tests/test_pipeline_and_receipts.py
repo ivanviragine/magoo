@@ -309,7 +309,7 @@ def test_quick_recipe_runs_every_phase_even_with_no_findings(
         overrides={
             "tool": "claude",
             "final_challenge_tool": "codex",
-            "final_challenge_model": "gpt-6.2",
+            "final_challenge_model": "gpt-6.2-sol",
             "final_challenge_effort": "high",
             "seat_options": ['final-challenge={"instructions":"Check release assumptions."}'],
         },
@@ -351,7 +351,7 @@ def test_quick_recipe_runs_every_phase_even_with_no_findings(
         calls.append("final challenge")
         assert request.backend.tool.value == ("codex" if explicit_final_seat else "claude")
         if explicit_final_seat:
-            assert request.backend.model == "gpt-6.2"
+            assert request.backend.model == "gpt-6.2-sol"
             assert request.backend.effort is not None and request.backend.effort.value == "high"
             assert request.workspace.instructions == "Check release assumptions."
         return _ok_result(request, _final_challenge_payload(prompt))

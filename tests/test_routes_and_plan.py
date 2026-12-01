@@ -63,7 +63,7 @@ def test_routes_detect_native_and_gateway_companies(tmp_path: Path) -> None:
     )
     assert r_agy.companies == ("google",)
 
-    r_codex = routes.route(AIToolID.CODEX, "gpt-6.2", project=tmp_path, env={}, home=tmp_path)
+    r_codex = routes.route(AIToolID.CODEX, "gpt-6.2-sol", project=tmp_path, env={}, home=tmp_path)
     assert r_codex.companies == ("openai",)
 
     with pytest.raises(routes.RouteError, match="explicit provider/model"):
@@ -336,11 +336,11 @@ def test_cli_check_run_command_preserves_all_flags_and_matches_plan_id(
             "--baseline-tool",
             "codex",
             "--baseline-model",
-            "gpt-6.2",
+            "gpt-6.2-sol",
             "--seat",
             "security:claude:claude-opus-5.5:high",
             "--seat",
-            "correctness,concurrency:codex:gpt-6.2:xhigh",
+            "correctness,concurrency:codex:gpt-6.2-sol:xhigh",
             "--challenge-tool",
             "claude",
             "--synthesizer-tool",
@@ -348,7 +348,7 @@ def test_cli_check_run_command_preserves_all_flags_and_matches_plan_id(
             "--final-challenge-tool",
             "codex",
             "--final-challenge-model",
-            "gpt-6.2",
+            "gpt-6.2-sol",
             "--final-challenge-effort",
             "high",
             "--seat-options",
@@ -378,7 +378,7 @@ def test_cli_check_run_command_preserves_all_flags_and_matches_plan_id(
     assert data["keep_worktree"] is True
     assert data["reporting"]["max_comments"] == 3
     final = next(seat for seat in data["seats"] if seat["id"] == "final-challenge")
-    assert (final["tool"], final["model"], final["effort"]) == ("codex", "gpt-6.2", "high")
+    assert (final["tool"], final["model"], final["effort"]) == ("codex", "gpt-6.2-sol", "high")
     assert final["companies"] == ["openai"]
     run_cmd = data["run_command"]
     tokens = shlex.split(run_cmd)

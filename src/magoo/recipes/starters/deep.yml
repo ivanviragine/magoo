@@ -5,12 +5,12 @@ description: Blind Codex baseline + 4 parallel multi-tool lens specialists + cro
 providers: [openai, anthropic, google]
 baseline:
   tool: codex
-  model: gpt-6.2
+  model: gpt-6.2-sol
   effort: xhigh
 reviewers:
   - id: correctness
     tool: codex
-    model: gpt-6.2
+    model: gpt-6.2-sol
     effort: xhigh
     lenses: [correctness, error-handling, concurrency]
   - id: security

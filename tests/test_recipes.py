@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from tests.conftest import git
 
+from magoo.engine import catalog
 from magoo.git.trusted import TrustedTree
 from magoo.recipes.loader import (
     ConfigError,
@@ -25,10 +26,24 @@ from magoo.targets.base import TrustedSource
 def test_all_five_builtin_starters_validate_cleanly(repo: Path) -> None:
     names = starter_names()
     assert names == ["quick", "standard", "deep", "paranoid", "ci"]
+    known_models = {
+        tool["id"]: {model["id"] for model in tool["models"]} for tool in catalog.tools()
+    }
     for name in names:
         loaded = load_recipe(repo, name)
         assert loaded.name == name
         assert loaded.source == "built-in starter"
+        recipe = loaded.recipe
+        seats = (
+            recipe.baseline,
+            *recipe.reviewers,
+            recipe.challenger,
+            recipe.effective_synthesizer(),
+            recipe.effective_final_challenge(),
+        )
+        for seat in seats:
+            if seat is not None and seat.model is not None:
+                assert seat.model in known_models[seat.tool], (name, seat.tool, seat.model)
     deep = load_recipe(repo, "deep").recipe
     assert deep.baseline is not None and deep.baseline.tool == "codex"
     assert len(deep.reviewers) == 4
@@ -44,7 +59,7 @@ def test_cli_overrides_replace_tools_clear_mismatched_models_and_scope_lenses(re
         overrides={
             "tool": "claude",
             "baseline_tool": "codex",
-            "baseline_model": "gpt-6.2",
+            "baseline_model": "gpt-6.2-sol",
             "lens": ["security"],
             "effort": "medium",
         },
@@ -52,7 +67,7 @@ def test_cli_overrides_replace_tools_clear_mismatched_models_and_scope_lenses(re
     )
     assert cfg.recipe.baseline is not None
     assert cfg.recipe.baseline.tool == "codex"
-    assert cfg.recipe.baseline.model == "gpt-6.2"
+    assert cfg.recipe.baseline.model == "gpt-6.2-sol"
     assert len(cfg.recipe.reviewers) == 1
     assert cfg.recipe.reviewers[0].id == "security"
     assert cfg.recipe.reviewers[0].tool == "claude"
@@ -235,7 +250,7 @@ def test_parse_seat_spec_and_cli_seat_synthesizer_and_provider_overrides(repo: P
         overrides={
             "model": "claude-opus-5.5",
             "baseline_tool": "codex",
-            "baseline_model": "gpt-6.2",
+            "baseline_model": "gpt-6.2-sol",
             "baseline_effort": "xhigh",
             "seat": [
                 "security:claude:claude-opus-5.5:high",
@@ -244,7 +259,7 @@ def test_parse_seat_spec_and_cli_seat_synthesizer_and_provider_overrides(repo: P
             "challenge_tool": "claude",
             "challenge_model": "claude-opus-5.5",
             "synthesizer_tool": "codex",
-            "synthesizer_model": "gpt-6.2",
+            "synthesizer_model": "gpt-6.2-sol",
             "synthesizer_effort": "medium",
             "providers": ["openai,anthropic"],
         },
@@ -256,7 +271,7 @@ def test_parse_seat_spec_and_cli_seat_synthesizer_and_provider_overrides(repo: P
     assert cfg.recipe.reviewers[1].model is None
     assert cfg.recipe.synthesizer is not None
     assert cfg.recipe.synthesizer.tool == "codex"
-    assert cfg.recipe.synthesizer.model == "gpt-6.2"
+    assert cfg.recipe.synthesizer.model == "gpt-6.2-sol"
     assert cfg.recipe.synthesizer.effort == "medium"
     assert cfg.recipe.providers == ("openai", "anthropic")
 
@@ -276,13 +291,13 @@ def test_legacy_quick_recipe_inherits_baseline_and_runs_separate_stages(
     recipe = tmp_path / "old-quick.yml"
     recipe.write_text(
         "name: old-quick\nbaseline: null\ncombine_challenge_and_classify: true\n"
-        "challenger: {tool: codex, model: gpt-6.2, effort: medium}\n",
+        "challenger: {tool: codex, model: gpt-6.2-sol, effort: medium}\n",
         encoding="utf-8",
     )
     cfg = resolve_run_config(repo_root=repo, recipe_ref=str(recipe))
     assert cfg.recipe.baseline is not None
     assert cfg.recipe.baseline.tool == "codex"
-    assert cfg.recipe.baseline.model == "gpt-6.2"
+    assert cfg.recipe.baseline.model == "gpt-6.2-sol"
     assert cfg.recipe.synthesizer is not None
     assert not cfg.recipe.combine_challenge_and_classify
 
@@ -342,10 +357,10 @@ def test_invalid_seat_options_raise_config_error(repo: Path, option: str, messag
 @pytest.mark.parametrize(
     ("overrides", "expected_tool", "expected_model"),
     [
-        ({}, "codex", "gpt-6.2"),
+        ({}, "codex", "gpt-6.2-sol"),
         ({"tool": "claude"}, "claude", None),
         ({"challenge_tool": "claude"}, "claude", None),
-        ({"tool": "claude", "final_challenge_tool": "codex"}, "codex", "gpt-6.2"),
+        ({"tool": "claude", "final_challenge_tool": "codex"}, "codex", "gpt-6.2-sol"),
         ({"tool": "claude", "model": "claude-opus-5.5"}, "claude", "claude-opus-5.5"),
         (
             {"tool": "claude", "final_challenge_model": "claude-sonnet-5.5"},
@@ -358,7 +373,7 @@ def test_final_recipe_model_follows_its_inherited_tool(
     repo: Path, overrides: dict[str, str], expected_tool: str, expected_model: str | None
 ) -> None:
     path = repo / "final.yml"
-    path.write_text("challenger: {tool: codex}\nfinal_challenge: {model: gpt-6.2}\n")
+    path.write_text("challenger: {tool: codex}\nfinal_challenge: {model: gpt-6.2-sol}\n")
     config = resolve_run_config(
         repo_root=repo, recipe_ref=str(path), overrides=overrides, default_tool_fn=lambda: "codex"
     )

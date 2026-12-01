@@ -11,8 +11,8 @@ for the exact plan for a target.
 | --- | --- | --- |
 | `quick` | One all-lens reviewer and medium-effort model turns | P1 and above, confidence 80, up to 5 findings, concise |
 | `standard` (default) | One all-lens reviewer and high-effort model turns | P2 and above, confidence 70, standard |
-| `deep` | Blind Codex baseline, four parallel specialists on Codex, Claude, and Antigravity CLI, strict draft challenge | P2 and above, confidence 70, standard |
-| `paranoid` | The same specialists with more effort on security and challenge, strict draft challenge | P3 and above, confidence 50, detailed |
+| `deep` | Blind baseline and correctness specialist on Codex GPT‑6.2 Sol, three other specialists on Claude and Antigravity CLI, strict draft challenge | P2 and above, confidence 70, standard |
+| `paranoid` | Codex GPT‑6.2 Astra for baseline and correctness, more effort on security and challenge, strict draft challenge | P3 and above, confidence 50, detailed |
 | `ci` | One all-lens reviewer, high effort, strict draft challenge | P1 and above, confidence 85, up to 8 findings, concise |
 
 Every new review plan runs Phases 0–9, including model turns with empty
@@ -20,6 +20,10 @@ candidate lists. Phase 9 runs in a fresh session and inherits the draft
 challenger's configuration unless you customize it. Older recipe files with
 `baseline: null` inherit the challenger's tool, model, and effort for the
 diff-only baseline. Saved runs retain their original plan on resume.
+
+If you copied an earlier `deep` or `paranoid` starter with `model: gpt-6.2`,
+update the baseline and correctness reviewer to `gpt-6.2-sol` or
+`gpt-6.2-astra` in your copy. `magoo tools` lists the exact model IDs.
 
 ## Per-run CLI options
 
@@ -104,7 +108,7 @@ magoo local -r .magoo/recipes/my-team.yml
 name to load the version in the target's trusted Git revision.
 `magoo start` prompts for your tool, model, and effort after you select a recipe.
 Choose the recipe settings to keep its mix of tools and models. You can also
-seed those options with `magoo start --tool codex --model gpt-6.2 --effort high`
+seed those options with `magoo start --tool codex --model gpt-6.2-sol --effort high`
 and edit them on the confirmation screen.
 
 Run from a Git checkout or point to one with `-C /path/to/repo`. The `pr`,
@@ -117,7 +121,7 @@ description: Blind Codex baseline with a separate final challenge
 providers: [openai, anthropic]
 baseline:
   tool: codex
-  model: gpt-6.2
+  model: gpt-6.2-sol
   effort: high
 reviewers:
   - id: reviewer
@@ -135,7 +139,7 @@ synthesizer:
   effort: high
 final_challenge:
   tool: codex
-  model: gpt-6.2
+  model: gpt-6.2-sol
   effort: high
 turn_timeout: 20m
 reporting:
