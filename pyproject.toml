@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "magoo-pr"
-version = "0.2.0"
+version = "0.3.0"
 description = "Adversarial code review across AI tools and models, powered by Crossby."
 readme = "README.md"
 license = "MIT"
