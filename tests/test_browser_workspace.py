@@ -156,6 +156,8 @@ def test_browser_recipe_review_and_exact_post_workflow(
     assert _request(server, "/api/stop", {}, origin="https://untrusted.example")[0] == 403
     assert _request(server, "/report/unknown", token=False)[0] == 404
     assert _request(server, "/", token=False)[0] == 200
+    status, styles = _request(server, "/markdown.css", token=False)
+    assert status == 200 and ".markdown table" in styles
 
     status, starter = _request(server, "/api/recipe?ref=standard")
     assert status == 200
@@ -217,11 +219,27 @@ def test_browser_recipe_review_and_exact_post_workflow(
     assert drafts["url"] == "https://github.com/acme/demo/pull/123"
     assert drafts["posted_at"] is None
 
-    edit = "Please guard division by zero.\n\n```suggestion\n    return 0\n```"
+    edit = (
+        "Please **guard** division by zero.\n\n"
+        "```suggestion\n    return 0\n```\n\n"
+        "| Condition | Return |\n| --- | ---: |\n| `y == 0` | 0 |\n\n"
+        '<img src="https://example.com/raw.png">\n\n'
+        "![Diagram](https://example.com/diagram.png)\n\n"
+        "[Unsafe](javascript:alert(1)) [Relative](/workspace.js) "
+        "[Docs](https://example.com/guide)"
+    )
     selection = {"run": job["run"], "bodies": {"F1": edit}}
     status, preview = _request(server, "/api/preview-post", selection)
     assert status == 200, preview
     assert edit in preview["markdown"]
+    rendered = preview["html"]
+    assert "Please <strong>guard</strong> division by zero." in rendered
+    assert '<pre><code class="language-suggestion">    return 0\n</code></pre>' in rendered
+    assert '<th class="align-right">Return</th>' in rendered
+    assert "<img" not in rendered and "&lt;img" in rendered
+    assert "<p>Diagram</p>" in rendered
+    assert 'href="javascript:' not in rendered and 'href="/workspace.js"' not in rendered
+    assert 'href="https://example.com/guide" target="_blank" rel="noopener noreferrer"' in rendered
     assert posted == []
     assert (
         _request(server, "/api/cancel-post", {"run": job["run"], "approval": preview["approval"]})[

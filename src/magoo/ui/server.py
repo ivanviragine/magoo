@@ -61,9 +61,10 @@ class _OpenReport(_Input):
 
 
 _ASSETS = {
-    "/": ("index.html", "text/html"),
-    "/workspace.css": ("workspace.css", "text/css"),
-    "/workspace.js": ("workspace.js", "text/javascript"),
+    "/": ("magoo.ui", "index.html", "text/html"),
+    "/workspace.css": ("magoo.ui", "workspace.css", "text/css"),
+    "/workspace.js": ("magoo.ui", "workspace.js", "text/javascript"),
+    "/markdown.css": ("magoo.report", "markdown.css", "text/css"),
 }
 _MAX_BODY = 512 * 1024
 
@@ -177,8 +178,8 @@ class _Handler(BaseHTTPRequestHandler):
         workspace = self.server.workspace
         try:
             if path in _ASSETS:
-                name, content_type = _ASSETS[path]
-                asset = resources.files("magoo.ui").joinpath("assets", name).read_bytes()
+                package, name, content_type = _ASSETS[path]
+                asset = resources.files(package).joinpath("assets", name).read_bytes()
                 self._send(asset, content_type)
             elif path == "/api/config":
                 self._json(

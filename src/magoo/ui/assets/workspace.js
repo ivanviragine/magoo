@@ -683,7 +683,10 @@ async function previewPost(bodies) {
       return;
     }
     approval = {run, token: result.approval, bodies};
-    $("payload").textContent = result.markdown;
+    // The server renderer escapes raw HTML and filters links from the Markdown.
+    $("payload").innerHTML = result.html;
+    $("payload-source").open = false;
+    $("payload-source").querySelector("pre").textContent = result.markdown;
     setPRLink($("confirm-pr"), comments.destination + " ↗");
     const noun = result.items === 1 ? "comment" : "comments";
     $("confirm-target").textContent =
@@ -700,7 +703,7 @@ async function previewPost(bodies) {
   }
 }
 
-command($("copy-preview"), () => copy($("payload").textContent));
+command($("copy-preview"), () => copy($("payload-source").querySelector("pre").textContent));
 $("cancel-post").onclick = () => $("confirm-post").close();
 $("confirm-post").addEventListener("close", () => {
   const batch = approval;
