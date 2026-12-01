@@ -18,6 +18,7 @@ from magoo.engine.catalog import model_supports_effort
 from magoo.git import repo as git
 from magoo.git.trusted import TrustedTree, TrustedTreeError, normalize_tree_path
 from magoo.method.lenses import normalize_lens
+from magoo.recipes import starter_defaults
 from magoo.recipes.models import (
     DEFAULT_RECIPE,
     ChallengerSeat,
@@ -38,6 +39,7 @@ SeatType = TypeVar("SeatType", bound=Seat)
 CONFIG_NAMES: tuple[str, ...] = (".magoo.yml", ".magoo.yaml")
 CONTEXT_FILES: tuple[str, ...] = ("REVIEW.md", ".review.md", ".magoo/REVIEW.md")
 PROJECT_RECIPES_DIR = ".magoo/recipes"
+BUILTIN_SOURCE = "built-in starter"
 
 _RECIPE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _SENSITIVE_PROJECT_FIELDS = frozenset({"post", "max_comments", "tool", "model", "extra_repos"})
@@ -212,7 +214,7 @@ def load_recipe(
         text = shipped[reference]
         return LoadedRecipe(
             name=reference,
-            source="built-in starter",
+            source=BUILTIN_SOURCE,
             path=None,
             text=text,
             recipe=parse_recipe(text, name=reference),
@@ -441,6 +443,27 @@ def resolve_run_config(
         raise ConfigError(str(exc)) from exc
 
     recipe = loaded.recipe
+    recipe_source = loaded.source
+    if loaded.source == BUILTIN_SOURCE:
+        try:
+            saved_defaults = starter_defaults.read(user_home or magoo_home())
+            if loaded.name in saved_defaults:
+                defaults = starter_defaults.StarterDefaults.model_validate(
+                    saved_defaults[loaded.name]
+                )
+                recipe = starter_defaults.apply(recipe, defaults)
+                allowed = set(defaults.providers)
+                for limit in (user_cfg.get("providers"), project_cfg.get("providers")):
+                    if limit is not None:
+                        allowed.intersection_update(
+                            str(company).strip().lower() for company in limit
+                        )
+                recipe = recipe.model_copy(update={"providers": tuple(sorted(allowed))})
+                # A saved null effort deliberately uses the selected model's default.
+                user_cfg = {**user_cfg, "effort": None}
+                recipe_source += " with personal defaults"
+        except (RuntimeError, ValueError) as exc:
+            raise ConfigError(f"Cannot load review defaults for `{loaded.name}`: {exc}") from exc
 
     # A project-selected recipe cannot opt in to the reviewer's MCP servers.
     if project_selected or loaded.source.startswith("trusted repo"):
@@ -541,15 +564,15 @@ def resolve_run_config(
         trusted_source=tree.source.description if tree else "no repository tree",
         project_config=project_config_name,
         selected_recipe=loaded.name,
-        recipe_source=loaded.source,
-        settings={"recipe": loaded.source},
+        recipe_source=recipe_source,
+        settings={"recipe": recipe_source},
         context_sources=context_sources,
     )
     try:
         return ResolvedRunConfig(
             recipe=recipe,
             recipe_name=loaded.name,
-            recipe_source=loaded.source,
+            recipe_source=recipe_source,
             instruction=list(explicit.get("instruction") or []),
             weight=weight,
             scoped_lenses=scoped_lenses,

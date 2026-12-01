@@ -7,12 +7,28 @@ for the exact plan for a target.
 
 ## Built-in recipes
 
+Run `magoo setup --review-defaults` to propose recipe assignments from your
+installed AI CLIs. Setup uses model lists from Cursor and OpenCode when they
+are available and offers catalog suggestions or the tool's default model
+otherwise. It checks the local CLI and reasoning effort without running a
+model turn, then shows which providers each recipe would use. Save the
+proposal or edit the tool, model, and effort for any seat. Plain `magoo setup`
+offers this on the first interactive run. `magoo setup --skills-only` installs
+skills by itself.
+
+Choices live in `~/.magoo/starter-defaults.json` or the directory set by
+`MAGOO_HOME`. The saved choices apply to bundled recipes and keep their lens
+assignments and reporting policies. Personal and project recipe files use
+their own settings. The configured provider allowlist honors any narrower
+personal or project policy. Use `magoo check` to verify the resolved providers
+and read-only requirements for a specific review.
+
 | Recipe | Review strategy | Reporting policy |
 | --- | --- | --- |
 | `quick` | One all-lens reviewer and medium-effort model turns | P1 and above, confidence 80, up to 5 findings, concise |
 | `standard` (default) | One all-lens reviewer and high-effort model turns | P2 and above, confidence 70, standard |
-| `deep` | Blind baseline and correctness specialist on Codex GPT‑6.2 Sol, three other specialists on Claude and Antigravity CLI, strict draft challenge | P2 and above, confidence 70, standard |
-| `paranoid` | Codex GPT‑6.2 Astra for baseline and correctness, more effort on security and challenge, strict draft challenge | P3 and above, confidence 50, detailed |
+| `deep` | Blind baseline, four parallel lens specialists, strict draft challenge | P2 and above, confidence 70, standard |
+| `paranoid` | Blind baseline, four parallel lens specialists, more effort for security and challenge when supported, strict draft challenge | P3 and above, confidence 50, detailed |
 | `ci` | One all-lens reviewer, high effort, strict draft challenge | P1 and above, confidence 85, up to 8 findings, concise |
 
 Every new review plan runs Phases 0–9, including model turns with empty

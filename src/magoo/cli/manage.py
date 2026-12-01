@@ -456,12 +456,23 @@ def cmd_setup(
         ),
     ] = False,
     force: Annotated[bool, typer.Option("--force", help="Overwrite existing SKILL.md.")] = False,
+    review_defaults: Annotated[
+        bool | None,
+        typer.Option(
+            "--review-defaults/--skills-only",
+            help="Configure built-in recipe defaults only, or install skills only.",
+        ),
+    ] = None,
     repo: Annotated[
         Path,
         typer.Option("--repo-path", "-C", help="Project where setup writes skills."),
     ] = Path("."),
 ) -> None:
-    """Install the Magoo review and recipe-builder skills into this project or user home."""
+    """Install Magoo skills and configure the built-in review recipes."""
+    if review_defaults is True:
+        _configure_review_defaults()
+        return
+
     roots_map = _GLOBAL_SKILL_ROOTS if global_install else _PROJECT_SKILL_ROOTS
     base = Path.home() if global_install else _repo_root(repo)
     choice = tool.strip().lower()
@@ -496,3 +507,30 @@ def cmd_setup(
         console.success(f"Installed skill: {path}")
     for path in skipped:
         console.info(f"Already exists (pass --force to update): {path}")
+
+    if review_defaults is None and choice == "all":
+        from crossby.ui import prompts
+
+        from magoo.recipes import loader, starter_defaults
+
+        if prompts.is_tty() and not starter_defaults.path(loader.magoo_home()).is_file():
+            _configure_review_defaults()
+
+
+def _configure_review_defaults() -> None:
+    from crossby.ui import prompts
+
+    from magoo.cli.setup_defaults import configure
+
+    if not prompts.is_tty():
+        console.error("Run magoo setup --review-defaults in an interactive terminal.")
+        raise typer.Exit(1)
+    try:
+        written = configure()
+    except typer.Exit:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        console.error(str(exc))
+        raise typer.Exit(1) from exc
+    if written is not None:
+        console.success(f"Saved review defaults: {written}")

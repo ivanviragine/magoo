@@ -1,0 +1,304 @@
+"""Interactive setup for the execution settings of the built-in review recipes."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from crossby import api
+from crossby.api import AIToolID, EffortLevel
+from crossby.ui import prompts
+
+from magoo import store
+from magoo.engine import catalog, routes
+from magoo.engine.plan import review_restrictions
+from magoo.recipes import loader, starter_defaults
+from magoo.recipes.models import Recipe, Seat
+from magoo.recipes.starter_defaults import BackendChoice, StarterDefaults
+from magoo.ui.console import console
+
+_MODEL_LISTS = {
+    "cursor": (("agent", "--list-models"), re.compile(r"^([\w.-]+)\s+-\s+", re.M)),
+    "opencode": (("opencode", "models", "--pure"), re.compile(r"^([\w.-]+/[\w./:-]+)$", re.M)),
+}
+_USE_TOOL_MODEL = {"claude", "codex", "antigravity-cli", "antigravity"}
+_EFFORT_LEVELS = tuple(EffortLevel)
+
+
+def _available_tools(scratch: Path) -> list[dict[str, Any]]:
+    available = []
+    for tool in catalog.installed_tools():
+        ids = [model["id"] for model in tool["models"]]
+        discovered = False
+        if tool["id"] in _MODEL_LISTS:
+            command, pattern = _MODEL_LISTS[tool["id"]]
+            try:
+                result = subprocess.run(
+                    command,
+                    cwd=scratch,
+                    env={**os.environ, "NO_COLOR": "1"},
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=8,
+                    check=False,
+                )
+                live = pattern.findall(result.stdout) if result.returncode == 0 else []
+                if live:
+                    ids = live
+                    discovered = True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        available.append({**tool, "model_ids": list(dict.fromkeys(ids)), "discovered": discovered})
+    return available
+
+
+class _Setup:
+    def __init__(self, scratch: Path, user: dict[str, Any], tools: list[dict[str, Any]]) -> None:
+        self.scratch = scratch
+        self.user = user
+        self.tools = {tool["id"]: tool for tool in tools}
+        limit = user.get("providers")
+        self.allowed = (
+            {str(company).strip().lower() for company in limit} if limit is not None else None
+        )
+        self.checked: dict[tuple[BackendChoice, bool], tuple[routes.Route | None, str]] = {}
+
+    def check(self, choice: BackendChoice, baseline: bool) -> tuple[routes.Route | None, str]:
+        key = (choice, baseline and choice.tool is AIToolID.CLAUDE)
+        if key not in self.checked:
+            self.checked[key] = self._probe(*key)
+        return self.checked[key]
+
+    def _probe(self, choice: BackendChoice, baseline: bool) -> tuple[routes.Route | None, str]:
+        if choice.tool.value not in self.tools:
+            return None, f"{choice.tool.value} is not installed."
+        try:
+            route = routes.route(choice.tool, choice.model, project=None)
+            if self.allowed is not None and set(route.companies) - self.allowed:
+                return None, "The provider route is outside your personal allowlist."
+            report = api.preflight(
+                api.AskRequest(
+                    backend=api.CliBackend(
+                        tool=choice.tool, model=choice.model, effort=choice.effort
+                    ),
+                    prompt="preflight",
+                    workspace=api.ProjectWorkspace(path=self.scratch),
+                    require_blocked=review_restrictions(choice.tool, baseline=baseline),
+                    timeout_seconds=30,
+                )
+            )
+        except (api.AskError, routes.RouteError, ValueError) as exc:
+            return None, str(exc)
+        if report.unmet:
+            names = ", ".join(item.channel.value for item in report.unmet)
+            return None, f"{choice.tool.value} cannot enforce required restrictions: {names}."
+        return route, ""
+
+    def efforts(self, tool: AIToolID, model: str | None, baseline: bool) -> list[EffortLevel]:
+        if not catalog.model_supports_effort(tool.value, model):
+            return []
+        supported = self.tools[tool.value]["efforts"]
+        return [
+            effort
+            for effort in _EFFORT_LEVELS
+            if effort.value in supported
+            and self.check(BackendChoice(tool=tool, model=model, effort=effort), baseline)[0]
+        ]
+
+    def recommend(self, name: str, recipe: Recipe) -> dict[str, BackendChoice | None]:
+        proposed: dict[str, BackendChoice | None] = {}
+        families: set[str] = set()
+        for seat_id, original in starter_defaults.seats_for(recipe).items():
+            preferred_tool = original.tool or self.user.get("tool")
+            preferred_model = original.model or self.user.get("model")
+            ordered = sorted(self.tools, key=lambda tool: tool != preferred_tool)
+            fallback = None
+            for tool in ordered:
+                candidate = self._recommend_tool(
+                    original,
+                    tool,
+                    preferred_model if tool == preferred_tool else None,
+                    baseline=seat_id == "baseline",
+                )
+                if candidate is None:
+                    continue
+                route, _ = self.check(candidate, seat_id == "baseline")
+                assert route is not None
+                if (
+                    tool == preferred_tool
+                    or name not in {"deep", "paranoid"}
+                    or len(families) >= 3
+                    or route.family not in families
+                ):
+                    fallback = candidate
+                    families.add(route.family)
+                    break
+                if fallback is None:
+                    fallback = candidate
+            proposed[seat_id] = fallback
+        return proposed
+
+    def _recommend_tool(
+        self, original: Seat, tool: str, preferred_model: str | None, *, baseline: bool
+    ) -> BackendChoice | None:
+        info = self.tools[tool]
+        model_ids = info["model_ids"]
+        candidates: list[str | None] = []
+        user_model = self.user.get("model") if self.user.get("tool") == tool else None
+        if isinstance(user_model, str) and (not info["discovered"] or user_model in model_ids):
+            candidates.append(user_model)
+        if preferred_model in model_ids and (info["discovered"] or tool not in _USE_TOOL_MODEL):
+            candidates.append(preferred_model)
+        if tool in _USE_TOOL_MODEL or not info["takes_model"]:
+            candidates.append(None)
+        else:
+            if tool == "cursor" and "composer-2.5" in model_ids:
+                candidates.append("composer-2.5")
+            known = [model for model in model_ids if routes.family_of(model)]
+            candidates.extend(known[:3])
+        for model in dict.fromkeys(candidates):
+            allowed_efforts: list[EffortLevel | None] = []
+            desired = original.effort or self.user.get("effort")
+            if desired in info["efforts"] and catalog.model_supports_effort(tool, model):
+                allowed_efforts.append(EffortLevel(desired))
+            allowed_efforts.append(None)
+            for effort in allowed_efforts:
+                candidate = BackendChoice(tool=AIToolID(tool), model=model, effort=effort)
+                if self.check(candidate, baseline)[0] is not None:
+                    return candidate
+        return None
+
+    def edit(self, name: str, seat: str, current: BackendChoice | None) -> BackendChoice | None:
+        baseline = seat == "baseline"
+        tools = list(self.tools)
+        selected = current.tool.value if current else ""
+        label = f"{name} / {seat}"
+        index = prompts.select(
+            f"AI tool for {label}",
+            [self.tools[tool]["name"] for tool in tools],
+            default=tools.index(selected) if selected in tools else 0,
+        )
+        tool = AIToolID(tools[index])
+        info = self.tools[tool.value]
+        model = None
+        if info["takes_model"]:
+            ids = info["model_ids"]
+            existing_id = current.model if current and current.tool == tool else None
+            model_options = ["Tool default model", *ids, "Enter a model ID"]
+            index = prompts.select(
+                f"Model for {label}",
+                model_options,
+                default=model_options.index(existing_id) if existing_id in model_options else 0,
+            )
+            if index == len(model_options) - 1:
+                model = prompts.input_prompt("Model ID", default=existing_id or "").strip() or None
+            elif index:
+                model = model_options[index]
+        effort = None
+        available = self.efforts(tool, model, baseline)
+        if available:
+            existing_effort = (
+                current.effort
+                if current and current.tool == tool and current.model == model
+                else None
+            )
+            efforts = [None, *available]
+            index = prompts.select(
+                f"Effort for {label}",
+                ["Model default effort", *[level.value for level in available]],
+                default=efforts.index(existing_effort) if existing_effort in efforts else 0,
+            )
+            effort = efforts[index]
+        choice = BackendChoice(tool=tool, model=model, effort=effort)
+        route, error = self.check(choice, baseline)
+        if route is None:
+            console.warn(error)
+            return current
+        return choice
+
+    def preview(
+        self, recipes: dict[str, dict[str, BackendChoice | None]]
+    ) -> dict[str, StarterDefaults]:
+        approved = {}
+        console.rule("Built-in review defaults")
+        for name, choices in recipes.items():
+            companies: set[str] = set()
+            seats: dict[str, BackendChoice] = {}
+            labels: dict[str, list[str]] = {}
+            for seat, choice in choices.items():
+                if choice is None:
+                    console.warn(f"{name} / {seat} needs a compatible AI tool.")
+                    continue
+                route, error = self.check(choice, seat == "baseline")
+                if route is None:
+                    console.warn(f"{name} / {seat} · {choice.label()} · {error}")
+                    continue
+                companies.update(route.companies)
+                seats[seat] = choice
+                labels.setdefault(choice.label(), []).append(seat)
+            provider_names = ", ".join(routes.display(c) for c in sorted(companies))
+            console.info(f"{name} · providers {provider_names or 'unresolved'}")
+            for label, group in labels.items():
+                console.detail(f"{', '.join(group)} · {label}")
+            if len(choices) == len(seats):
+                approved[name] = StarterDefaults(seats=seats, providers=tuple(sorted(companies)))
+        return approved
+
+
+def configure() -> Path | None:
+    home = loader.magoo_home()
+    saved = starter_defaults.read(home)
+    user = loader.load_user_config(user_home=home)
+    with TemporaryDirectory(prefix="magoo-setup-") as scratch_name:
+        scratch = Path(scratch_name)
+        tools = _available_tools(scratch)
+        if not tools:
+            console.warn("Install a supported AI CLI, then run magoo setup --review-defaults.")
+            return None
+        console.info("Installed AI tools · " + ", ".join(tool["name"] for tool in tools))
+        console.detail(
+            "Tools without a live model list show catalog suggestions or the tool default."
+        )
+        setup = _Setup(scratch, user, tools)
+        starters = loader.starters()
+        recommended = {
+            name: setup.recommend(name, loader.parse_recipe(starters[name], name=name))
+            for name in loader.starter_names()
+        }
+        selected = {name: seats.copy() for name, seats in recommended.items()}
+        for name, value in saved.items():
+            if name in selected:
+                known = StarterDefaults.model_validate(value)
+                selected[name].update(
+                    {sid: known.seats[sid] for sid in selected[name] if sid in known.seats}
+                )
+        while True:
+            verified = setup.preview(selected)
+            actions = ["Edit a recipe seat", "Use detected recommendations", "Skip saving"]
+            can_save = len(verified) == len(selected)
+            if can_save:
+                actions.insert(0, "Save review defaults")
+            action = actions[prompts.select("Configure built-in review recipes", actions)]
+            if action == "Save review defaults":
+                output = starter_defaults.path(home)
+                store.write_json(
+                    output,
+                    {name: value.model_dump(mode="json") for name, value in verified.items()},
+                )
+                return output
+            if action == "Skip saving":
+                return None
+            if action == "Use detected recommendations":
+                selected = {name: seats.copy() for name, seats in recommended.items()}
+                continue
+            recipes = list(selected)
+            name = recipes[prompts.select("Recipe to edit", recipes)]
+            seats = list(selected[name])
+            seat = seats[prompts.select("Seat to edit", seats)]
+            selected[name][seat] = setup.edit(name, seat, selected[name][seat])

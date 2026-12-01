@@ -1,0 +1,149 @@
+"""Exercise discovery, editing, and review preflight with saved starter choices."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from crossby import api
+from crossby.ui import prompts
+from tests.conftest import git
+from typer.testing import CliRunner
+
+from magoo.cli import setup_defaults
+from magoo.cli.main import app
+from magoo.engine import catalog, plan
+from magoo.recipes import loader, starter_defaults
+from magoo.targets import branch, local
+
+
+@pytest.fixture
+def cursor_only(monkeypatch: pytest.MonkeyPatch) -> list[api.AskRequest]:
+    monkeypatch.setattr(
+        catalog,
+        "installed_tools",
+        lambda: [
+            {
+                "id": "cursor",
+                "name": "Cursor",
+                "takes_model": True,
+                "efforts": ["medium", "high"],
+                "models": [{"id": "claude-opus-5.5"}],
+            }
+        ],
+    )
+
+    def models(
+        command: tuple[str, ...], *, cwd: Path, **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert command == ("agent", "--list-models")
+        assert cwd.is_dir() and not any(cwd.iterdir())
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="Available models\n\ncomposer-2.5 - Composer 2.5\ncomposer-2.5-fast - Fast\n",
+        )
+
+    # Avoid patching the subprocess module shared by the Git fixtures.
+    monkeypatch.setattr(
+        setup_defaults,
+        "subprocess",
+        SimpleNamespace(
+            run=models, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired
+        ),
+    )
+    monkeypatch.setattr(prompts, "is_tty", lambda: True)
+    requests: list[api.AskRequest] = []
+
+    def preflight(request: api.AskRequest) -> api.PreflightReport:
+        assert request.backend.tool is api.AIToolID.CURSOR
+        assert request.backend.model in {"composer-2.5", "composer-2.5-fast"}
+        assert request.backend.effort is None
+        assert request.prompt == "preflight"
+        assert request.require_blocked == plan.READ_ONLY
+        requests.append(request)
+        return api.PreflightReport(
+            provenance=api.CliProvenance(tool=request.backend.tool), restrictions=(), unmet=()
+        )
+
+    monkeypatch.setattr(api, "preflight", preflight)
+    return requests
+
+
+def test_setup_saves_all_built_in_recipes_from_detected_models(
+    repo_with_branch: Path,
+    magoo_home: Path,
+    cursor_only: list[api.AskRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(prompts, "select", lambda _title, _options: 0)
+    result = CliRunner().invoke(app, ["setup", "-C", str(repo_with_branch)])
+    assert result.exit_code == 0, result.output
+    assert "Saved review defaults" in result.output
+    assert "providers Cursor" in result.output
+    assert (repo_with_branch / ".cursor" / "skills" / "magoo" / "SKILL.md").is_file()
+    assert list(starter_defaults.read(magoo_home)) == loader.starter_names()
+
+    target = branch.resolve(repo_with_branch, "feature")
+    config = loader.resolve_run_config(
+        repo_root=repo_with_branch, trusted_source=target.trusted_source, recipe_ref="deep"
+    )
+    built, _ = plan.build_plan(repo_root=repo_with_branch, target=target, config=config)
+    assert built.recipe_source == "built-in starter with personal defaults"
+    assert not built.refusals
+    assert built.companies == ["cursor"]
+    assert all(seat.model == "composer-2.5" and seat.effort is None for seat in built.seats)
+    assert len(config.recipe.reviewers) == 4
+    assert config.recipe.challenger.rigor == "strict"
+    assert cursor_only
+
+
+def test_reconfigure_edits_one_seat_and_preserves_existing_project_policy(
+    repo: Path,
+    magoo_home: Path,
+    cursor_only: list[api.AskRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def select(title: str, options: list[str], default: int = 0) -> int:
+        if title == "Configure built-in review recipes" and not changed:
+            return options.index("Edit a recipe seat")
+        if title == "Recipe to edit":
+            return options.index("paranoid")
+        if title == "Seat to edit":
+            return options.index("final-challenge")
+        if title == "Model for paranoid / final-challenge":
+            changed.append(title)
+            return options.index("composer-2.5-fast")
+        return default
+
+    runner = CliRunner()
+    monkeypatch.setattr(prompts, "select", lambda _title, _options: 0)
+    first = runner.invoke(app, ["setup", "--review-defaults"])
+    assert first.exit_code == 0, first.output
+    previous = starter_defaults.read(magoo_home)
+    changed: list[str] = []
+    monkeypatch.setattr(prompts, "select", select)
+    second = runner.invoke(app, ["setup", "--review-defaults"])
+    assert second.exit_code == 0, second.output
+    current = starter_defaults.read(magoo_home)
+    previous["paranoid"]["seats"]["final-challenge"]["model"] = "composer-2.5-fast"
+    assert current == previous
+    assert cursor_only[-1].backend.model == "composer-2.5-fast"
+
+    (repo / ".magoo.yml").write_text("providers: [openai]\n", encoding="utf-8")
+    git("add", ".magoo.yml", cwd=repo)
+    git("commit", "-qm", "Restrict providers", cwd=repo)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    target = local.resolve(repo)
+    configuration = loader.resolve_run_config(repo_root=repo, recipe_ref="paranoid")
+    built, _ = plan.build_plan(repo_root=repo, target=target, config=configuration)
+    assert configuration.recipe.providers == ()
+    assert built.final_challenge_seat().model == "composer-2.5-fast"
+    assert any("does not allow" in refusal for refusal in built.refusals)
+
+    explicit = repo / "paranoid.yml"
+    explicit.write_text("challenger: {tool: claude, effort: high}\n", encoding="utf-8")
+    custom = loader.resolve_run_config(repo_root=repo, recipe_ref=str(explicit))
+    assert custom.recipe.challenger.tool == "claude"
