@@ -30,7 +30,7 @@ _GLOBAL_SKILL_ROOTS: dict[str, Path] = {
     "codex": Path(".agents/skills"),
     "antigravity": Path(".gemini/antigravity-cli/skills"),
     "cursor": Path(".cursor/skills"),
-    "copilot": Path(".github/skills"),
+    "copilot": Path(".copilot/skills"),
 }
 
 _BUNDLED_SKILLS: tuple[tuple[str, str], ...] = (
@@ -456,7 +456,10 @@ def cmd_setup(
         ),
     ] = False,
     force: Annotated[bool, typer.Option("--force", help="Overwrite existing SKILL.md.")] = False,
-    repo: opt.RepoOpt = Path("."),
+    repo: Annotated[
+        Path,
+        typer.Option("--repo-path", "-C", help="Project where setup writes skills."),
+    ] = Path("."),
 ) -> None:
     """Install the Magoo review and recipe-builder skills into this project or user home."""
     roots_map = _GLOBAL_SKILL_ROOTS if global_install else _PROJECT_SKILL_ROOTS

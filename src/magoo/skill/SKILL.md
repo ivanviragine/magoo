@@ -16,6 +16,9 @@ verifies completed turns, the baseline seal, lens coverage, and candidate
 accounting through Phase 9. The final challenge checks the proposed report,
 including baseline promotions, and can suppress findings or block the report.
 The live working tree, index, branch, and stash stay in place.
+If the host cannot find `magoo`, tell the user to install it with
+`uv tool install magoo-pr`, put the executable on the host's PATH, and reload
+the session.
 
 ## Recipes (Profiles)
 
@@ -54,13 +57,15 @@ with `-r` to select a local project draft.
    Run `magoo check <target> ... [-r <recipe>]` and show the user the full plan:
    seats, tools/models/efforts, companies on route, max sessions, and `plan_id`.
    If the plan is refused, explain why and stop or adjust the recipe/flags.
+   Stop here if the user asked only for a preview.
 
 3. **Wait for user approval, then run Magoo.**
    Once the user approves, run the exact command `check` printed (adding `--json` if you
    want structured output):
    `magoo <target> ... -r <recipe> --plan <plan_id> --json`
    Magoo runs the full review sequence through the final challenge. `--json`
-   suppresses GitHub delivery.
+   skips comment delivery. If the user wants local PR drafts, include
+   `--post draft` in the preview and run, and omit `--json` from the run.
 
 4. **Present the verified results.**
    - Show receipt status (`overall_passed`, `firewall_status`, and warnings such as

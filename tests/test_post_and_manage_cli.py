@@ -359,6 +359,12 @@ def test_tools_report_open_setup_global_and_interactive_recipe_wizard(
         fake_home / ".gemini" / "antigravity-cli" / "skills" / "magoo-recipe" / "SKILL.md"
     ).is_file()
 
+    copilot_setup = runner.invoke(app, ["setup", "--global", "--tool", "copilot"])
+    assert copilot_setup.exit_code == 0, copilot_setup.output
+    for name in ("magoo", "magoo-recipe"):
+        assert (fake_home / ".copilot" / "skills" / name / "SKILL.md").is_file()
+    assert not (fake_home / ".github").exists()
+
     # Interactive recipe builder (`magoo recipe new --interactive --user`).
     monkeypatch.setattr(crossby_prompts, "is_tty", lambda: True)
     inputs = iter(["My custom recipe", "security", "", "75", "0"])
