@@ -329,7 +329,7 @@ def test_tools_report_open_setup_global_and_interactive_recipe_wizard(
             "id": "codex",
             "name": "OpenAI Codex",
             "installed": True,
-            "models": [{"id": "gpt-6.2", "tier": "high", "family": "openai"}],
+            "models": [{"id": "gpt-6.2-sol", "tier": "high", "family": "openai"}],
             "takes_model": True,
             "efforts": ["medium", "high", "xhigh"],
         },
@@ -366,7 +366,7 @@ def test_tools_report_open_setup_global_and_interactive_recipe_wizard(
     selects = iter(
         [
             2,  # baseline tool -> codex
-            1,  # baseline model -> gpt-6.2
+            1,  # baseline model -> gpt-6.2-sol
             3,  # baseline effort -> xhigh
             1,  # reviewer #1 lens mode -> specific lenses
             1,  # reviewer #1 tool -> claude
@@ -377,7 +377,7 @@ def test_tools_report_open_setup_global_and_interactive_recipe_wizard(
             3,  # challenger effort -> high
             1,  # challenger rigor -> strict
             2,  # final challenge tool -> codex
-            1,  # final challenge model -> gpt-6.2
+            1,  # final challenge model -> gpt-6.2-sol
             2,  # final challenge effort -> high
             2,  # reporting min_priority -> P2
             1,  # reporting verbosity -> standard

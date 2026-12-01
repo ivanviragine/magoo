@@ -42,12 +42,12 @@ privacy boundaries.
    providers: [openai, anthropic]          # optional allowlist; omit to allow any
    baseline:                               # independent blind pass
      tool: codex
-     model: gpt-6.2
+     model: gpt-6.2-sol
      effort: xhigh
    reviewers:                              # 1+ parallel seats; every `id` must be unique
      - id: correctness
        tool: codex
-       model: gpt-6.2
+       model: gpt-6.2-sol
        effort: xhigh
        lenses: [correctness, error-handling, concurrency]
      - id: security
@@ -72,7 +72,7 @@ privacy boundaries.
      effort: high
    final_challenge:                        # optional; inherits from draft challenger
      tool: codex
-     model: gpt-6.2
+     model: gpt-6.2-sol
      effort: high
    turn_timeout: 20m                       # seconds or e.g. 10m, 15m, 1200s
    reporting:
