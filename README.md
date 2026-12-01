@@ -27,6 +27,12 @@ the reviewers and which providers receive the code, runs the approved plan,
 and reports the findings in your session. Ask it to recheck your fixes or
 preview comments before posting to GitHub.
 
+Preview the plan to see which providers receive the diff and what repository
+access each reviewer gets. Use a provider allowlist when the code may go only
+to particular companies. Review reports and drafts are stored locally and
+can include code excerpts. See [Trust and isolation](https://github.com/ivanviragine/magoo-pr/blob/main/docs/trust-and-isolation.md)
+before reviewing sensitive code.
+
 Use `$magoo` in Codex, `/magoo` in Claude Code or Antigravity CLI, or name the
 skill in your prompt. `magoo-recipe` helps you customize reviewer roles, models,
 and provider limits. To install for one host, use `magoo setup --tool codex`
@@ -69,7 +75,7 @@ to use in your editor or coding agent.
 
 When you’re ready to share findings, run `magoo post last --walk` to keep, edit,
 or skip each draft comment and approve the final GitHub review.
-[GitHub comment delivery](docs/comment-delivery.md)
+[GitHub comment delivery](https://github.com/ivanviragine/magoo-pr/blob/main/docs/comment-delivery.md)
 
 Use `magoo pr 123 --post draft` if the PR is in the current repository. Pass
 `-C path/to/repo` to point Magoo at a checkout from another directory.
@@ -103,22 +109,22 @@ A fresh challenger tries to refute draft findings, then a second challenge
 checks the proposed final report. Magoo reports findings only after receipts
 verify that the required stages completed and every candidate was accounted for.
 Findings include the location, trigger, impact, and suggested action.
-[Trust, isolation, and known limits](docs/trust-and-isolation.md)
+[Trust, isolation, and known limits](https://github.com/ivanviragine/magoo-pr/blob/main/docs/trust-and-isolation.md)
 
 ## More ways to use Magoo
 
 - **Tune a review.** Use `-r quick` for medium-effort turns and concise findings,
   or set `--tool`, `--model`, and `--effort` on the command line.
-  [Configuration and recipes](docs/configuration.md)
+  [Configuration and recipes](https://github.com/ivanviragine/magoo-pr/blob/main/docs/configuration.md)
 - **Review changes before opening a PR.** Run `magoo local` for uncommitted
   changes, `magoo branch <ref>` for a branch, or `magoo stash 'stash@{0}'` for a stash.
 - **Follow up on a revision.** Pass `--prior last` to carry findings forward
   and check which fixes are supported by the new code.
-  [Artifacts and exit codes](docs/artifacts-and-exit-codes.md)
+  [Artifacts and exit codes](https://github.com/ivanviragine/magoo-pr/blob/main/docs/artifacts-and-exit-codes.md)
 
 ## Contributing
 
 Run the tests, Ruff, mypy, and package checks before opening a PR.
-[Contribution guide](CONTRIBUTING.md)
+[Contribution guide](https://github.com/ivanviragine/magoo-pr/blob/main/CONTRIBUTING.md)
 
 Magoo is MIT licensed.
