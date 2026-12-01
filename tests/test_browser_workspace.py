@@ -206,6 +206,7 @@ def test_browser_recipe_review_and_exact_post_workflow(
     assert "<details id='findings' class='report-section' open>" in report
     assert "<details id='review-evidence' class='report-section'>" in report
     assert "<details id='draft-comments' class='report-section'>" in report
+    assert "<summary>Markdown source</summary>" in report
     assert "data-post-finding='F1'" in report
     assert embedded_headers["X-Frame-Options"] == "SAMEORIGIN"
     assert (
@@ -228,11 +229,19 @@ def test_browser_recipe_review_and_exact_post_workflow(
         "[Unsafe](javascript:alert(1)) [Relative](/workspace.js) "
         "[Docs](https://example.com/guide)"
     )
-    selection = {"run": job["run"], "bodies": {"F1": edit}}
+    main_comment = "**Thanks for the update.** I found one issue to address."
+    selection = {"run": job["run"], "bodies": {"F1": edit}, "review_body": main_comment}
+    status, draft_preview = _request(server, "/api/render-markdown", {"source": edit})
+    assert status == 200, draft_preview
+    assert "Please <strong>guard</strong> division by zero." in draft_preview["html"]
+    assert "<img" not in draft_preview["html"]
+
     status, preview = _request(server, "/api/preview-post", selection)
     assert status == 200, preview
+    assert main_comment in preview["markdown"]
     assert edit in preview["markdown"]
     rendered = preview["html"]
+    assert "<strong>Thanks for the update.</strong>" in rendered
     assert "Please <strong>guard</strong> division by zero." in rendered
     assert '<pre><code class="language-suggestion">    return 0\n</code></pre>' in rendered
     assert '<th class="align-right">Return</th>' in rendered
@@ -277,6 +286,7 @@ def test_browser_recipe_review_and_exact_post_workflow(
 
     assert posted[0]["event"] == "COMMENT"
     assert posted[0]["commit_id"] == head
+    assert posted[0]["body"] == main_comment
     assert posted[0]["comments"] == [{"path": "app.py", "line": 6, "side": "RIGHT", "body": edit}]
     assert (
         _request(server, "/api/post", {"run": job["run"], "approval": preview["approval"]})[0]
@@ -321,6 +331,7 @@ def test_browser_offers_inline_drafts_for_findings_beyond_the_saved_cap(
     assert "#### `util.py:2` (RIGHT)" in preview["markdown"]
     assert "    return None" in preview["markdown"]
     assert "#### `app.py:6`" not in preview["markdown"]
+    assert "See the inline review comments." in preview["markdown"]
     assert not posted
     assert _request(server, "/api/post", {"run": run_id, "approval": preview["approval"]})[1][
         "posted"
@@ -338,6 +349,7 @@ def test_browser_offers_inline_drafts_for_findings_beyond_the_saved_cap(
         "posted"
     ]
     assert len(posted) == 2
+    assert [review["body"] for review in posted] == ["See the inline review comments."] * 2
 
 
 def test_review_tabs_run_concurrently_with_separate_cancellation_and_previews(

@@ -25,6 +25,11 @@ If you copied an earlier `deep` or `paranoid` starter with `model: gpt-6.2`,
 update the baseline and correctness reviewer to `gpt-6.2-sol` or
 `gpt-6.2-astra` in your copy. `magoo tools` lists the exact model IDs.
 
+Use `--tool cursor --model composer-2.5` for Cursor Composer 2.5 or
+`--tool cursor --model composer-2.5-fast` for its fast variant. Both use
+Cursor as their provider and run with model-default effort when selected
+over a recipe's model. Omit `--effort` and any per-seat effort for Composer.
+
 ## Per-run CLI options
 
 The same review options work on `pr`, `branch`, `local`, and `stash` and on their

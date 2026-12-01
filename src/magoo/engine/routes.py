@@ -18,6 +18,8 @@ from urllib.parse import urlparse
 
 from crossby.api import AIToolID
 
+from magoo.engine.catalog import CURSOR_COMPOSER_MODELS
+
 
 class RouteError(RuntimeError):
     """The companies on a seat's route cannot be determined."""
@@ -89,6 +91,8 @@ def family_of(model: str | None) -> str | None:
     if not model:
         return None
     name = model.strip().lower().rsplit("/", 1)[-1]
+    if name in CURSOR_COMPOSER_MODELS:
+        return "cursor"
     for pattern, family in _FAMILIES:
         if pattern.search(name):
             return family

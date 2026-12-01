@@ -411,6 +411,7 @@ def _draft_section(
         parts.append(
             f"<details><summary><code>{_esc(finding.id)}</code> {_esc(finding.title)}"
             f"</summary><p>{_esc(placement)}</p>{render_markdown(item.body)}"
+            f"<details><summary>Markdown source</summary><pre>{_esc(item.body)}</pre></details>"
             f"<div class='item-actions'>{_copy('Copy draft', item.body, finding.id)}"
             f"{command}</div></details>"
         )

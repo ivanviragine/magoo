@@ -489,10 +489,15 @@ def build_review_payload(
     judgement magoo is not entitled to make on the user's behalf, and a bot that
     can block a merge is a bot people disable.
     """
-    body = summary.strip()
+    body = summary if summary.strip() else ""
     if unanchored:
-        body += f"\n\n---\n\n{_BODY_NOTES_HEADING}\n\n"
+        if body:
+            body += "\n\n---\n\n"
+        body += f"{_BODY_NOTES_HEADING}\n\n"
         body += "\n\n".join(f"{_body_note_marker(note)}\n- {note}" for note in unanchored)
+    elif not body and kept:
+        # GitHub requires a body for a COMMENT review.
+        body = "See the inline review comments."
     return {
         "event": "COMMENT",
         "commit_id": commit_id,

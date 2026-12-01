@@ -84,7 +84,7 @@ def _pick_seat(
             seat["model"] = custom
 
     efforts = list(chosen.get("efforts") or [])
-    if efforts:
+    if efforts and catalog.model_supports_effort(seat["tool"], seat.get("model")):
         e_items = ["Default effort", *efforts]
         default_e = e_items.index("high") if "high" in e_items else 0
         e_idx = prompts.select(f"{stage_label}: reasoning effort", e_items, default=default_e)

@@ -14,6 +14,7 @@ import structlog
 import yaml
 from pydantic import ValidationError
 
+from magoo.engine.catalog import model_supports_effort
 from magoo.git import repo as git
 from magoo.git.trusted import TrustedTree, TrustedTreeError, normalize_tree_path
 from magoo.method.lenses import normalize_lens
@@ -676,7 +677,12 @@ def _apply_seat_overrides(
             model = user_model
         else:
             model = None
-        effort = seat_effort or global_effort or seat.effort or user_effort
+        effort = seat_effort or global_effort
+        if not effort:
+            if model_supports_effort(tool, model):
+                effort = seat.effort or user_effort
+            elif seat.model == model and seat.tool in {None, tool}:
+                effort = seat.effort
         return {"tool": tool, "model": model, "effort": effort}
 
     if explicit.get("no_baseline"):
@@ -700,8 +706,12 @@ def _apply_seat_overrides(
                 suffix += 1
             used_ids.add(unique_id)
             updates: dict[str, Any] = {"id": unique_id}
-            if parsed.effort is None and (global_effort or user_effort):
-                updates["effort"] = global_effort or user_effort
+            if parsed.effort is None:
+                inherited = (
+                    user_effort if model_supports_effort(parsed.tool, parsed.model) else None
+                )
+                if global_effort or inherited:
+                    updates["effort"] = global_effort or inherited
             parsed_seats.append(parsed.model_copy(update=updates))
 
         for reviewer in parsed_seats:
@@ -813,6 +823,12 @@ def _apply_seat_overrides(
     final_effort = (
         global_effort or final_spec.effort if "effort" in final_fields else new_challenger.effort
     )
+    if not global_effort and not model_supports_effort(final_tool, final_model):
+        effort_source = (
+            recipe.effective_final_challenge() if "effort" in final_fields else new_challenger
+        )
+        if effort_source.model != final_model or effort_source.tool not in {None, final_tool}:
+            final_effort = None
     base_final = recipe.model_copy(
         update={"challenger": new_challenger}
     ).effective_final_challenge()

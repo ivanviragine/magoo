@@ -21,7 +21,6 @@ from magoo.recipes import loader
 from magoo.recipes.models import ResolvedRunConfig
 from magoo.report import post, walk
 from magoo.report.browser import pr_url, render_html
-from magoo.report.markdown import render_markdown
 from magoo.targets import pr
 from magoo.targets.base import ReviewTarget
 
@@ -38,6 +37,7 @@ class PreparedReview:
 class PostPreview:
     token: str
     bodies: dict[str, str]
+    review_body: str
     digest: str
 
 
@@ -397,17 +397,16 @@ class Workspace:
             ],
         }
 
-    def preview_post(self, run_id: int, bodies: dict[str, str]) -> dict[str, Any]:
+    def preview_post(self, run_id: int, bodies: dict[str, str], review_body: str) -> dict[str, Any]:
         with self.delivery_lock:
             if self.closed:
                 raise ValueError("Magoo is shutting down.")
             self.pending.pop(run_id, None)
-            result = self._post(run_id, bodies, preview_only=True)
+            result = self._post(run_id, bodies, review_body, preview_only=True)
             if result.get("needs_confirmation"):
-                preview_html = render_markdown(result["markdown"])
                 token = secrets.token_urlsafe(24)
-                self.pending[run_id] = PostPreview(token, bodies, result["digest"])
-                return {**result, "approval": token, "html": preview_html}
+                self.pending[run_id] = PostPreview(token, bodies, review_body, result["digest"])
+                return {**result, "approval": token}
             return result
 
     def confirm_post(self, run_id: int, token: str) -> dict[str, Any]:
@@ -418,7 +417,9 @@ class Workspace:
             if preview is None or preview.token != token:
                 raise ValueError("Preview the current batch before posting.")
             del self.pending[run_id]
-            return self._post(run_id, preview.bodies, confirm_digest=preview.digest)
+            return self._post(
+                run_id, preview.bodies, preview.review_body, confirm_digest=preview.digest
+            )
 
     def cancel_post(self, run_id: int, token: str) -> None:
         with self.delivery_lock:
@@ -430,6 +431,7 @@ class Workspace:
         self,
         run_id: int,
         bodies: dict[str, str],
+        review_body: str,
         *,
         preview_only: bool = False,
         confirm_digest: str | None = None,
@@ -441,6 +443,7 @@ class Workspace:
                 repo_root=self.root,
                 finding_ids=list(bodies),
                 edited_bodies=bodies,
+                review_body=review_body,
                 preview_only=preview_only,
                 confirm_digest=confirm_digest,
             )

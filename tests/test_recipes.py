@@ -94,6 +94,37 @@ def test_tool_override_keeps_provider_policy_and_drops_other_tools_user_model(
     assert cfg.recipe.providers == ("anthropic",)
 
 
+def test_composer_seat_overrides_preserve_explicit_effort_only(
+    repo: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    magoo_home.mkdir()
+    (magoo_home / "config.yml").write_text("effort: high\n", encoding="utf-8")
+    recipe = tmp_path / "custom.yml"
+    recipe.write_text(
+        "challenger: {tool: claude, effort: high}\n"
+        "baseline: {tool: cursor, model: composer-2.5, effort: medium}\n"
+        "final_challenge: {effort: high}\n",
+        encoding="utf-8",
+    )
+    cfg = resolve_run_config(
+        repo_root=repo,
+        recipe_ref=str(recipe),
+        overrides={
+            "seat": ["correctness:cursor:composer-2.5-fast", "security:cursor:composer-2.5:low"],
+            "synthesizer_tool": "cursor",
+            "synthesizer_model": "composer-2.5-fast",
+            "synthesizer_effort": "medium",
+            "final_challenge_tool": "cursor",
+            "final_challenge_model": "composer-2.5-fast",
+        },
+    )
+    assert cfg.recipe.baseline is not None and cfg.recipe.baseline.effort == "medium"
+    assert [seat.effort for seat in cfg.recipe.reviewers] == [None, "low"]
+    assert cfg.recipe.challenger.effort == "high"
+    assert cfg.recipe.effective_synthesizer().effort == "medium"
+    assert cfg.recipe.effective_final_challenge().effort is None
+
+
 def test_trusted_project_config_read_only_from_pinned_tree(repo: Path) -> None:
     (repo / ".magoo.yml").write_text(
         "recipe: ci\nmin_priority: P1\nweight:\n  - security\ncontext:\n  - Use integer cents.\n",
