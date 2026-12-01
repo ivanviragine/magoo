@@ -28,6 +28,7 @@ from magoo.findings.models import Finding, RunOutcome, TurnRef
 from magoo.method.schemas import FinalChallengeVerdict
 from magoo.report import post, walk
 from magoo.report.diff import DiffIndex
+from magoo.report.markdown import render_markdown
 from magoo.targets.base import PullRequestIdentity
 
 StageReceipt = BaselineReceipt | ReviewerReceipt | ChallengerReceipt | ReconcilerReceipt
@@ -77,7 +78,7 @@ def _artifact(path: Path) -> str:
         return ""
     return (
         f"<details id='artifact-{path.stem}'><summary>{path.name}</summary>"
-        f"<pre>{_esc(body)}</pre></details>"
+        f"{render_markdown(body)}</details>"
     )
 
 
@@ -154,7 +155,7 @@ def _finding(
             if finding.first_run < run_id
             else "Verdict unavailable"
         )
-    final_text = f"<p>{_esc(verdict.evidence)}</p>" if verdict else ""
+    final_text = render_markdown(verdict.evidence) if verdict else ""
     copy_body = [f"### [{finding.priority}] {fid} · {finding.title}"]
     if revision:
         copy_body.append(f"**Reviewed commit:** {revision}")
@@ -194,7 +195,7 @@ def _finding(
     for objection in finding.objections:
         objections.append(
             f"<p>{_esc(objection.participant)} · run {objection.run}</p>"
-            f"<p>{_esc(objection.text)}</p>{_turn_links([objection.turn], run_id, sources)}"
+            f"{render_markdown(objection.text)}{_turn_links([objection.turn], run_id, sources)}"
         )
     refs = finding.turns + ([finding.resolved_evidence.turn] if finding.resolved_evidence else [])
     artifact_link = (
@@ -202,7 +203,7 @@ def _finding(
         if has_draft_challenge
         else ""
     )
-    earlier = f"<h4>Earlier challenge notes</h4><p>{_esc(evidence)}</p>" if evidence else ""
+    earlier = f"<h4>Earlier challenge notes</h4>{render_markdown(evidence)}" if evidence else ""
     return (
         f"<article class='finding' id='finding-{_esc(fid)}' "
         f"data-status='{finding.status}' data-priority='{finding.priority}' "
@@ -213,10 +214,10 @@ def _finding(
         f"{finding.priority}</span> <code>{_esc(fid)}</code> "
         f"<strong>{_esc(finding.title)}</strong> {status}</span>"
         f"<code class='location'>{_esc(location)}</code></summary>"
-        f"<div class='finding-body'><p><strong>Trigger</strong> {_esc(finding.evidence)}</p>"
-        f"<p><strong>Impact</strong> {_esc(finding.impact)}</p>"
+        f"<div class='finding-body'><h4>Trigger</h4>{render_markdown(finding.evidence)}"
+        f"<h4>Impact</h4>{render_markdown(finding.impact)}"
         f"{_excerpt(index, finding)}{_copy('Copy location', location, fid) if location else ''}"
-        f"<h4>Suggested action</h4><p>{_esc(finding.action)}</p>{suggestion}"
+        f"<h4>Suggested action</h4>{render_markdown(finding.action)}{suggestion}"
         f"<div class='verdict'><h4>Final challenge <span>{verdict_label}</span></h4>{final_text}"
         f"<details><summary>Show evidence</summary>{earlier}{artifact_link}"
         f"<p class='muted'>Confidence {finding.confidence}% · {_esc(finding.introduced)}"
@@ -409,7 +410,7 @@ def _draft_section(
                 )
         parts.append(
             f"<details><summary><code>{_esc(finding.id)}</code> {_esc(finding.title)}"
-            f"</summary><p>{_esc(placement)}</p><pre>{_esc(item.body)}</pre>"
+            f"</summary><p>{_esc(placement)}</p>{render_markdown(item.body)}"
             f"<div class='item-actions'>{_copy('Copy draft', item.body, finding.id)}"
             f"{command}</div></details>"
         )
@@ -429,7 +430,9 @@ def render_html(
 ) -> str:
     """Build one offline HTML file, with viewing controls enabled by local JavaScript."""
     assets = resources.files("magoo.report").joinpath("assets")
-    style = assets.joinpath("report.css").read_text(encoding="utf-8")
+    style = "\n".join(
+        assets.joinpath(name).read_text(encoding="utf-8") for name in ("report.css", "markdown.css")
+    )
     script = assets.joinpath("report.js").read_text(encoding="utf-8")
     policy = (
         f"default-src 'none'; style-src 'sha256-{_hash(style)}'; "

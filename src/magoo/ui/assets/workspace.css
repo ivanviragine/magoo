@@ -21,6 +21,8 @@
   --shadow: 0 5px 14px #28376d0b;
   --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
   --sans: Inter, system-ui, sans-serif;
+  --markdown-edge: var(--border);
+  --markdown-background: var(--subtle);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -302,6 +304,13 @@ dialog::backdrop { background: #0a102a99; }
 dialog > * + * { margin-top: .65rem; }
 #confirm-error:empty { display: none; }
 #confirm-post .actions { justify-content: end; }
+#payload {
+  max-height: 24rem;
+  overflow: auto;
+  padding: .8rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
 
 @media (max-width: 740px) {
   .layout { grid-template-columns: minmax(0, 1fr); }

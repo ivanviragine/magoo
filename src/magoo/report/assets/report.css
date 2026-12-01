@@ -15,6 +15,8 @@
   --amber: #8b450c;
   --amber-bg: #fff3d9;
   --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  --markdown-edge: var(--edge);
+  --markdown-background: var(--soft);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -170,7 +172,8 @@ summary { cursor: pointer; }
 .row-action { position: absolute; top: .62rem; right: .65rem; }
 .finding-body { border-top: 1px solid var(--edge); padding: 1rem; }
 .finding-body > * + * { margin-top: .65rem; }
-.finding-body p { white-space: pre-wrap; }
+.finding-body > h4 + .markdown { margin-top: .2rem; }
+#review-evidence details > .markdown, #draft-comments details > .markdown { margin-block: .5rem; }
 #review-evidence details, #draft-comments details, .verdict details {
   padding: .52rem .65rem;
   border: 1px solid var(--edge);

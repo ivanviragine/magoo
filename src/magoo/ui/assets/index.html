@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Magoo PR</title>
   <link rel="stylesheet" href="/workspace.css">
+  <link rel="stylesheet" href="/markdown.css">
   <script src="/workspace.js" defer></script>
 </head>
 <body>
@@ -148,7 +149,11 @@
     <h2 id="confirm-title">Confirm GitHub review</h2>
     <a id="confirm-pr" target="_blank" rel="noopener noreferrer" hidden></a>
     <p id="confirm-target"></p>
-    <pre id="payload" tabindex="0"></pre>
+    <div id="payload" role="region" aria-label="Review preview" tabindex="0"></div>
+    <details id="payload-source">
+      <summary>Markdown source</summary>
+      <pre tabindex="0"></pre>
+    </details>
     <p id="confirm-error" role="alert"></p>
     <div class="actions">
       <button id="copy-preview" type="button">Copy review</button>

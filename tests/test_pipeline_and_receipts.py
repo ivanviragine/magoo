@@ -368,6 +368,10 @@ def test_quick_recipe_runs_every_phase_even_with_no_findings(
     assert result.receipts.final_challenge.turn_id
     assert result.receipts.final_challenge.verdicts == []
     assert result.exit_code == EXIT_CLEAN
+    report = run_folder.report_html.read_text(encoding="utf-8")
+    assert "<h1>No open findings reported</h1>" in report
+    assert "<div class='markdown'><h1>Baseline Review (Blind)</h1>" in report
+    assert "<h2>No concerns</h2>\n<p>No issues found.</p>" in report
 
 
 def test_deep_recipe_parallel_lenses_and_resume_after_partial_failure(

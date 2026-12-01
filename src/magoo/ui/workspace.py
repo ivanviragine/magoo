@@ -21,6 +21,7 @@ from magoo.recipes import loader
 from magoo.recipes.models import ResolvedRunConfig
 from magoo.report import post, walk
 from magoo.report.browser import pr_url, render_html
+from magoo.report.markdown import render_markdown
 from magoo.targets import pr
 from magoo.targets.base import ReviewTarget
 
@@ -403,9 +404,10 @@ class Workspace:
             self.pending.pop(run_id, None)
             result = self._post(run_id, bodies, preview_only=True)
             if result.get("needs_confirmation"):
+                preview_html = render_markdown(result["markdown"])
                 token = secrets.token_urlsafe(24)
                 self.pending[run_id] = PostPreview(token, bodies, result["digest"])
-                return {**result, "approval": token}
+                return {**result, "approval": token, "html": preview_html}
             return result
 
     def confirm_post(self, run_id: int, token: str) -> dict[str, Any]:
