@@ -130,6 +130,11 @@
         <p id="delivery-status" class="delivery-status" role="status" hidden></p>
         <p id="comment-error" class="inline-error" role="alert" hidden></p>
         <form id="comment-form" class="panel">
+          <div class="field">
+            <label for="review-body">Main review comment (optional)</label>
+            <textarea id="review-body" rows="3" spellcheck="false"
+                      placeholder="Write a review comment in Markdown"></textarea>
+          </div>
           <details id="comment-drafts" open>
             <summary>Draft comments</summary>
             <div id="comment-list"></div>

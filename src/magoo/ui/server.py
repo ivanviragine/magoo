@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from magoo.report.markdown import render_markdown
 from magoo.ui.workspace import Workspace
 
 
@@ -48,6 +49,11 @@ class _Recipe(_Input):
 class _PreviewPost(_Input):
     run: int = Field(gt=0)
     bodies: dict[str, str] = Field(min_length=1)
+    review_body: str = ""
+
+
+class _Markdown(_Input):
+    source: str
 
 
 class _ConfirmPost(_Input):
@@ -246,7 +252,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"reference": reference, "recipes": workspace.recipes()})
             elif self.path == "/api/preview-post":
                 request = _PreviewPost.model_validate_json(body)
-                self._json(workspace.preview_post(request.run, request.bodies))
+                self._json(workspace.preview_post(request.run, request.bodies, request.review_body))
+            elif self.path == "/api/render-markdown":
+                source = _Markdown.model_validate_json(body).source
+                self._json({"html": render_markdown(source)})
             elif self.path == "/api/post":
                 approval = _ConfirmPost.model_validate_json(body)
                 self._json(workspace.confirm_post(approval.run, approval.approval))

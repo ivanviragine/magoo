@@ -70,6 +70,37 @@ def test_routes_detect_native_and_gateway_companies(tmp_path: Path) -> None:
         routes.route(AIToolID.OPENCODE, None, project=tmp_path, env={}, home=tmp_path)
 
 
+@pytest.mark.parametrize("model", ["composer-2.5", "composer-2.5-fast"])
+def test_cursor_composer_plan_uses_cursor_and_model_default_effort(
+    repo_with_branch: Path, tmp_path: Path, model: str
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "cursor", "model": model, "providers": ["cursor"]},
+    )
+
+    def preflight(request: api.AskRequest) -> PreflightReport:
+        assert request.backend.tool == AIToolID.CURSOR
+        assert request.backend.model == model
+        assert request.backend.effort is None
+        return fake_preflight(request)
+
+    plan, _ = plan_mod.build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert not plan.refusals
+    assert plan.companies == ["cursor"]
+    assert all(seat.family == "cursor" and seat.effort is None for seat in plan.seats)
+
+
 def test_build_plan_computes_deterministic_id_and_enforces_providers(
     repo_with_branch: Path, tmp_path: Path
 ) -> None:

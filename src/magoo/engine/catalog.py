@@ -7,6 +7,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+CURSOR_COMPOSER_MODELS = frozenset({"composer-2.5", "composer-2.5-fast"})
+
 _DEFAULT_PREFERENCE: tuple[str, ...] = (
     "claude",
     "codex",
@@ -15,6 +17,11 @@ _DEFAULT_PREFERENCE: tuple[str, ...] = (
     "copilot",
     "opencode",
 )
+
+
+def model_supports_effort(tool: str | None, model: str | None) -> bool:
+    """Whether the model can use the tool's ordinary effort setting."""
+    return tool != "cursor" or model not in CURSOR_COMPOSER_MODELS
 
 
 def tools() -> list[dict[str, Any]]:
@@ -36,6 +43,8 @@ def tools() -> list[dict[str, Any]]:
                     "id": model.id,
                     "tier": model.tier.value if model.tier else None,
                     "family": routes.family_of(model.id),
+                    "takes_effort": caps.supports_effort
+                    and model_supports_effort(tool.value, model.id),
                 }
                 for model in adapter.get_models()
             ]

@@ -257,8 +257,13 @@ def test_unanchored_notes_ride_in_the_review_body() -> None:
     _, unanchored = parse_drafts(DRAFTS)
     payload = build_review_payload([], unanchored, "summary", commit_id="abc123")
 
-    assert "docstring" in str(payload["body"])
-    assert "<!-- magoo:body-note:v1:" in str(payload["body"])
+    body = str(payload["body"])
+    assert body.startswith("summary\n\n---\n\n")
+    assert "docstring" in body
+    assert "<!-- magoo:body-note:v1:" in body
+
+    payload = build_review_payload([], unanchored, "  ", commit_id="abc123")
+    assert payload["body"] == body.removeprefix("summary\n\n---\n\n")
 
 
 def test_body_only_notes_are_deduplicated_against_review_bodies() -> None:

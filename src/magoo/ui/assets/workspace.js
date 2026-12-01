@@ -24,6 +24,7 @@ let commentRun;
 let navigation = 0;
 let reportRun;
 const commentEdits = new Map();
+const reviewBody = $("review-body");
 let comments;
 let draftRows = [];
 let approval;
@@ -131,12 +132,21 @@ function toolControls() {
   $("model-field").hidden = !tool?.takes_model;
   $("model").value = "";
   $("models").replaceChildren(...(tool?.models || []).map(model => new Option(model.id, model.id)));
-  $("effort-field").hidden = !tool?.efforts.length;
   $("effort").replaceChildren(new Option("Recipe default", ""),
     ...(tool?.efforts || []).map(effort => new Option(effort, effort)));
+  effortControls();
+}
+
+function effortControls() {
+  const tool = config.tools.find(item => item.id === $("tool").value);
+  const model = tool?.models?.find(item => item.id === $("model").value);
+  const canSetEffort = tool?.efforts.length && model?.takes_effort !== false;
+  $("effort-field").hidden = !canSetEffort;
+  if (!canSetEffort) $("effort").value = "";
 }
 
 $("tool").addEventListener("change", toolControls);
+$("model").addEventListener("input", effortControls);
 
 const statuses = {
   checking: "Checking the PR and recipe",
@@ -261,6 +271,7 @@ function restoreOptions(state) {
   toolControls();
   $("model").value = options.model || "";
   $("effort").value = options.effort || "";
+  effortControls();
   $("customize").open = state.customize ?? Boolean(options.tool);
 }
 
@@ -583,14 +594,18 @@ async function openComments(id) {
   const result = await api("drafts?run=" + id);
   if (request !== navigation) return;
   if (commentRun !== undefined) {
-    commentEdits.set(commentRun, new Map(draftRows.map(row => [
-      row.id, {keep: row.keep.checked, text: row.editor.value, open: row.disclosure.open},
-    ])));
+    commentEdits.set(commentRun, {
+      reviewBody: reviewBody.value,
+      drafts: new Map(draftRows.map(row => [
+        row.id, {keep: row.keep.checked, text: row.editor.value, open: row.disclosure.open},
+      ])),
+    });
   }
   const edits = commentEdits.get(id);
   commentRun = id;
   comments = result;
   draftRows = [];
+  reviewBody.value = edits?.reviewBody ?? "";
   $("comment-target").textContent =
     `${comments.destination} · Run ${id} · ${comments.head.slice(0, 10)}`;
   $("comment-target").title = comments.head;
@@ -613,7 +628,7 @@ async function openComments(id) {
     header.className = "draft-heading";
     const keep = document.createElement("input");
     keep.type = "checkbox";
-    const edited = edits?.get(item.id);
+    const edited = edits?.drafts.get(item.id);
     keep.checked = edited?.keep ?? index < comments.cap;
     keep.addEventListener("change", updateCommentCount);
     const label = document.createElement("label");
@@ -625,11 +640,32 @@ async function openComments(id) {
     const summary = document.createElement("summary");
     summary.textContent = `${item.priority} ${item.id} · ${item.title}`;
     const editor = document.createElement("textarea");
-    editor.setAttribute("aria-label", "Draft " + item.id);
+    editor.setAttribute("aria-label", "Markdown draft " + item.id);
     editor.value = edited?.text ?? item.body;
     editor.rows = 5;
     editor.spellcheck = false;
     editor.addEventListener("input", updateCommentCount);
+    const rendered = document.createElement("div");
+    rendered.className = "draft-preview";
+    rendered.hidden = true;
+    const preview = makeButton("Preview Markdown", async () => {
+      disclosure.open = true;
+      if (rendered.hidden) {
+        const source = editor.value;
+        const {html} = await api("render-markdown", {source});
+        if (editor.value !== source) return;
+        // The server Markdown renderer escapes raw HTML and filters links.
+        rendered.innerHTML = html;
+        rendered.hidden = false;
+        editor.hidden = true;
+        preview.textContent = "Edit Markdown";
+      } else {
+        rendered.hidden = true;
+        editor.hidden = false;
+        preview.textContent = "Preview Markdown";
+        editor.focus();
+      }
+    });
     const copyButton = makeButton("Copy", () => copy(editor.value));
     copyButton.setAttribute("aria-label", "Copy draft " + item.id);
     const post = document.createElement("button");
@@ -639,13 +675,13 @@ async function openComments(id) {
     post.setAttribute("aria-label", `Post ${item.id} to GitHub`);
     const actions = document.createElement("div");
     actions.className = "actions";
-    actions.append(copyButton, post);
+    actions.append(preview, copyButton, post);
     header.append(label, actions);
     const placement = document.createElement("span");
     placement.className = "muted draft-placement";
     placement.textContent = item.placement;
     summary.append(placement);
-    disclosure.append(summary, editor);
+    disclosure.append(summary, editor, rendered);
     article.append(disclosure, header);
     container.append(article);
     draftRows.push({id: item.id, keep, editor, disclosure, post});
@@ -672,8 +708,9 @@ async function previewPost(bodies) {
   commentError();
   const run = commentRun;
   const request = navigation;
+  const body = reviewBody.value;
   try {
-    const result = await api("preview-post", {run, bodies});
+    const result = await api("preview-post", {run, bodies, review_body: body});
     if (request !== navigation) {
       if (result.approval) await api("cancel-post", {run, approval: result.approval});
       return;
@@ -682,7 +719,7 @@ async function previewPost(bodies) {
       commentError(result.message || "No comments are ready to post.");
       return;
     }
-    approval = {run, token: result.approval, bodies};
+    approval = {run, token: result.approval, bodies, reviewBody: body};
     // The server renderer escapes raw HTML and filters links from the Markdown.
     $("payload").innerHTML = result.html;
     $("payload-source").open = false;
@@ -730,6 +767,7 @@ $("send-review").onclick = async () => {
       for (const row of draftRows) {
         if (batch.bodies[row.id] === row.editor.value) row.keep.checked = false;
       }
+      if (reviewBody.value === batch.reviewBody) reviewBody.value = "";
       updateCommentCount();
       comments.posted_at = result.posted_at;
       comments.warning = "";

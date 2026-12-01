@@ -18,6 +18,7 @@ from magoo.findings.models import Finding, RunOutcome
 from magoo.method.artifacts import render_comments_draft_md
 from magoo.report import walk as walk_mod
 from magoo.report.diff import DiffIndex
+from magoo.report.markdown import render_markdown
 from magoo.targets.base import PullRequestIdentity
 from magoo.ui.console import console
 
@@ -168,20 +169,8 @@ def review_items(
     return items
 
 
-def _summary_for(run_id: int, plan: Plan, outcome: RunOutcome) -> str:
-    counts = outcome.counts()
-    line = " · ".join(f"{p}: {counts[p]}" for p in ("P0", "P1", "P2", "P3") if counts[p])
-    blocking = counts["P0"] + counts["P1"]
-    verdict = (
-        "Nothing blocking merge." if not blocking else f"{blocking} item(s) to fix before merge."
-    )
-    return f"**magoo review** (run #{run_id}, recipe `{plan.recipe}`) — {verdict}" + (
-        f"\n\n{line}" if line else ""
-    )
-
-
-def _render_markdown_preview(payload: dict[str, object]) -> str:
-    parts = [str(payload.get("body", "")).strip()]
+def _review_preview_parts(payload: dict[str, object]) -> list[str]:
+    parts = [str(payload.get("body", ""))]
     comments = payload.get("comments")
     if isinstance(comments, list):
         for item in comments:
@@ -191,7 +180,7 @@ def _render_markdown_preview(payload: dict[str, object]) -> str:
             line = item.get("line", "")
             side = item.get("side", "RIGHT")
             parts.append(f"#### `{path}:{line}` ({side})\n\n{item.get('body', '')}")
-    return "\n\n".join(p for p in parts if p) + "\n"
+    return [part for part in parts if part]
 
 
 def prepared_drafts(
@@ -268,6 +257,7 @@ def execute_post(
     max_comments: int | None = None,
     dig_fn: Any = None,
     edited_bodies: dict[str, str] | None = None,
+    review_body: str = "",
     preview_only: bool = False,
 ) -> dict[str, Any]:
     """Preview, optionally walk, and post a completed run's findings as ONE batched PR review."""
@@ -326,7 +316,7 @@ def execute_post(
         payload = walk_mod.build_review_payload(
             preview.kept,
             preview.unanchored,
-            _summary_for(run.id, plan, outcome),
+            review_body,
             commit_id=identity.reviewed_head_sha if identity else "local",
         )
         return {
@@ -336,7 +326,7 @@ def execute_post(
             "digest": post_digest(payload, identity),
             "items": preview.kept_count,
             "warnings": warnings,
-            "markdown": _render_markdown_preview(payload),
+            "markdown": "\n\n".join(_review_preview_parts(payload)) + "\n",
         }
 
     if identity is None:
@@ -443,14 +433,15 @@ def execute_post(
     payload = walk_mod.build_review_payload(
         walk_res.kept,
         walk_res.unanchored,
-        _summary_for(run.id, plan, outcome),
+        review_body,
         commit_id=identity.reviewed_head_sha,
     )
     digest = post_digest(payload, identity)
     payload_path = run.path / "review-payload.json"
     store.write_json(payload_path, payload)
     destination = f"https://{identity.hostname}/{identity.base_nwo}/pull/{identity.number}"
-    md_preview = f"Review for {destination}\n\n{_render_markdown_preview(payload)}"
+    preview_parts = _review_preview_parts(payload)
+    md_preview = "\n\n".join([f"Review for {destination}", *preview_parts]) + "\n"
 
     tty_confirm = not auto and confirm_digest is None and sys.stdin.isatty()
     if preview_only or (not auto and confirm_digest is None and not tty_confirm):
@@ -466,7 +457,9 @@ def execute_post(
             "markdown": md_preview,
             "destination": destination,
         }
-        if not preview_only:
+        if preview_only:
+            confirmation["html"] = "".join(render_markdown(part) for part in preview_parts)
+        else:
             command = ["magoo", "post", str(run.id), "-C", str(repo_root)]
             for fid in finding_ids or []:
                 command.extend(("--finding", fid))

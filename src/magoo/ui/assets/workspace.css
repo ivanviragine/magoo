@@ -271,6 +271,7 @@ label.keep { display: flex; align-items: start; gap: .5rem; overflow-wrap: anywh
 label.keep input { margin: .24rem 0 0; }
 .draft .muted { font-family: var(--mono); overflow-wrap: anywhere; }
 .draft-placement { display: block; margin: .25rem 0 0 1rem; }
+.draft-preview { padding: .75rem; border-radius: 8px; background: var(--surface); }
 .delivery-status, .inline-error {
   margin-bottom: .85rem;
   padding: .72rem .95rem;
@@ -310,6 +311,11 @@ dialog > * + * { margin-top: .65rem; }
   padding: .8rem;
   border: 1px solid var(--border);
   border-radius: 8px;
+}
+#payload .markdown + .markdown {
+  margin-top: .8rem;
+  padding-top: .8rem;
+  border-top: 1px solid var(--border);
 }
 
 @media (max-width: 740px) {

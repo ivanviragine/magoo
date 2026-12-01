@@ -9,6 +9,7 @@ from typing import Any, TypeAlias
 import typer
 
 from magoo.cli import options as opt
+from magoo.engine.catalog import model_supports_effort
 from magoo.method.lenses import LENSES
 from magoo.ui.console import console
 
@@ -475,7 +476,7 @@ def _pick_tool_model_effort(
 
     effort_val: str | None = None
     efforts = list(tool_info.get("efforts") or [])
-    if efforts:
+    if efforts and model_supports_effort(tool_id, model_id):
         e_choices = ["Recipe default effort", *efforts]
         e_idx = prompts.select(f"{title_prefix}: reasoning effort", e_choices, default=0)
         effort_val = None if e_idx == 0 else str(e_choices[e_idx])
