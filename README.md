@@ -7,14 +7,36 @@
      width="400" alt="Magoo PR mascot inspecting code with a magnifying glass">
 </p>
 
-## Review a pull request
+## Review from your coding agent
 
-You’ll need Python 3.11+, Git, a supported AI CLI signed in to its provider,
-and the GitHub CLI signed in with `gh auth login`. To review in your browser, run
-these commands from the repository’s Git checkout.
+You’ll need Python 3.11+, Git, and a supported AI CLI signed in to its provider.
+For GitHub PRs and posting comments, also sign in with `gh auth login`. From
+your Git checkout:
 
 ```bash
 uv tool install magoo-pr
+magoo setup
+```
+
+Open or reload the project in your coding agent and ask:
+
+> Use the Magoo skill to review my staged changes. Show me the reviewer plan before running.
+
+The `magoo` skill can review local edits, branches, stashes, or PRs. It previews
+the reviewers and which providers receive the code, runs the approved plan,
+and reports the findings in your session. Ask it to recheck your fixes or
+preview comments before posting to GitHub.
+
+Use `$magoo` in Codex, `/magoo` in Claude Code or Antigravity CLI, or name the
+skill in your prompt. `magoo-recipe` helps you customize reviewer roles, models,
+and provider limits. To install for one host, use `magoo setup --tool codex`
+(also `claude`, `antigravity`, `cursor`, or `copilot`). Add `--global` to
+install into your account’s skill directories. After upgrading, rerun setup
+with `--force` if you want to replace the installed skill files.
+
+## Review in the browser
+
+```bash
 magoo ui
 ```
 
@@ -25,7 +47,9 @@ open its report in the workspace or choose **Post to GitHub**. Keep, edit, or
 copy drafts, then preview and confirm one GitHub review.
 Use **Recipes** to read existing YAML or save a project draft from a template.
 
-To review from the terminal, pass your PR URL.
+## Review from the terminal
+
+To review a PR from the terminal, pass its URL.
 
 ```bash
 magoo pr https://github.com/OWNER/REPO/pull/123 --post draft
@@ -91,8 +115,6 @@ Findings include the location, trigger, impact, and suggested action.
 - **Follow up on a revision.** Pass `--prior last` to carry findings forward
   and check which fixes are supported by the new code.
   [Artifacts and exit codes](docs/artifacts-and-exit-codes.md)
-- **Install Magoo skills for coding agents.** Run `magoo setup` in a repo or
-  add `--global` to install the bundled review and recipe skills for your account.
 
 ## Contributing
 
