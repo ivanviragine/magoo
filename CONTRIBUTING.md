@@ -49,11 +49,22 @@ checkout.
 
 Release automation is opt-in. For a manual release, run
 `uv run python scripts/auto_version.py patch` without `--push` on a release
-branch, then review the version change through a PR. Choose `minor` for a
-compatible feature or record any compatibility changes in the release notes.
-After the PR merges and required CI succeeds, verify the version declarations
-with `uv run python scripts/release_preflight.py --tag vX.Y.Z`. Create the
-annotated tag on that verified merged commit and push only the new tag.
+branch. Choose `minor` for a compatible feature and record compatibility
+changes in the release notes. The script creates a local tag. Push just the
+branch with `git push --no-follow-tags -u origin HEAD` and review it in a PR.
+
+After the PR merges and required CI succeeds, check out the exact merged
+commit. Verify the version with
+`uv run python scripts/release_preflight.py --tag vX.Y.Z` and confirm that
+`git ls-remote origin refs/tags/vX.Y.Z` returns no ref. Update the
+unpublished local tag on the verified merged commit, then push just that tag.
+
+```bash
+git tag -a -f vX.Y.Z -m "Magoo PR vX.Y.Z"
+git push origin refs/tags/vX.Y.Z
+```
+
+For a published version that needs correction, cut a new version.
 
 `publish.yml` checks the tagged source, runs the quality gate, smoke-tests
 the distributions, and uploads with PyPI Trusted Publishing. It creates
