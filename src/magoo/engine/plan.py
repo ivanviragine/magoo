@@ -192,11 +192,20 @@ def capture_target_material(target: ReviewTarget) -> dict[str, Any]:
     }
 
 
+def _canonical_material(material: dict[str, Any]) -> dict[str, Any]:
+    """Extract approval-hashed target material, omitting volatile CI fetch timestamps."""
+    fields = {field: material.get(field) for field in _MATERIAL_FIELDS}
+    ci_raw = fields.get("ci_snapshot")
+    if isinstance(ci_raw, dict):
+        fields["ci_snapshot"] = {k: v for k, v in ci_raw.items() if k != "fetched_at"}
+    return fields
+
+
 def verify_target_material(plan: Plan, metadata: dict[str, Any], diff: str) -> None:
     """Refuse a changed or incomplete snapshot before giving it to an agent."""
     if not plan.target.material_digest:
         return  # Saved runs written before target material was bound to the plan.
-    actual_fields = {field: metadata.get(field) for field in _MATERIAL_FIELDS}
+    actual_fields = _canonical_material(metadata)
     actual = _digest(actual_fields)
     legacy_match = (
         actual_fields.get("ci_snapshot") is None
@@ -561,7 +570,7 @@ def build_plan(
         diff_sha256=store.sha256(target.diff.encode("utf-8")),
         checkout_revision=target.checkout_ref,
         base_revision=target.trusted_source.revision,
-        material_digest=_digest(capture_target_material(target)),
+        material_digest=_digest(_canonical_material(capture_target_material(target))),
         omissions=len(target.omissions),
         ci_status=target.ci_snapshot.status if target.ci_snapshot is not None else "missing",
         pull_request=pr_dict,

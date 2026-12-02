@@ -1915,13 +1915,65 @@ def test_ci_evidence_flows_read_only_and_verifies_commit_and_trigger_path_proven
     assert res_refuted_ok.trustworthy, res_refuted_ok.receipts.reasons
     assert res_refuted_ok.outcome is not None and res_refuted_ok.outcome.is_clean
 
-    # 5) Tampering with saved target-meta.json CI snapshot fails material verification.
+    # 5) Changing only fetched_at preserves plan_id and material_digest (keeps fetched_at saved),
+    #    while any actual CI change invalidates both plan_id and saved material verification.
+    orig_ci = target.ci_snapshot
+    assert orig_ci is not None
+    saved_diff = (res_confirmed.run_dir / "target.diff").read_text(encoding="utf-8")
+    saved_meta = store.read_json(res_confirmed.run_dir / "target-meta.json")
+    assert saved_meta["ci_snapshot"]["fetched_at"] == "2026-12-02T10:00:00Z"
+
+    try:
+        target.ci_snapshot = orig_ci.model_copy(update={"fetched_at": "2026-12-02T10:05:30Z"})
+        plan_later_fetch, _ = build_plan(
+            repo_root=repo_with_branch,
+            target=target,
+            config=config,
+            preflight=_preflight,
+            env={},
+            home=tmp_path,
+        )
+        assert plan_later_fetch.plan_id == plan.plan_id
+        assert plan_later_fetch.target.material_digest == plan.target.material_digest
+
+        refetched_meta = store.read_json(res_confirmed.run_dir / "target-meta.json")
+        refetched_meta["ci_snapshot"]["fetched_at"] = "2026-12-02T10:05:30Z"
+        verify_target_material(plan, refetched_meta, saved_diff)
+
+        target.ci_snapshot = orig_ci.model_copy(update={"status": "passing"})
+        plan_changed_ci, _ = build_plan(
+            repo_root=repo_with_branch,
+            target=target,
+            config=config,
+            preflight=_preflight,
+            env={},
+            home=tmp_path,
+        )
+        assert plan_changed_ci.plan_id != plan.plan_id
+        assert plan_changed_ci.target.material_digest != plan.target.material_digest
+
+        changed_checks = [
+            orig_ci.checks[0].model_copy(update={"status": "failing", "conclusion": "failure"}),
+            *orig_ci.checks[1:],
+        ]
+        target.ci_snapshot = orig_ci.model_copy(update={"checks": changed_checks})
+        plan_changed_check, _ = build_plan(
+            repo_root=repo_with_branch,
+            target=target,
+            config=config,
+            preflight=_preflight,
+            env={},
+            home=tmp_path,
+        )
+        assert plan_changed_check.plan_id != plan.plan_id
+        assert plan_changed_check.target.material_digest != plan.target.material_digest
+    finally:
+        target.ci_snapshot = orig_ci
+
     tampered_meta = store.read_json(res_confirmed.run_dir / "target-meta.json")
     tampered_meta["ci_snapshot"]["status"] = "passing"
     with pytest.raises(PlanError, match="differs from the approved plan"):
-        verify_target_material(
-            plan, tampered_meta, (res_confirmed.run_dir / "target.diff").read_text(encoding="utf-8")
-        )
+        verify_target_material(plan, tampered_meta, saved_diff)
 
     # 6) Phase 5 CI provenance survives into findings.json, classification.json, and report.html
     #    even when Phase 9 does not repeat the citation (and in the quick recipe).
