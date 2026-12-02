@@ -38,6 +38,7 @@ class PostPreview:
     token: str
     bodies: dict[str, str]
     review_body: str
+    event: walk.ReviewEvent
     digest: str
 
 
@@ -406,15 +407,23 @@ class Workspace:
             "comments": serialized_comments,
         }
 
-    def preview_post(self, run_id: int, bodies: dict[str, str], review_body: str) -> dict[str, Any]:
+    def preview_post(
+        self,
+        run_id: int,
+        bodies: dict[str, str],
+        review_body: str,
+        event: walk.ReviewEvent = "COMMENT",
+    ) -> dict[str, Any]:
         with self.delivery_lock:
             if self.closed:
                 raise ValueError("Magoo is shutting down.")
             self.pending.pop(run_id, None)
-            result = self._post(run_id, bodies, review_body, preview_only=True)
+            result = self._post(run_id, bodies, review_body, event=event, preview_only=True)
             if result.get("needs_confirmation"):
                 token = secrets.token_urlsafe(24)
-                self.pending[run_id] = PostPreview(token, bodies, review_body, result["digest"])
+                self.pending[run_id] = PostPreview(
+                    token, bodies, review_body, result["event"], result["digest"]
+                )
                 return {**result, "approval": token}
             return result
 
@@ -427,7 +436,11 @@ class Workspace:
                 raise ValueError("Preview the current batch before posting.")
             del self.pending[run_id]
             return self._post(
-                run_id, preview.bodies, preview.review_body, confirm_digest=preview.digest
+                run_id,
+                preview.bodies,
+                preview.review_body,
+                event=preview.event,
+                confirm_digest=preview.digest,
             )
 
     def cancel_post(self, run_id: int, token: str) -> None:
@@ -442,6 +455,7 @@ class Workspace:
         bodies: dict[str, str],
         review_body: str,
         *,
+        event: walk.ReviewEvent = "COMMENT",
         preview_only: bool = False,
         confirm_digest: str | None = None,
     ) -> dict[str, Any]:
@@ -453,6 +467,7 @@ class Workspace:
                 finding_ids=list(bodies),
                 edited_bodies=bodies,
                 review_body=review_body,
+                event=event,
                 preview_only=preview_only,
                 confirm_digest=confirm_digest,
             )
@@ -464,6 +479,7 @@ class Workspace:
                             "at": posted_at,
                             "mode": "browser",
                             "status": "posted",
+                            "event": result.get("event", event),
                             "items": result["items"],
                             "audit_error": result.get("audit_error"),
                         }

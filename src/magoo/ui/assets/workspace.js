@@ -28,6 +28,8 @@ const reviewBody = $("review-body");
 let comments;
 let draftRows = [];
 let approval;
+let previewContext;
+let previewSeq = 0;
 let preparingPreview = false;
 let noticeTimeout;
 
@@ -561,15 +563,20 @@ function updateCommentCount() {
   const count = bodies.length;
   const blank = bodies.some(body => !body.trim());
   const cap = comments.cap;
+  const event = $("review-event").value || "COMMENT";
+  const hasSummary = Boolean(reviewBody.value.trim());
+  const allowsEmpty = event === "APPROVE" || (event === "REQUEST_CHANGES" && hasSummary);
   $("comment-count").textContent = `${count} selected · ${cap} maximum`;
   $("copy-batch").disabled = !count;
   for (const row of draftRows) {
     row.post.disabled = preparingPreview || !comments.posting_available || !row.editor.value.trim();
   }
   $("preview-post").disabled = preparingPreview || !comments.posting_available ||
-    !count || count > cap || blank;
+    (!count && !allowsEmpty) || count > cap || blank;
   const reason = count > cap ? `Select up to ${cap} comments.`
-    : blank ? "Fill in or skip empty comments." : "";
+    : blank ? "Fill in or skip empty comments."
+    : (!count && event === "REQUEST_CHANGES") ? "Add a main review comment or select a finding."
+    : "";
   $("preview-post").title = reason;
   $("comment-count").textContent += reason ? " · " + reason : "";
 }
@@ -607,6 +614,7 @@ async function openComments(id) {
   if (commentRun !== undefined) {
     commentEdits.set(commentRun, {
       reviewBody: reviewBody.value,
+      reviewEvent: $("review-event").value,
       drafts: new Map(draftRows.map(row => [
         row.id, {keep: row.keep.checked, text: row.editor.value, open: row.disclosure.open},
       ])),
@@ -617,6 +625,7 @@ async function openComments(id) {
   comments = result;
   draftRows = [];
   reviewBody.value = edits?.reviewBody ?? "";
+  $("review-event").value = edits?.reviewEvent ?? "COMMENT";
   $("comment-target").textContent =
     `${comments.destination} · Run ${id} · ${comments.head.slice(0, 10)}`;
   $("comment-target").title = comments.head;
@@ -715,22 +724,39 @@ command($("copy-batch"), () => copy(Object.values(keptBodies()).join("\n\n---\n\
 
 $("comment-form").addEventListener("submit", event => {
   event.preventDefault();
-  if (!$("preview-post").disabled) previewPost(keptBodies());
+  if (!$("preview-post").disabled) previewPost(keptBodies(), $("review-event").value);
 });
 
-async function previewPost(bodies) {
+reviewBody.addEventListener("input", () => {
+  if (comments) updateCommentCount();
+});
+$("review-event").addEventListener("change", () => {
+  if (comments) updateCommentCount();
+});
+
+async function previewPost(bodies, eventChoice = $("review-event").value || "COMMENT") {
   if (preparingPreview || !comments.posting_available ||
       Object.values(bodies).some(body => !body.trim())) return;
+  const seq = ++previewSeq;
   preparingPreview = true;
   $("preview-post").textContent = "Preparing preview…";
+  $("send-review").disabled = true;
+  $("confirm-event").disabled = true;
+  $("review-event").disabled = true;
   updateCommentCount();
   commentError();
   const run = commentRun;
   const request = navigation;
   const body = reviewBody.value;
+  previewContext = {run, bodies, reviewBody: body};
   try {
-    const result = await api("preview-post", {run, bodies, review_body: body});
-    if (request !== navigation) {
+    const result = await api("preview-post", {
+      run,
+      bodies,
+      review_body: body,
+      event: eventChoice,
+    });
+    if (request !== navigation || seq !== previewSeq) {
       if (result.approval) await api("cancel-post", {run, approval: result.approval});
       return;
     }
@@ -738,32 +764,79 @@ async function previewPost(bodies) {
       commentError(result.message || "No comments are ready to post.");
       return;
     }
-    approval = {run, token: result.approval, bodies, reviewBody: body};
+    approval = {run, token: result.approval, bodies, reviewBody: body, event: result.event};
     // The server renderer escapes raw HTML and filters links from the Markdown.
-    $("payload").innerHTML = result.html;
+    $("payload").innerHTML = result.html || "<p class='muted'>No inline comments or review body.</p>";
     $("payload-source").open = false;
     $("payload-source").querySelector("pre").textContent = result.markdown;
+    $("confirm-event").value = result.event || "COMMENT";
     setPRLink($("confirm-pr"), comments.destination + " ↗");
     const noun = result.items === 1 ? "comment" : "comments";
+    const actionLabel = result.action_label || "Comment";
     $("confirm-target").textContent =
-      `${result.items} ${noun} · reviewed commit ${comments.head}`;
+      `${actionLabel} · ${result.items} ${noun} · reviewed commit ${comments.head} · digest ${result.digest}`;
     $("confirm-error").textContent = (result.warnings || []).join(" ");
     $("send-review").disabled = false;
-    $("confirm-post").showModal();
+    if (!$("confirm-post").open) $("confirm-post").showModal();
   } catch (error) {
-    if (request === navigation) commentError(error.message);
+    if (request === navigation && seq === previewSeq) {
+      if ($("confirm-post").open) {
+        $("confirm-error").textContent = error.message;
+      } else {
+        commentError(error.message);
+      }
+    }
   } finally {
-    preparingPreview = false;
-    $("preview-post").textContent = "Preview GitHub review";
-    updateCommentCount();
+    if (seq === previewSeq) {
+      preparingPreview = false;
+      $("preview-post").textContent = "Preview GitHub review";
+      $("confirm-event").disabled = false;
+      $("review-event").disabled = false;
+      updateCommentCount();
+    }
   }
 }
+
+$("confirm-event").addEventListener("change", async () => {
+  if (preparingPreview) return;
+  const nextEvent = $("confirm-event").value;
+  const previous = approval;
+  const context = previous || previewContext;
+  if (!context || previous?.event === nextEvent) return;
+  const seq = ++previewSeq;
+  approval = undefined;
+  $("send-review").disabled = true;
+  $("confirm-event").disabled = true;
+  $("review-event").disabled = true;
+  $("confirm-error").textContent = "";
+  $("review-event").value = nextEvent;
+  if (previous) {
+    try {
+      await api("cancel-post", {run: previous.run, approval: previous.token});
+    } catch (error) {
+      notify(error.message);
+    }
+  }
+  if (seq !== previewSeq || !$("confirm-post").open || !previewContext) {
+    if (seq === previewSeq) {
+      $("confirm-event").disabled = false;
+      $("review-event").disabled = false;
+    }
+    return;
+  }
+  await previewPost(context.bodies, nextEvent);
+});
 
 command($("copy-preview"), () => copy($("payload-source").querySelector("pre").textContent));
 $("cancel-post").onclick = () => $("confirm-post").close();
 $("confirm-post").addEventListener("close", () => {
+  previewSeq++;
   const batch = approval;
   approval = undefined;
+  previewContext = undefined;
+  preparingPreview = false;
+  $("confirm-event").disabled = false;
+  $("review-event").disabled = false;
   if (batch) {
     api("cancel-post", {run: batch.run, approval: batch.token})
       .catch(error => notify(error.message));

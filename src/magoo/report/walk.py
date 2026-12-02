@@ -22,7 +22,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 
@@ -480,26 +480,72 @@ def _ask(question: str, options: tuple[str, ...], default: str) -> str:
     return answer[:1] if answer[:1] in options else default
 
 
-def build_review_payload(
-    kept: list[DraftComment], unanchored: list[str], summary: str, *, commit_id: str
-) -> dict[str, object]:
-    """Assemble one batched review.
+ReviewEvent = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
+REVIEW_EVENTS: tuple[ReviewEvent, ...] = ("COMMENT", "APPROVE", "REQUEST_CHANGES")
+_REVIEW_EVENT_LABELS: dict[ReviewEvent, str] = {
+    "COMMENT": "Comment",
+    "APPROVE": "Approve",
+    "REQUEST_CHANGES": "Request changes",
+}
+_REVIEW_EVENT_CLI: dict[ReviewEvent, str] = {
+    "COMMENT": "comment",
+    "APPROVE": "approve",
+    "REQUEST_CHANGES": "request-changes",
+}
 
-    ``event`` is always ``COMMENT``. Approving or requesting changes is a
-    judgement magoo is not entitled to make on the user's behalf, and a bot that
-    can block a merge is a bot people disable.
+
+def normalize_review_event(value: str | None) -> ReviewEvent:
+    """Resolve a CLI, UI, or API review action name to a GitHub review event."""
+    if value is None or not value.strip():
+        return "COMMENT"
+    cleaned = value.strip().upper().replace("-", "_")
+    if cleaned == "COMMENT":
+        return "COMMENT"
+    if cleaned == "APPROVE":
+        return "APPROVE"
+    if cleaned == "REQUEST_CHANGES":
+        return "REQUEST_CHANGES"
+    raise ValueError(
+        f"Unsupported GitHub review action `{value}`. "
+        "Choose `comment`, `approve`, or `request-changes`."
+    )
+
+
+def review_event_label(event: ReviewEvent) -> str:
+    """Human-readable label for a GitHub review event."""
+    return _REVIEW_EVENT_LABELS[event]
+
+
+def review_event_cli_value(event: ReviewEvent) -> str:
+    """CLI flag value for a GitHub review event."""
+    return _REVIEW_EVENT_CLI[event]
+
+
+def build_review_payload(
+    kept: list[DraftComment],
+    unanchored: list[str],
+    summary: str,
+    *,
+    commit_id: str,
+    event: ReviewEvent = "COMMENT",
+) -> dict[str, object]:
+    """Assemble one batched GitHub review payload.
+
+    ``event`` defaults to ``COMMENT``. ``APPROVE`` and ``REQUEST_CHANGES`` are
+    only emitted when explicitly selected and confirmed by the user.
     """
+    normalized_event = normalize_review_event(event)
     body = summary if summary.strip() else ""
     if unanchored:
         if body:
             body += "\n\n---\n\n"
         body += f"{_BODY_NOTES_HEADING}\n\n"
         body += "\n\n".join(f"{_body_note_marker(note)}\n- {note}" for note in unanchored)
-    elif not body and kept:
-        # GitHub requires a body for a COMMENT review.
+    elif not body and kept and normalized_event in {"COMMENT", "REQUEST_CHANGES"}:
+        # GitHub requires a review body for COMMENT and REQUEST_CHANGES reviews.
         body = "See the inline review comments."
     return {
-        "event": "COMMENT",
+        "event": normalized_event,
         "commit_id": commit_id,
         "body": body,
         "comments": [c.to_payload() for c in kept],

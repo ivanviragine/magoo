@@ -247,10 +247,34 @@ def test_payload_is_one_review_not_many_comments() -> None:
     assert payload["commit_id"] == "abc123"
 
 
-def test_payload_never_approves_or_requests_changes() -> None:
-    """A verdict is the human's to give; a bot that blocks merges gets disabled."""
-    payload = build_review_payload([], [], "summary", commit_id="abc123")
-    assert payload["event"] == "COMMENT"
+def test_payload_defaults_to_comment_and_supports_explicit_actions() -> None:
+    """Comment is the default; Approve and Request changes require explicit selection."""
+    default = build_review_payload([], [], "summary", commit_id="abc123")
+    assert default["event"] == "COMMENT"
+
+    clean_approve = build_review_payload([], [], "", commit_id="abc123", event="APPROVE")
+    assert clean_approve == {
+        "event": "APPROVE",
+        "commit_id": "abc123",
+        "body": "",
+        "comments": [],
+    }
+
+    approve_with_comments = build_review_payload(
+        [_resolved(line=42)], [], "", commit_id="abc123", event="APPROVE"
+    )
+    assert approve_with_comments["event"] == "APPROVE"
+    assert approve_with_comments["body"] == ""
+    assert len(approve_with_comments["comments"]) == 1  # type: ignore[arg-type]
+
+    req = build_review_payload(
+        [_resolved(line=42)], [], "", commit_id="abc123", event="REQUEST_CHANGES"
+    )
+    assert req["event"] == "REQUEST_CHANGES"
+    assert req["body"] == "See the inline review comments."
+
+    with pytest.raises(ValueError, match="Unsupported GitHub review action"):
+        build_review_payload([], [], "", commit_id="abc123", event="MERGE")  # type: ignore[arg-type]
 
 
 def test_unanchored_notes_ride_in_the_review_body() -> None:

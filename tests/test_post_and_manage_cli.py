@@ -873,3 +873,235 @@ def test_post_defaults_to_p0_and_p1_across_inline_body_notes_and_unattended_deli
     assert len(posted) == 1
     assert len(posted[0]["comments"]) == 2  # type: ignore[arg-type]
     assert "Minor out-of-hunk follow-up" in str(posted[0]["body"])
+
+
+def test_post_explicit_approve_and_request_changes_confirmation_and_safety(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path, priority="P1")
+    posted: list[dict[str, object]] = []
+    head_state = {"head": "head-sha-1", "base": "base-sha-1"}
+    monkeypatch.setattr(
+        walk_mod,
+        "fetch_delivery_snapshot",
+        lambda *_: walk_mod.DeliverySnapshot(head_state["head"], head_state["base"], []),
+    )
+    monkeypatch.setattr(
+        walk_mod, "post_review", lambda _repo, _identity, payload: posted.append(payload)
+    )
+
+    runner = CliRunner()
+    base_args = ["post", str(folder.id), "-C", str(repo_with_branch)]
+
+    # Unattended --auto refuses Approve and Request changes; Comment remains the default.
+    for action in ("approve", "request-changes"):
+        refused = runner.invoke(app, [*base_args, "--event", action, "--auto", "--json"])
+        assert refused.exit_code == 1
+        assert "Unattended delivery (--auto) only supports the Comment" in refused.output
+    assert posted == []
+
+    # Action is bound to the confirmation digest: a Comment digest cannot confirm Request changes.
+    comment_preview = json.loads(runner.invoke(app, [*base_args, "--json"]).stdout)
+    rc_preview = json.loads(
+        runner.invoke(app, [*base_args, "--event", "request-changes", "--json"]).stdout
+    )
+    assert comment_preview["event"] == "COMMENT"
+    assert rc_preview["event"] == "REQUEST_CHANGES"
+    assert comment_preview["digest"] != rc_preview["digest"]
+    assert "--event request-changes" in rc_preview["confirm_command"]
+    assert "Request changes" in rc_preview["markdown"]
+    assert "head-sha-1" in rc_preview["markdown"]
+
+    mismatch = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "request-changes",
+            "--confirm",
+            comment_preview["digest"],
+            "--json",
+        ],
+    )
+    assert mismatch.exit_code == 1
+    assert "Confirmation digest mismatch" in mismatch.output
+
+    # Confirming the Request changes digest posts REQUEST_CHANGES and records the action.
+    rc_post = runner.invoke(
+        app,
+        [*base_args, "--event", "request-changes", "--confirm", rc_preview["digest"], "--json"],
+    )
+    assert rc_post.exit_code == 0, rc_post.output
+    assert json.loads(rc_post.stdout)["event"] == "REQUEST_CHANGES"
+    assert posted[-1]["event"] == "REQUEST_CHANGES"
+    assert len(posted[-1]["comments"]) == 1  # type: ignore[arg-type]
+
+    # Approval with inline comments uses APPROVE event.
+    app_preview = json.loads(
+        runner.invoke(app, [*base_args, "--event", "approve", "--json"]).stdout
+    )
+    assert app_preview["event"] == "APPROVE"
+    app_post = runner.invoke(
+        app, [*base_args, "--event", "approve", "--confirm", app_preview["digest"], "--json"]
+    )
+    assert app_post.exit_code == 0, app_post.output
+    assert posted[-1]["event"] == "APPROVE"
+    assert len(posted[-1]["comments"]) == 1  # type: ignore[arg-type]
+
+    # Request changes still submits its verdict even when its inline comment already exists on PR.
+    existing_comment = posted[-1]["comments"][0]  # type: ignore[index]
+    monkeypatch.setattr(
+        walk_mod,
+        "fetch_delivery_snapshot",
+        lambda *_: walk_mod.DeliverySnapshot(
+            head_state["head"], head_state["base"], [existing_comment]
+        ),
+    )
+    dedup_rc_preview = json.loads(
+        runner.invoke(app, [*base_args, "--event", "request-changes", "--json"]).stdout
+    )
+    assert dedup_rc_preview["status"] == "needs_confirmation"
+    assert dedup_rc_preview["event"] == "REQUEST_CHANGES"
+    assert dedup_rc_preview["items"] == 0
+    dedup_rc_post = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "request-changes",
+            "--confirm",
+            dedup_rc_preview["digest"],
+            "--json",
+        ],
+    )
+    assert dedup_rc_post.exit_code == 0 and json.loads(dedup_rc_post.stdout)["posted"] is True
+    assert posted[-1]["event"] == "REQUEST_CHANGES"
+    assert posted[-1]["comments"] == []
+    assert "existing review comments" in str(posted[-1]["body"])
+    monkeypatch.setattr(
+        walk_mod,
+        "fetch_delivery_snapshot",
+        lambda *_: walk_mod.DeliverySnapshot(head_state["head"], head_state["base"], []),
+    )
+
+    # Clean run (zero findings): explicit Approve with zero inline comments succeeds.
+    outcome = store.read_json(folder.findings_json)
+    outcome["findings"] = outcome["raw_findings"] = []
+    outcome["status"] = "clean"
+    store.write_json(folder.findings_json, outcome)
+    folder.comments_draft_md.unlink(missing_ok=True)
+    folder.posts.unlink(missing_ok=True)
+    posted.clear()
+
+    clean_preview_res = runner.invoke(
+        app, [*base_args, "--event", "approve", "--body", "Looks good.", "--json"]
+    )
+    assert clean_preview_res.exit_code == 0, clean_preview_res.output
+    clean_preview = json.loads(clean_preview_res.stdout)
+    assert clean_preview["status"] == "needs_confirmation"
+    assert clean_preview["event"] == "APPROVE"
+    assert clean_preview["items"] == 0
+    assert "--event approve" in clean_preview["confirm_command"]
+
+    # Stale commit blocks clean approval.
+    head_state["head"] = "moved-head"
+    stale_res = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "approve",
+            "--body",
+            "Looks good.",
+            "--confirm",
+            clean_preview["digest"],
+            "--json",
+        ],
+    )
+    assert stale_res.exit_code == 1
+    assert "advanced from the reviewed head" in stale_res.output
+    head_state["head"] = "head-sha-1"
+
+    # Confirming clean approval posts APPROVE with zero inline comments and records audit entry.
+    clean_post = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "approve",
+            "--body",
+            "Looks good.",
+            "--confirm",
+            clean_preview["digest"],
+            "--json",
+        ],
+    )
+    assert clean_post.exit_code == 0, clean_post.output
+    assert posted == [
+        {"event": "APPROVE", "commit_id": "head-sha-1", "body": "Looks good.", "comments": []}
+    ]
+    recorded = [json.loads(line) for line in folder.posts.read_text().splitlines() if line.strip()]
+    assert recorded[-1]["event"] == "APPROVE"
+    assert recorded[-1]["commit_id"] == "head-sha-1"
+    assert recorded[-1]["digest"] == clean_preview["digest"]
+
+    # Immediate identical retry is deduplicated, but an intervening Request changes can be
+    # superseded by returning to Approve with the original digest.
+    retry_same = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "approve",
+            "--body",
+            "Looks good.",
+            "--confirm",
+            clean_preview["digest"],
+            "--json",
+        ],
+    )
+    assert retry_same.exit_code == 0
+    assert json.loads(retry_same.stdout)["status"] == "duplicate"
+    assert len(posted) == 1
+
+    rc_clean_preview = json.loads(
+        runner.invoke(
+            app, [*base_args, "--event", "request-changes", "--body", "Wait.", "--json"]
+        ).stdout
+    )
+    rc_clean_post = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "request-changes",
+            "--body",
+            "Wait.",
+            "--confirm",
+            rc_clean_preview["digest"],
+            "--json",
+        ],
+    )
+    assert rc_clean_post.exit_code == 0 and json.loads(rc_clean_post.stdout)["posted"] is True
+
+    reapprove = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "approve",
+            "--body",
+            "Looks good.",
+            "--confirm",
+            clean_preview["digest"],
+            "--json",
+        ],
+    )
+    assert reapprove.exit_code == 0 and json.loads(reapprove.stdout)["posted"] is True
+    assert [entry["event"] for entry in posted] == ["APPROVE", "REQUEST_CHANGES", "APPROVE"]
+
+    # Incomplete runs cannot be approved.
+    folder.update_state(status="failed", reason="Final challenge failed")
+    incomplete = runner.invoke(app, [*base_args, "--event", "approve", "--json"])
+    assert incomplete.exit_code == 1
+    assert "did not complete" in incomplete.output
