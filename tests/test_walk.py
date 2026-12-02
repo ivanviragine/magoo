@@ -781,3 +781,179 @@ def test_interactive_walk_can_edit_more_than_once(monkeypatch: pytest.MonkeyPatc
 
     assert result.kept[0].body == "original++"
     assert edit_calls == ["original", "original+"]
+
+
+def test_fetch_delivery_snapshot_reads_paginated_review_threads_and_filters_unsafe_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page1 = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "cur-1"},
+                        "nodes": [
+                            {
+                                "id": "PRRT_open",
+                                "isResolved": False,
+                                "isOutdated": False,
+                                "path": "app.py",
+                                "line": 8,
+                                "originalLine": 8,
+                                "comments": {
+                                    "nodes": [
+                                        {
+                                            "databaseId": 101,
+                                            "url": "https://git.acme.test/acme/base/pull/7#discussion_r101",
+                                            "body": "Watch out for division by zero here.",
+                                            "author": {"login": "alice"},
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    page2 = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [
+                            {
+                                "id": "PRRT_old",
+                                "isResolved": True,
+                                "isOutdated": True,
+                                "path": "app.py",
+                                "line": None,
+                                "originalLine": 6,
+                                "comments": {
+                                    "nodes": [
+                                        {
+                                            "databaseId": 102,
+                                            "url": "javascript:alert(1)",
+                                            "body": "Earlier zero-div concern.",
+                                            "author": {"login": "bob"},
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    responses = iter(
+        [[], [], {"head": {"sha": "abc123"}, "base": {"sha": "base123"}}, page1, page2]
+    )
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(next(responses)), stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/gh")
+    monkeypatch.setattr(walk_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(walk_mod.fetch_review_threads.__globals__["subprocess"], "run", fake_run)
+
+    snapshot = walk_mod.fetch_delivery_snapshot(
+        tmp_path,
+        PullRequestIdentity(7, "acme/base", "abc123", "base123", "git.acme.test"),
+    )
+    assert len(snapshot.review_threads) == 2
+    first, second = snapshot.review_threads
+    assert first.thread_id == "PRRT_open"
+    assert first.state_label == "open"
+    assert first.url == "https://git.acme.test/acme/base/pull/7#discussion_r101"
+    assert second.thread_id == "PRRT_old"
+    assert second.state_label == "resolved, outdated"
+    assert second.is_historical is True
+    assert second.effective_line == 6
+    assert second.url == ""
+    assert any("after=cur-1" in arg for arg in commands[-1])
+
+
+def test_interactive_walk_displays_thread_overlaps_and_allows_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from magoo.report.threads import ReviewThread, ThreadOverlap
+
+    thread = ReviewThread(
+        thread_id="PRRT_1",
+        url="https://github.com/acme/demo/pull/7#discussion_r1",
+        path="app.py",
+        line=8,
+        original_line=8,
+        is_resolved=True,
+        is_outdated=False,
+        author="teammate",
+        excerpt="Zero denominator crashes div().",
+    )
+    overlap = ThreadOverlap(
+        finding_id="F1",
+        thread=thread,
+        reason="Same zero-denominator guard issue in div().",
+        source="semantic",
+        context_note="Historical thread — verify before skipping.",
+    )
+    draft = DraftComment(path="app.py", line=6, body="Please guard b == 0.", finding_id="F1")
+    seen_opts: list[tuple[str, ...]] = []
+
+    def fake_ask(_q: str, opts: tuple[str, ...], default: str = "k") -> str:
+        seen_opts.append(opts)
+        return "r"
+
+    monkeypatch.setattr(walk_mod, "_ask", fake_ask)
+    result = walk_mod.walk_items(
+        [draft],
+        interactive=True,
+        max_comments=5,
+        overlaps={"F1": [overlap]},
+    )
+    assert "r" in seen_opts[0]
+    assert result.kept == []
+    assert len(result.replies) == 1
+    assert result.replies[0].thread_id == "PRRT_1"
+    assert result.replies[0].body == "Please guard b == 0."
+
+
+def test_post_thread_replies_submits_graphql_and_guards_partial_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from magoo.report.threads import ThreadReply
+
+    identity = PullRequestIdentity(7, "acme/base", "head-1", "base-1", "github.com")
+    r1 = ThreadReply(
+        "F1", "PRRT_1", "https://github.com/acme/base/pull/7#r1", "open", "a.py", 1, "one"
+    )
+    r2 = ThreadReply(
+        "F2", "PRRT_2", "https://github.com/acme/base/pull/7#r2", "open", "a.py", 2, "two"
+    )
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/gh")
+
+    reply_ok = {"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "c1"}}}}
+    calls = iter(
+        [
+            SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"head": {"sha": "head-1"}, "base": {"sha": "base-1"}}),
+                stderr="",
+            ),
+            SimpleNamespace(returncode=0, stdout=json.dumps(reply_ok), stderr=""),
+            SimpleNamespace(returncode=1, stdout="", stderr="HTTP 422 Unprocessable Entity"),
+        ]
+    )
+    monkeypatch.setattr(walk_mod.subprocess, "run", lambda *a, **k: next(calls))
+    monkeypatch.setattr(
+        walk_mod.post_thread_reply.__globals__["subprocess"],
+        "run",
+        lambda *a, **k: next(calls),
+    )
+
+    with pytest.raises(walk_mod.UnconfirmedPostError, match="Posted 1 thread reply"):
+        walk_mod.post_thread_replies(tmp_path, identity, [r1, r2])

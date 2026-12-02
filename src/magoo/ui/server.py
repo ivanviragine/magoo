@@ -47,9 +47,15 @@ class _Recipe(_Input):
     revision: str = ""
 
 
+class _ReplyTarget(_Input):
+    thread_id: str = Field(min_length=1, max_length=256)
+    body: str
+
+
 class _PreviewPost(_Input):
     run: int = Field(gt=0)
     bodies: dict[str, str] = Field(default_factory=dict)
+    replies: dict[str, _ReplyTarget] = Field(default_factory=dict)
     review_body: str = ""
     event: ReviewEvent = "COMMENT"
 
@@ -204,6 +210,9 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == "/api/drafts":
                 run_id = int(parse_qs(request.query).get("run", [""])[0])
                 self._json(workspace.drafts(run_id))
+            elif path == "/api/overlaps":
+                run_id = int(parse_qs(request.query).get("run", [""])[0])
+                self._json(workspace.overlaps(run_id))
             elif report:
                 ticket = self.server.report_for_ticket(path.removeprefix("/report/"))
                 if ticket is None:
@@ -254,9 +263,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"reference": reference, "recipes": workspace.recipes()})
             elif self.path == "/api/preview-post":
                 request = _PreviewPost.model_validate_json(body)
+                replies = {
+                    fid: {"thread_id": item.thread_id, "body": item.body}
+                    for fid, item in request.replies.items()
+                }
                 self._json(
                     workspace.preview_post(
-                        request.run, request.bodies, request.review_body, request.event
+                        request.run,
+                        request.bodies,
+                        request.review_body,
+                        request.event,
+                        replies=replies,
                     )
                 )
             elif self.path == "/api/render-markdown":
