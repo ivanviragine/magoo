@@ -29,6 +29,7 @@ from crossby.api import (
     RestrictionChannel,
 )
 
+from magoo.engine import routes
 from magoo.engine.plan import Plan, PlanSeat
 from magoo.engine.runner import AskFn, supports_response_schema
 from magoo.method.prompts import thread_overlap_prompt
@@ -452,24 +453,30 @@ def fetch_review_threads(
     threads: list[ReviewThread] = []
     cursor: str | None = None
     for _ in range(_MAX_GRAPHQL_PAGES):
+        variables: dict[str, object] = {
+            "owner": owner,
+            "name": name,
+            "number": identity.number,
+        }
+        if cursor is not None:
+            variables["after"] = cursor
         cmd = [
             binary,
             "api",
             "--hostname",
             identity.hostname,
             "graphql",
-            "-f",
-            f"query={_THREADS_QUERY}",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"name={name}",
-            "-F",
-            f"number={identity.number}",
+            "--input",
+            "-",
         ]
-        if cursor is not None:
-            cmd.extend(["-F", f"after={cursor}"])
-        proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            input=json.dumps({"query": _THREADS_QUERY, "variables": variables}),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"gh graphql exited with {proc.returncode}")
         try:
@@ -495,14 +502,23 @@ def post_thread_reply(
         "--hostname",
         identity.hostname,
         "graphql",
-        "-f",
-        f"query={_REPLY_MUTATION}",
-        "-F",
-        f"threadId={reply.thread_id}",
-        "-F",
-        f"body={reply.body}",
+        "--input",
+        "-",
     ]
-    proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+    body_payload = json.dumps(
+        {
+            "query": _REPLY_MUTATION,
+            "variables": {"threadId": reply.thread_id, "body": reply.body},
+        }
+    )
+    proc = subprocess.run(
+        cmd,
+        cwd=repo_root,
+        input=body_payload,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or f"gh exited with code {proc.returncode}"
         if any(code in detail for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "422")):
@@ -755,8 +771,22 @@ def detect_thread_overlaps(
     ask_fn = ask or api.ask
     try:
         with tempfile.TemporaryDirectory(prefix="magoo-overlap-") as tmp_dir:
+            tool_id = AIToolID(seat.tool)
+            workspace = api.ProjectWorkspace(path=Path(tmp_dir))
+            actual = routes.route(tool_id, seat.model, project=workspace.path)
+            if set(actual.companies) != set(seat.companies):
+                raise routes.RouteError(
+                    f"provider route changed from {', '.join(seat.companies)} to "
+                    f"{', '.join(actual.companies)}"
+                )
+            if plan.providers is not None:
+                allowed = {p.strip().lower() for p in plan.providers}
+                if not {c.strip().lower() for c in actual.companies}.issubset(allowed):
+                    raise routes.RouteError(
+                        f"provider route {', '.join(actual.companies)} is outside allowlist"
+                    )
             backend = CliBackend(
-                tool=AIToolID(seat.tool),
+                tool=tool_id,
                 model=seat.model or None,
                 effort=EffortLevel(seat.effort) if seat.effort else None,
             )
@@ -768,7 +798,7 @@ def detect_thread_overlaps(
             request = AskRequest(
                 prompt=prompt_text,
                 backend=backend,
-                workspace=api.ProjectWorkspace(path=Path(tmp_dir)),
+                workspace=workspace,
                 timeout_seconds=min(plan.turn_timeout, 90.0),
                 require_blocked=(
                     RestrictionChannel.FILE_EDITS,

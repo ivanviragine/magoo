@@ -852,9 +852,12 @@ def test_fetch_delivery_snapshot_reads_paginated_review_threads_and_filters_unsa
         [[], [], {"head": {"sha": "abc123"}, "base": {"sha": "base123"}}, page1, page2]
     )
     commands: list[list[str]] = []
+    inputs: list[str | None] = []
 
-    def fake_run(command: list[str], **_kwargs: object) -> SimpleNamespace:
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
         commands.append(command)
+        raw_in = kwargs.get("input")
+        inputs.append(raw_in if isinstance(raw_in, str) else None)
         return SimpleNamespace(returncode=0, stdout=json.dumps(next(responses)), stderr="")
 
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/gh")
@@ -875,7 +878,9 @@ def test_fetch_delivery_snapshot_reads_paginated_review_threads_and_filters_unsa
     assert second.is_historical is True
     assert second.effective_line == 6
     assert second.url == ""
-    assert any("after=cur-1" in arg for arg in commands[-1])
+    assert "--input" in commands[-1]
+    assert inputs[-1] is not None
+    assert json.loads(inputs[-1])["variables"]["after"] == "cur-1"
 
 
 def test_interactive_walk_displays_thread_overlaps_and_allows_reply(
@@ -929,7 +934,7 @@ def test_post_thread_replies_submits_graphql_and_guards_partial_failure(
 
     identity = PullRequestIdentity(7, "acme/base", "head-1", "base-1", "github.com")
     r1 = ThreadReply(
-        "F1", "PRRT_1", "https://github.com/acme/base/pull/7#r1", "open", "a.py", 1, "one"
+        "F1", "PRRT_1", "https://github.com/acme/base/pull/7#r1", "open", "a.py", 1, "@alice fix"
     )
     r2 = ThreadReply(
         "F2", "PRRT_2", "https://github.com/acme/base/pull/7#r2", "open", "a.py", 2, "two"
@@ -948,12 +953,24 @@ def test_post_thread_replies_submits_graphql_and_guards_partial_failure(
             SimpleNamespace(returncode=1, stdout="", stderr="HTTP 422 Unprocessable Entity"),
         ]
     )
-    monkeypatch.setattr(walk_mod.subprocess, "run", lambda *a, **k: next(calls))
+    reply_commands: list[tuple[list[str], str | None]] = []
+
+    def fake_reply_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        raw_in = kwargs.get("input")
+        reply_commands.append((command, raw_in if isinstance(raw_in, str) else None))
+        return next(calls)
+
+    monkeypatch.setattr(walk_mod.subprocess, "run", fake_reply_run)
     monkeypatch.setattr(
         walk_mod.post_thread_reply.__globals__["subprocess"],
         "run",
-        lambda *a, **k: next(calls),
+        fake_reply_run,
     )
 
     with pytest.raises(walk_mod.UnconfirmedPostError, match="Posted 1 thread reply"):
         walk_mod.post_thread_replies(tmp_path, identity, [r1, r2])
+    # Leading '@' body is passed via JSON stdin rather than -F @filename.
+    cmd1, body1 = reply_commands[1]
+    assert "--input" in cmd1 and "-F" not in cmd1
+    assert body1 is not None
+    assert json.loads(body1)["variables"]["body"] == "@alice fix"

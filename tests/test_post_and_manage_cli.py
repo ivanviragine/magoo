@@ -1277,3 +1277,30 @@ def test_post_detects_semantic_and_historical_thread_overlaps_and_confirms_threa
     audit = post_mod.previous_posts(folder)
     assert audit[-1]["replies"] == 1
     assert audit[-1]["reply_threads"] == ["PRRT_open"]
+
+    # Live provider route change refuses semantic model call and falls back to lexical hints.
+    from magoo.engine import routes as routes_mod
+
+    monkeypatch.setattr(
+        routes_mod,
+        "route",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            routes_mod.RouteError("custom ANTHROPIC_BASE_URL rejected")
+        ),
+    )
+    called_after_route_change: list[str] = []
+
+    def _should_not_run(req: AskRequest) -> AskResult:
+        called_after_route_change.append(req.prompt)
+        return fake_overlap_ask(req)
+
+    fallback_preview = post_mod.execute_post(
+        folder,
+        repo_root=repo_with_branch,
+        preview_only=True,
+        overlap_ask=_should_not_run,
+    )
+    assert called_after_route_change == []
+    assert any("ANTHROPIC_BASE_URL" in w for w in fallback_preview["warnings"])
+    assert "F1" in fallback_preview["overlaps"]
+    assert fallback_preview["overlaps"]["F1"][0]["source"] == "heuristic"
