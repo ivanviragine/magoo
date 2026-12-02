@@ -28,6 +28,7 @@ const reviewBody = $("review-body");
 let comments;
 let draftRows = [];
 let approval;
+let previewContext;
 let preparingPreview = false;
 let noticeTimeout;
 
@@ -743,6 +744,7 @@ async function previewPost(bodies, eventChoice = "COMMENT") {
   const run = commentRun;
   const request = navigation;
   const body = reviewBody.value;
+  previewContext = {run, bodies, reviewBody: body};
   try {
     const result = await api("preview-post", {
       run,
@@ -790,17 +792,20 @@ async function previewPost(bodies, eventChoice = "COMMENT") {
 $("confirm-event").addEventListener("change", async () => {
   const nextEvent = $("confirm-event").value;
   const previous = approval;
-  if (!previous || previous.event === nextEvent) return;
+  const context = previous || previewContext;
+  if (!context || previous?.event === nextEvent) return;
   approval = undefined;
   $("send-review").disabled = true;
   $("confirm-error").textContent = "";
   $("review-event").value = nextEvent;
-  try {
-    await api("cancel-post", {run: previous.run, approval: previous.token});
-  } catch (error) {
-    notify(error.message);
+  if (previous) {
+    try {
+      await api("cancel-post", {run: previous.run, approval: previous.token});
+    } catch (error) {
+      notify(error.message);
+    }
   }
-  await previewPost(previous.bodies, nextEvent);
+  await previewPost(context.bodies, nextEvent);
 });
 
 command($("copy-preview"), () => copy($("payload-source").querySelector("pre").textContent));
@@ -808,6 +813,7 @@ $("cancel-post").onclick = () => $("confirm-post").close();
 $("confirm-post").addEventListener("close", () => {
   const batch = approval;
   approval = undefined;
+  previewContext = undefined;
   if (batch) {
     api("cancel-post", {run: batch.run, approval: batch.token})
       .catch(error => notify(error.message));

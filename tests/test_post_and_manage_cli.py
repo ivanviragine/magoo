@@ -1009,6 +1009,61 @@ def test_post_explicit_approve_and_request_changes_confirmation_and_safety(
     assert recorded[-1]["commit_id"] == "head-sha-1"
     assert recorded[-1]["digest"] == clean_preview["digest"]
 
+    # Immediate identical retry is deduplicated, but an intervening Request changes can be
+    # superseded by returning to Approve with the original digest.
+    retry_same = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "approve",
+            "--body",
+            "Looks good.",
+            "--confirm",
+            clean_preview["digest"],
+            "--json",
+        ],
+    )
+    assert retry_same.exit_code == 0
+    assert json.loads(retry_same.stdout)["status"] == "duplicate"
+    assert len(posted) == 1
+
+    rc_clean_preview = json.loads(
+        runner.invoke(
+            app, [*base_args, "--event", "request-changes", "--body", "Wait.", "--json"]
+        ).stdout
+    )
+    rc_clean_post = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "request-changes",
+            "--body",
+            "Wait.",
+            "--confirm",
+            rc_clean_preview["digest"],
+            "--json",
+        ],
+    )
+    assert rc_clean_post.exit_code == 0 and json.loads(rc_clean_post.stdout)["posted"] is True
+
+    reapprove = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "approve",
+            "--body",
+            "Looks good.",
+            "--confirm",
+            clean_preview["digest"],
+            "--json",
+        ],
+    )
+    assert reapprove.exit_code == 0 and json.loads(reapprove.stdout)["posted"] is True
+    assert [entry["event"] for entry in posted] == ["APPROVE", "REQUEST_CHANGES", "APPROVE"]
+
     # Incomplete runs cannot be approved.
     folder.update_state(status="failed", reason="Final challenge failed")
     incomplete = runner.invoke(app, [*base_args, "--event", "approve", "--json"])

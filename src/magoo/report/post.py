@@ -80,6 +80,26 @@ def previous_posts(run: store.RunFolder) -> list[dict[str, Any]]:
     return out
 
 
+def _is_duplicate_submission(
+    previous: list[dict[str, Any]],
+    *,
+    identity: PullRequestIdentity,
+    digest: str,
+    event: walk_mod.ReviewEvent,
+) -> bool:
+    if event == "COMMENT":
+        return any(item.get("digest") == digest for item in previous)
+    for item in reversed(previous):
+        same_target = (
+            item.get("base_nwo"),
+            item.get("pr"),
+            item.get("hostname", "github.com"),
+        ) == (identity.base_nwo, identity.number, identity.hostname)
+        if same_target and item.get("event") in {"APPROVE", "REQUEST_CHANGES"}:
+            return item.get("digest") == digest
+    return False
+
+
 def _record_post(
     run: store.RunFolder,
     *,
@@ -668,7 +688,9 @@ def execute_post(
     audit_error = None
     try:
         with store.run_lock(run, "post"):
-            if any(item.get("digest") == digest for item in previous_posts(run)):
+            if _is_duplicate_submission(
+                previous_posts(run), identity=identity, digest=digest, event=review_event
+            ):
                 return {
                     "run": run.id,
                     "posted": False,
