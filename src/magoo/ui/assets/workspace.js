@@ -29,6 +29,7 @@ let comments;
 let draftRows = [];
 let approval;
 let previewContext;
+let previewSeq = 0;
 let preparingPreview = false;
 let noticeTimeout;
 
@@ -736,9 +737,12 @@ $("review-event").addEventListener("change", () => {
 async function previewPost(bodies, eventChoice = "COMMENT") {
   if (preparingPreview || !comments.posting_available ||
       Object.values(bodies).some(body => !body.trim())) return;
+  const seq = ++previewSeq;
   preparingPreview = true;
   $("preview-post").textContent = "Preparing preview…";
   $("send-review").disabled = true;
+  $("confirm-event").disabled = true;
+  $("review-event").disabled = true;
   updateCommentCount();
   commentError();
   const run = commentRun;
@@ -752,7 +756,7 @@ async function previewPost(bodies, eventChoice = "COMMENT") {
       review_body: body,
       event: eventChoice,
     });
-    if (request !== navigation) {
+    if (request !== navigation || seq !== previewSeq) {
       if (result.approval) await api("cancel-post", {run, approval: result.approval});
       return;
     }
@@ -775,7 +779,7 @@ async function previewPost(bodies, eventChoice = "COMMENT") {
     $("send-review").disabled = false;
     if (!$("confirm-post").open) $("confirm-post").showModal();
   } catch (error) {
-    if (request === navigation) {
+    if (request === navigation && seq === previewSeq) {
       if ($("confirm-post").open) {
         $("confirm-error").textContent = error.message;
       } else {
@@ -783,19 +787,25 @@ async function previewPost(bodies, eventChoice = "COMMENT") {
       }
     }
   } finally {
-    preparingPreview = false;
-    $("preview-post").textContent = "Preview GitHub review";
-    updateCommentCount();
+    if (seq === previewSeq) {
+      preparingPreview = false;
+      $("preview-post").textContent = "Preview GitHub review";
+      $("confirm-event").disabled = false;
+      $("review-event").disabled = false;
+      updateCommentCount();
+    }
   }
 }
 
 $("confirm-event").addEventListener("change", async () => {
+  if (preparingPreview) return;
   const nextEvent = $("confirm-event").value;
   const previous = approval;
   const context = previous || previewContext;
   if (!context || previous?.event === nextEvent) return;
   approval = undefined;
   $("send-review").disabled = true;
+  $("confirm-event").disabled = true;
   $("confirm-error").textContent = "";
   $("review-event").value = nextEvent;
   if (previous) {
@@ -811,9 +821,13 @@ $("confirm-event").addEventListener("change", async () => {
 command($("copy-preview"), () => copy($("payload-source").querySelector("pre").textContent));
 $("cancel-post").onclick = () => $("confirm-post").close();
 $("confirm-post").addEventListener("close", () => {
+  previewSeq++;
   const batch = approval;
   approval = undefined;
   previewContext = undefined;
+  preparingPreview = false;
+  $("confirm-event").disabled = false;
+  $("review-event").disabled = false;
   if (batch) {
     api("cancel-post", {run: batch.run, approval: batch.token})
       .catch(error => notify(error.message));
