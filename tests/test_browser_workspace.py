@@ -557,3 +557,96 @@ def test_browser_explicit_approve_clean_run_and_request_changes_confirmation(
     assert posted[-1]["event"] == "APPROVE"
     assert posted[-1]["comments"] == []
     assert posted[-1]["body"] == "Clean review."
+
+
+def test_browser_thread_overlaps_and_explicit_thread_reply_confirmation(
+    server: ReviewServer,
+    services: tuple[dict[str, str], list[dict[str, object]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from magoo.report.threads import ReviewThread, ThreadReply
+
+    current, posted = services
+    assert _request(server, "/api/preview", {"tab": 1, "target": "123", "tool": "claude"})[0] == 202
+    _wait_for_worker(server, 1)
+    job = server.workspace.review_tabs()[0]
+    assert _request(server, "/api/start", {"tab": 1, "preview": job["preview"]})[0] == 202
+    _wait_for_worker(server, 1)
+    run_id = server.workspace.review_tabs()[0]["run"]
+
+    thread = ReviewThread(
+        thread_id="PRRT_ui_1",
+        url="https://github.com/acme/demo/pull/123#discussion_r99",
+        path="app.py",
+        line=6,
+        original_line=6,
+        is_resolved=True,
+        is_outdated=False,
+        author="reviewer",
+        excerpt="Division by zero in div() when denominator b is 0.",
+    )
+    monkeypatch.setattr(
+        walk,
+        "fetch_delivery_snapshot",
+        lambda _root, _identity: walk.DeliverySnapshot(
+            current["head"], current["base"], [], [], [thread]
+        ),
+    )
+    replies_sent: list[list[ThreadReply]] = []
+    monkeypatch.setattr(
+        walk,
+        "post_thread_replies",
+        lambda _root, _identity, replies, **_kw: replies_sent.append(list(replies)),
+    )
+    # Disable semantic network call in workspace test by falling back to heuristic overlap.
+    from magoo.report import threads as threads_mod
+
+    orig_detect = threads_mod.detect_thread_overlaps
+    monkeypatch.setattr(
+        threads_mod,
+        "detect_thread_overlaps",
+        lambda drafts, threads, **kw: orig_detect(drafts, threads, **{**kw, "semantic": False}),
+    )
+
+    status, overlap_resp = _request(server, f"/api/overlaps?run={run_id}")
+    assert status == 200, overlap_resp
+    f1_overlaps = overlap_resp["overlaps"]["F1"]
+    assert len(f1_overlaps) == 1
+    assert f1_overlaps[0]["thread_id"] == "PRRT_ui_1"
+    assert f1_overlaps[0]["state"] == "resolved"
+    assert "Historical thread" in f1_overlaps[0]["context_note"]
+
+    # Rejects putting F1 in both new bodies and replies.
+    conflict_status, _ = _request(
+        server,
+        "/api/preview-post",
+        {
+            "run": run_id,
+            "bodies": {"F1": "New draft"},
+            "replies": {"F1": {"thread_id": "PRRT_ui_1", "body": "Reply text"}},
+        },
+    )
+    assert conflict_status == 400
+
+    # Preview and confirm explicit reply on existing thread.
+    status, preview = _request(
+        server,
+        "/api/preview-post",
+        {
+            "run": run_id,
+            "bodies": {},
+            "replies": {"F1": {"thread_id": "PRRT_ui_1", "body": "Still reproduces on this head."}},
+        },
+    )
+    assert status == 200, preview
+    assert preview["replies"] == 1
+    assert "Reply on existing thread (resolved)" in preview["markdown"]
+
+    status, delivered = _request(
+        server, "/api/post", {"run": run_id, "approval": preview["approval"]}
+    )
+    assert status == 200 and delivered["posted"] is True
+    assert posted == []
+    assert len(replies_sent) == 1
+    assert replies_sent[0][0].thread_id == "PRRT_ui_1"
+    assert replies_sent[0][0].body == "Still reproduces on this head."

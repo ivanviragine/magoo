@@ -20,6 +20,7 @@ from magoo.method.schemas import (
     ReconcileClassifyOutput,
     ReconcileOverlap,
     ReviewerOutput,
+    ThreadOverlapOutput,
     extract_json_object,
     strict_json_schema,
 )
@@ -62,6 +63,7 @@ def test_all_nine_review_skill_lenses_present_and_normalizable() -> None:
         QuickChallengeClassifyOutput,
         FinalChallengeOutput,
         DigOutput,
+        ThreadOverlapOutput,
     ],
 )
 def test_strict_json_schemas_enforce_closed_objects_and_all_required(model_cls: type[Any]) -> None:

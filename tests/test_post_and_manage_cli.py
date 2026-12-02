@@ -1105,3 +1105,202 @@ def test_post_explicit_approve_and_request_changes_confirmation_and_safety(
     incomplete = runner.invoke(app, [*base_args, "--event", "approve", "--json"])
     assert incomplete.exit_code == 1
     assert "did not complete" in incomplete.output
+
+
+def test_post_detects_semantic_and_historical_thread_overlaps_and_confirms_thread_reply(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from crossby.api import AskResult, AskStatus, CliProvenance, JsonOutput, UsageReport
+
+    from magoo.report import post as post_mod
+    from magoo.report.threads import ReviewThread, ThreadReply
+
+    folder = _seed_pr_run(repo_with_branch, tmp_path, priority="P1")
+    open_thread = ReviewThread(
+        thread_id="PRRT_open",
+        url="https://github.com/acme/demo/pull/42#discussion_r10",
+        path="app.py",
+        line=8,
+        original_line=8,
+        is_resolved=False,
+        is_outdated=False,
+        author="teammate",
+        excerpt="Denominator b can be zero here and crash div().",
+    )
+    historical_thread = ReviewThread(
+        thread_id="PRRT_old",
+        url="https://github.com/acme/demo/pull/42#discussion_r9",
+        path="app.py",
+        line=None,
+        original_line=6,
+        is_resolved=True,
+        is_outdated=True,
+        author="teammate",
+        excerpt="Earlier zero division in div().",
+    )
+    unrelated_thread = ReviewThread(
+        thread_id="PRRT_unrelated",
+        url="https://github.com/acme/demo/pull/42#discussion_r11",
+        path="docs/readme.md",
+        line=120,
+        original_line=120,
+        is_resolved=False,
+        is_outdated=False,
+        author="teammate",
+        excerpt="Typo in installation heading.",
+    )
+    snapshot = walk_mod.DeliverySnapshot(
+        current_head_sha="head-sha-1",
+        current_base_sha="base-sha-1",
+        review_comments=[],
+        review_bodies=[],
+        review_threads=[open_thread, historical_thread, unrelated_thread],
+    )
+    monkeypatch.setattr(walk_mod, "fetch_delivery_snapshot", lambda *_: snapshot)
+    posted_reviews: list[dict[str, object]] = []
+    posted_replies: list[list[ThreadReply]] = []
+    monkeypatch.setattr(
+        walk_mod, "post_review", lambda _r, _i, payload: posted_reviews.append(payload)
+    )
+    monkeypatch.setattr(
+        walk_mod,
+        "post_thread_replies",
+        lambda _r, _i, replies, **_kw: posted_replies.append(list(replies)),
+    )
+
+    seen_prompts: list[str] = []
+
+    def fake_overlap_ask(request: AskRequest) -> AskResult:
+        seen_prompts.append(request.prompt)
+        return AskResult(
+            status=AskStatus.SUCCEEDED,
+            output=JsonOutput(
+                value={
+                    "matches": [
+                        {
+                            "finding_id": "F1",
+                            "thread_id": "PRRT_open",
+                            "likely_overlap": True,
+                            "reason": "Both flag missing zero denominator guard in div().",
+                        },
+                        {
+                            "finding_id": "F1",
+                            "thread_id": "PRRT_old",
+                            "likely_overlap": True,
+                            "reason": "Earlier resolved thread raised the same zero division bug.",
+                        },
+                        {
+                            "finding_id": "F1",
+                            "thread_id": "PRRT_invented",
+                            "likely_overlap": True,
+                            "reason": "Should be ignored because it was not a candidate.",
+                        },
+                    ]
+                }
+            ),
+            duration_seconds=0.1,
+            usage=UsageReport(tool_steps=0, source="test"),
+            provenance=CliProvenance(tool=request.backend.tool, installed_version="1.0.0"),
+            delivery="prompt",
+        )
+
+    preview = post_mod.execute_post(
+        folder,
+        repo_root=repo_with_branch,
+        preview_only=True,
+        overlap_ask=fake_overlap_ask,
+    )
+    assert preview["status"] == "needs_confirmation"
+    assert len(seen_prompts) == 1
+    assert "<untrusted-pr-threads>" in seen_prompts[0]
+    assert "PRRT_open" in seen_prompts[0]
+    assert "PRRT_old" in seen_prompts[0]
+    # Unrelated thread excerpt must never be sent to the model.
+    assert "PRRT_unrelated" not in seen_prompts[0]
+    assert "Typo in installation heading" not in seen_prompts[0]
+
+    overlaps = preview["overlaps"]["F1"]
+    assert [o["thread_id"] for o in overlaps] == ["PRRT_open", "PRRT_old"]
+    assert overlaps[0]["state"] == "open"
+    assert overlaps[0]["context_note"] == ""
+    assert overlaps[1]["state"] == "resolved, outdated"
+    assert "Historical thread" in overlaps[1]["context_note"]
+    assert "Likely overlap with existing PR review threads" in preview["markdown"]
+
+    # CLI --reply binds outbound thread reply into preview, digest, confirmation, and audit log.
+    runner = CliRunner()
+    base_args = ["post", str(folder.id), "-C", str(repo_with_branch)]
+
+    # --auto refuses replying on existing threads.
+    auto_reply = runner.invoke(app, [*base_args, "--reply", "F1=PRRT_open", "--auto", "--json"])
+    assert auto_reply.exit_code == 1
+    assert "cannot reply on existing PR threads" in auto_reply.output
+
+    # Unknown thread ID is rejected.
+    bad_thread = runner.invoke(
+        app, [*base_args, "--reply", "F1=PRRT_nonexistent", "--no-semantic-overlap", "--json"]
+    )
+    assert bad_thread.exit_code == 1
+    assert "was not found" in bad_thread.output
+
+    reply_preview_res = runner.invoke(
+        app, [*base_args, "--reply", "F1=PRRT_open", "--no-semantic-overlap", "--json"]
+    )
+    assert reply_preview_res.exit_code == 0, reply_preview_res.output
+    reply_preview = json.loads(reply_preview_res.stdout)
+    assert reply_preview["status"] == "needs_confirmation"
+    assert reply_preview["replies"] == 1
+    assert "Reply on existing thread (open)" in reply_preview["markdown"]
+    assert "https://github.com/acme/demo/pull/42#discussion_r10" in reply_preview["markdown"]
+    assert "--reply F1=PRRT_open" in reply_preview["confirm_command"]
+
+    # Confirming with exact digest posts ONLY the thread reply (no empty PR review).
+    confirm_res = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--reply",
+            "F1=PRRT_open",
+            "--no-semantic-overlap",
+            "--confirm",
+            reply_preview["digest"],
+            "--json",
+        ],
+    )
+    assert confirm_res.exit_code == 0, confirm_res.output
+    confirm_data = json.loads(confirm_res.stdout)
+    assert confirm_data["posted"] is True
+    assert confirm_data["replies"] == 1
+    assert posted_reviews == []
+    assert len(posted_replies) == 1
+    assert posted_replies[0][0].thread_id == "PRRT_open"
+    audit = post_mod.previous_posts(folder)
+    assert audit[-1]["replies"] == 1
+    assert audit[-1]["reply_threads"] == ["PRRT_open"]
+
+    # Live provider route change refuses semantic model call and falls back to lexical hints.
+    from magoo.engine import routes as routes_mod
+
+    monkeypatch.setattr(
+        routes_mod,
+        "route",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            routes_mod.RouteError("custom ANTHROPIC_BASE_URL rejected")
+        ),
+    )
+    called_after_route_change: list[str] = []
+
+    def _should_not_run(req: AskRequest) -> AskResult:
+        called_after_route_change.append(req.prompt)
+        return fake_overlap_ask(req)
+
+    fallback_preview = post_mod.execute_post(
+        folder,
+        repo_root=repo_with_branch,
+        preview_only=True,
+        overlap_ask=_should_not_run,
+    )
+    assert called_after_route_change == []
+    assert any("ANTHROPIC_BASE_URL" in w for w in fallback_preview["warnings"])
+    assert "F1" in fallback_preview["overlaps"]
+    assert fallback_preview["overlaps"]["F1"][0]["source"] == "heuristic"

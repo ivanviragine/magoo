@@ -284,6 +284,17 @@ class DigOutput(_StrictModel):
     rationale: NonEmpty
 
 
+class ThreadOverlapMatch(_StrictModel):
+    finding_id: NonEmpty
+    thread_id: NonEmpty
+    likely_overlap: bool
+    reason: NonEmpty
+
+
+class ThreadOverlapOutput(_StrictModel):
+    matches: list[ThreadOverlapMatch]
+
+
 # --- Strict JSON Schema normalization & JSON extraction --------------------
 
 

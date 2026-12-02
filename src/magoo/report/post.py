@@ -21,6 +21,7 @@ from magoo.method.artifacts import (
 from magoo.method.artifacts import (
     render_comments_draft_md,
 )
+from magoo.report import threads as threads_mod
 from magoo.report import walk as walk_mod
 from magoo.report.diff import DiffIndex
 from magoo.report.markdown import render_markdown
@@ -50,13 +51,21 @@ class PostPlan:
     markdown: str
 
 
-def post_digest(payload: dict[str, object], identity: PullRequestIdentity | None) -> str:
-    """Digest of the outbound GitHub review payload and its pinned destination."""
+def post_digest(
+    payload: dict[str, object],
+    identity: PullRequestIdentity | None,
+    *,
+    replies: list[threads_mod.ThreadReply] | None = None,
+) -> str:
+    """Digest of the outbound GitHub review payload, thread replies, and pinned destination."""
     destination = asdict(identity) if identity else None
     if destination and destination["comparison_base_sha"] is None:
         del destination["comparison_base_sha"]
+    envelope: dict[str, object] = {"destination": destination, "payload": payload}
+    if replies:
+        envelope["replies"] = [reply.to_payload() for reply in replies]
     encoded = json.dumps(
-        {"destination": destination, "payload": payload},
+        envelope,
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -107,8 +116,9 @@ def _record_post(
     digest: str,
     count: int,
     event: walk_mod.ReviewEvent = "COMMENT",
+    reply_threads: list[str] | None = None,
 ) -> None:
-    entry = {
+    entry: dict[str, Any] = {
         "at": store.now(),
         "pr": identity.number,
         "base_nwo": identity.base_nwo,
@@ -118,6 +128,9 @@ def _record_post(
         "digest": digest,
         "items": count,
     }
+    if reply_threads:
+        entry["replies"] = len(reply_threads)
+        entry["reply_threads"] = reply_threads
     with run.posts.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
@@ -205,7 +218,8 @@ def review_items(
             items.append(
                 walk_mod.BodyNote(
                     body=f"**{finding.priority} {finding.id} `{finding.location}`** — "
-                    f"{finding.title}. {finding.evidence} **Action:** {finding.action}"
+                    f"{finding.title}. {finding.evidence} **Action:** {finding.action}",
+                    finding_id=finding.id,
                 )
             )
     return items
@@ -287,17 +301,130 @@ def load_draft_review(
     return cap, list(zip(findings, drafts, strict=True))
 
 
+def _draft_summaries(
+    items: list[walk_mod.DraftComment | walk_mod.BodyNote],
+    findings_by_id: dict[str, Finding],
+) -> list[threads_mod.DraftSummary]:
+    summaries: list[threads_mod.DraftSummary] = []
+    for item in items:
+        fid = item.finding_id
+        if not fid:
+            continue
+        if isinstance(item, walk_mod.DraftComment):
+            path: str | None = item.path
+            line: int | None = item.line
+        else:
+            finding = findings_by_id.get(fid)
+            anchor = walk_mod.parse_anchor(finding.location) if finding else None
+            path = anchor[0] if anchor else None
+            line = anchor[1] if anchor else None
+        summaries.append(threads_mod.DraftSummary(key=fid, path=path, line=line, body=item.body))
+    return summaries
+
+
+def load_thread_overlaps(
+    run: store.RunFolder,
+    *,
+    repo_root: Path,
+    semantic: bool = True,
+    ask: Any = None,
+) -> dict[str, Any]:
+    """Compare a completed PR run's open drafts with existing PR review threads."""
+    plan = Plan.model_validate(store.read_json(run.plan))
+    try:
+        outcome = load_completed_outcome(run)
+    except FindingError as exc:
+        raise PostServiceError(str(exc)) from None
+    identity = pr_identity_from_run(run)
+    _check_browser_destination(plan, identity)
+    assert identity is not None
+    if identity.comparison_base_sha is not None:
+        return {"overlaps": {}, "warning": None}
+    try:
+        snapshot = walk_mod.fetch_delivery_snapshot(repo_root, identity)
+        walk_mod.require_reviewed_snapshot(
+            identity, snapshot.current_head_sha, snapshot.current_base_sha
+        )
+    except walk_mod.PostError as exc:
+        raise PostServiceError(str(exc)) from None
+
+    cap = int(plan.reporting.get("max_comments") or 10)
+    findings = [f for f in outcome.findings if f.status == "open"]
+    if not findings or not snapshot.review_threads:
+        return {"overlaps": {}, "warning": None}
+    items = prepared_drafts(
+        run,
+        findings,
+        cap=max(cap, len(findings)),
+        saved_cap=cap,
+        use_saved=True,
+        supplement_unsaved=True,
+        expected_diff_sha256=plan.target.diff_sha256,
+    )
+    findings_by_id = {f.id: f for f in findings}
+    overlaps, warning = threads_mod.detect_thread_overlaps(
+        _draft_summaries(items, findings_by_id),
+        snapshot.review_threads,
+        plan=plan,
+        ask=ask,
+        semantic=semantic,
+    )
+    return {
+        "overlaps": {
+            fid: [entry.to_dict() for entry in entries] for fid, entries in overlaps.items()
+        },
+        "warning": warning,
+    }
+
+
+def _reply_preview_parts(replies: list[threads_mod.ThreadReply]) -> list[str]:
+    parts: list[str] = []
+    for reply in replies:
+        loc = f"`{reply.path}:{reply.line}`" if reply.line is not None else f"`{reply.path}`"
+        link = f" · [{reply.thread_url}]({reply.thread_url})" if reply.thread_url else ""
+        parts.append(
+            f"#### Reply on existing thread ({reply.thread_state}) · {loc}{link}\n\n{reply.body}"
+        )
+    return parts
+
+
+def _overlap_preview_parts(
+    overlaps: dict[str, list[threads_mod.ThreadOverlap]],
+    *,
+    replied_ids: set[str],
+) -> list[str]:
+    lines: list[str] = []
+    for fid, entries in overlaps.items():
+        if fid.upper() in replied_ids:
+            continue
+        for entry in entries:
+            thread = entry.thread
+            link = f" ([open thread]({thread.url}))" if thread.url else ""
+            note = f" _{entry.context_note}_" if entry.context_note else ""
+            lines.append(
+                f"- **{fid}** ↔ `{thread.location_label}` (**{thread.state_label}**){link}: "
+                f"{entry.reason}{note}"
+            )
+    if not lines:
+        return []
+    return ["#### Likely overlap with existing PR review threads\n\n" + "\n".join(lines)]
+
+
 def _build_preview_markdown(
     *,
     destination: str,
     commit_id: str,
     event: walk_mod.ReviewEvent,
     preview_parts: list[str],
+    has_review: bool = True,
+    reply_count: int = 0,
 ) -> str:
-    action = walk_mod.review_event_label(event)
+    action = walk_mod.review_event_label(event) if has_review else "Thread replies only"
+    event_note = f" (`{event}`)" if has_review else ""
+    reply_note = f" · **Thread replies:** {reply_count}" if reply_count else ""
     header = (
         f"Review for {destination}\n\n"
-        f"**Action:** {action} (`{event}`) · **Reviewed commit:** `{commit_id}`"
+        f"**Action:** {action}{event_note}{reply_note} · **Reviewed commit:** `{commit_id}`"
     )
     parts = [header, *preview_parts]
     if not preview_parts:
@@ -321,6 +448,10 @@ def execute_post(
     review_body: str = "",
     preview_only: bool = False,
     event: str = "COMMENT",
+    reply_targets: dict[str, str] | None = None,
+    reply_bodies: dict[str, str] | None = None,
+    semantic_overlap: bool = True,
+    overlap_ask: Any = None,
 ) -> dict[str, Any]:
     """Preview, optionally walk, and post a completed run's findings as ONE batched PR review."""
     try:
@@ -333,17 +464,65 @@ def execute_post(
             "Preview and explicitly confirm Approve or Request changes."
         )
 
+    normalized_replies: dict[str, str] = {}
+    for raw_fid, raw_tid in (reply_targets or {}).items():
+        fid = raw_fid.strip().upper()
+        tid = raw_tid.strip()
+        if not fid or not tid:
+            raise PostServiceError("Reply mappings must use the form FINDING_ID=THREAD_ID.")
+        normalized_replies[fid] = tid
+    normalized_reply_bodies = {
+        k.strip().upper(): v for k, v in (reply_bodies or {}).items() if k.strip()
+    }
+    if auto and normalized_replies:
+        raise PostServiceError(
+            "Unattended delivery (--auto) cannot reply on existing PR threads. "
+            "Preview and explicitly confirm thread replies."
+        )
+    if markdown_only and normalized_replies:
+        raise PostServiceError("`--reply` cannot be combined with `--markdown`.")
+
     plan = Plan.model_validate(store.read_json(run.plan))
     try:
         outcome = load_completed_outcome(run)
     except FindingError as exc:
         raise PostServiceError(str(exc)) from None
 
-    selected = _select_findings(outcome, finding_ids, include_p2=include_p2)
+    effective_finding_ids = finding_ids
+    if normalized_replies:
+        if edited_bodies is not None:
+            overlap_ids = {k.strip().upper() for k in edited_bodies} & set(normalized_replies)
+            if overlap_ids:
+                raise PostServiceError(
+                    "A finding cannot be posted as both a new draft and a thread reply: "
+                    + ", ".join(sorted(overlap_ids))
+                )
+            combined_ids = list(edited_bodies) + [
+                fid for fid in normalized_replies if fid not in {k.upper() for k in edited_bodies}
+            ]
+            effective_finding_ids = combined_ids
+        elif effective_finding_ids is not None:
+            seen_upper = {fid.strip().upper() for fid in effective_finding_ids}
+            effective_finding_ids = [
+                *effective_finding_ids,
+                *(fid for fid in normalized_replies if fid not in seen_upper),
+            ]
+        else:
+            # Default selection plus any explicitly targeted reply finding (e.g. a P2).
+            default_selected = _select_findings(outcome, None, include_p2=include_p2)
+            seen_upper = {f.id.upper() for f in default_selected}
+            effective_finding_ids = [
+                *(f.id for f in default_selected),
+                *(fid for fid in normalized_replies if fid not in seen_upper),
+            ]
+
+    selected = _select_findings(outcome, effective_finding_ids, include_p2=include_p2)
     saved_cap = int(plan.reporting.get("max_comments") or 10)
     cap = max_comments or saved_cap
-    allows_empty_items = review_event == "APPROVE" or (
-        review_event == "REQUEST_CHANGES" and bool(review_body.strip())
+    allows_empty_items = (
+        review_event == "APPROVE"
+        or (review_event == "REQUEST_CHANGES" and bool(review_body.strip()))
+        or (review_event == "COMMENT" and bool(normalized_replies))
     )
     if not selected and not allows_empty_items:
         if edited_bodies is not None:
@@ -377,6 +556,7 @@ def execute_post(
         }
 
     findings_by_id = {f.id: f for f in selected}
+    findings_by_upper = {f.id.upper(): f for f in selected}
     items = (
         prepared_drafts(
             run,
@@ -384,23 +564,52 @@ def execute_post(
             cap=cap,
             saved_cap=saved_cap,
             use_saved=finding_ids is None or edited_bodies is not None,
-            supplement_unsaved=include_p2 or edited_bodies is not None,
+            supplement_unsaved=include_p2 or edited_bodies is not None or bool(normalized_replies),
             expected_diff_sha256=plan.target.diff_sha256 if edited_bodies is not None else None,
         )
         if selected
         else []
     )
     if edited_bodies is not None:
-        if set(edited_bodies) != set(findings_by_id):
+        expected_ids = {f.id.upper() for f in selected}
+        supplied_ids = {k.strip().upper() for k in edited_bodies} | set(normalized_replies)
+        if supplied_ids != expected_ids:
             raise PostServiceError("Select the exact open findings to include.")
-        if len(edited_bodies) > cap or any(not body.strip() for body in edited_bodies.values()):
+        total_selected = len(edited_bodies) + len(normalized_replies)
+        if total_selected > cap or any(not body.strip() for body in edited_bodies.values()):
             raise PostServiceError(f"Select up to {cap} findings with nonempty comments.")
+        if any(
+            not (normalized_reply_bodies.get(fid, "")).strip()
+            for fid in normalized_replies
+            if fid in normalized_reply_bodies
+        ):
+            raise PostServiceError("Reply comments must be nonempty.")
         if not preview_only and confirm_digest is None:
             raise PostServiceError("Preview the edited review before posting.")
+        edited_upper = {k.strip().upper(): v for k, v in edited_bodies.items()}
         items = [
-            replace(item, body=edited_bodies[finding.id])
+            replace(
+                item,
+                body=edited_upper[finding.id.upper()]
+                if finding.id.upper() in edited_upper
+                else normalized_reply_bodies.get(finding.id.upper(), item.body),
+            )
             for finding, item in zip(selected, items, strict=True)
         ]
+
+    # Split explicitly targeted thread replies from new review drafts.
+    reply_draft_bodies: dict[str, str] = {}
+    new_items: list[walk_mod.DraftComment | walk_mod.BodyNote] = []
+    for finding, item in zip(selected, items, strict=True):
+        fid_upper = finding.id.upper()
+        if fid_upper in normalized_replies:
+            body_text = normalized_reply_bodies.get(fid_upper, item.body)
+            if not body_text.strip():
+                raise PostServiceError(f"Reply comment for `{finding.id}` cannot be empty.")
+            reply_draft_bodies[finding.id] = body_text
+        else:
+            new_items.append(item)
+    items = new_items
 
     identity = pr_identity_from_run(run)
     if edited_bodies is not None:
@@ -455,8 +664,40 @@ def execute_post(
     except walk_mod.PostError as exc:
         raise PostServiceError(str(exc)) from None
 
+    # Validate explicitly requested reply threads against the live PR snapshot.
+    threads_by_id = {thread.thread_id: thread for thread in snapshot.review_threads}
+    explicit_replies: list[threads_mod.ThreadReply] = []
+    for fid_upper, thread_id in normalized_replies.items():
+        finding = findings_by_upper[fid_upper]
+        thread = threads_by_id.get(thread_id)
+        if thread is None:
+            raise PostServiceError(
+                f"Review thread `{thread_id}` was not found on PR "
+                f"{identity.base_nwo}#{identity.number}."
+            )
+        explicit_replies.append(
+            threads_mod.ThreadReply(
+                finding_id=finding.id,
+                thread_id=thread.thread_id,
+                thread_url=thread.url,
+                thread_state=thread.state_label,
+                path=thread.path,
+                line=thread.effective_line,
+                body=reply_draft_bodies[finding.id],
+            )
+        )
+
+    if len(explicit_replies) > cap:
+        raise PostServiceError(
+            f"Selected {len(explicit_replies)} thread replies exceeds max_comments ({cap})."
+        )
+
     had_items = bool(items)
-    allows_deduped_verdict = allows_empty_items or (review_event == "REQUEST_CHANGES" and had_items)
+    allows_deduped_verdict = (
+        allows_empty_items
+        or bool(explicit_replies)
+        or (review_event == "REQUEST_CHANGES" and had_items)
+    )
     if had_items:
         valid_drafts, dup_inline = walk_mod.deduplicate_drafts(
             [item for item in items if isinstance(item, walk_mod.DraftComment)],
@@ -491,6 +732,25 @@ def execute_post(
                 "message": "No new comments remain after deduplication.",
             }
 
+    overlaps_by_id: dict[str, list[threads_mod.ThreadOverlap]] = {}
+    if items and snapshot.review_threads and confirm_digest is None:
+        use_semantic = semantic_overlap and not auto
+        overlaps_by_id, overlap_warn = threads_mod.detect_thread_overlaps(
+            _draft_summaries(items, findings_by_id),
+            snapshot.review_threads,
+            plan=plan,
+            ask=overlap_ask,
+            semantic=use_semantic,
+        )
+        if overlap_warn:
+            warnings.append(overlap_warn)
+        if overlaps_by_id and auto:
+            matched_ids = ", ".join(sorted(overlaps_by_id))
+            warnings.append(
+                f"Existing PR thread(s) may overlap with {matched_ids}; "
+                "run without --auto to inspect or reply on them."
+            )
+
     def _elaborate(fid: str) -> str:
         item = findings_by_id.get(fid)
         if item is None:
@@ -504,14 +764,16 @@ def execute_post(
             f"Challenge: {item.challenge_summary or '(none)'}"
         )
 
+    remaining_cap = max(0, cap - len(explicit_replies))
     interactive = walk_interactive and sys.stdin.isatty()
     walk_res = (
         walk_mod.walk_items(
             items,
             interactive=interactive,
-            max_comments=cap,
+            max_comments=remaining_cap,
             elaborate_fn=_elaborate,
             dig_fn=dig_fn,
+            overlaps=overlaps_by_id,
         )
         if items
         else walk_mod.WalkResult()
@@ -525,10 +787,12 @@ def execute_post(
             "event": review_event,
             "message": "Posting cancelled.",
         }
+    all_replies = [*explicit_replies, *walk_res.replies]
     deduped_all = had_items and not items
     if (
         not walk_res.kept
         and not walk_res.unanchored
+        and not all_replies
         and not (allows_empty_items or (review_event == "REQUEST_CHANGES" and deduped_all))
     ):
         return {
@@ -549,13 +813,28 @@ def execute_post(
     except walk_mod.PostError as exc:
         raise PostServiceError(str(exc)) from None
 
+    if all_replies and latest.review_threads:
+        latest_thread_ids = {thread.thread_id for thread in latest.review_threads}
+        for reply in all_replies:
+            if reply.thread_id not in latest_thread_ids:
+                raise PostServiceError(
+                    f"Review thread `{reply.thread_id}` is no longer available on PR "
+                    f"{identity.base_nwo}#{identity.number}."
+                )
+
     had_kept = bool(walk_res.kept or walk_res.unanchored)
     walk_res.kept, _ = walk_mod.deduplicate_drafts(walk_res.kept, latest.review_comments)
     walk_res.unanchored, _ = walk_mod.deduplicate_body_notes(
         walk_res.unanchored, latest.review_bodies
     )
     deduped_verdict = deduped_all or (had_kept and not walk_res.kept and not walk_res.unanchored)
-    if had_kept and not walk_res.kept and not walk_res.unanchored and not allows_deduped_verdict:
+    if (
+        had_kept
+        and not walk_res.kept
+        and not walk_res.unanchored
+        and not all_replies
+        and not allows_deduped_verdict
+    ):
         return {
             "run": run.id,
             "posted": False,
@@ -565,12 +844,25 @@ def execute_post(
             "message": "No new comments remain after final deduplication.",
         }
 
+    if (
+        review_event == "REQUEST_CHANGES"
+        and not walk_res.kept
+        and not walk_res.unanchored
+        and not review_body.strip()
+        and not deduped_verdict
+    ):
+        raise PostServiceError(
+            "Requesting changes requires at least one new review finding or a review comment."
+        )
+
     destination = f"https://{identity.hostname}/{identity.base_nwo}/pull/{identity.number}"
     payload_path = run.path / "review-payload.json"
+    replied_ids = {r.finding_id.upper() for r in all_replies if r.finding_id}
+    total_items = len(walk_res.kept) + len(walk_res.unanchored) + len(all_replies)
 
     def _assemble(
         active_event: walk_mod.ReviewEvent,
-    ) -> tuple[dict[str, object], str, list[str], str]:
+    ) -> tuple[dict[str, object], bool, str, list[str], str]:
         effective_body = review_body
         if (
             active_event == "REQUEST_CHANGES"
@@ -580,6 +872,12 @@ def execute_post(
             and deduped_verdict
         ):
             effective_body = "Requesting changes based on the existing review comments."
+        has_review = bool(
+            walk_res.kept
+            or walk_res.unanchored
+            or effective_body.strip()
+            or active_event != "COMMENT"
+        )
         built = walk_mod.build_review_payload(
             walk_res.kept,
             walk_res.unanchored,
@@ -587,31 +885,49 @@ def execute_post(
             commit_id=identity.reviewed_head_sha,
             event=active_event,
         )
-        built_digest = post_digest(built, identity)
-        store.write_json(payload_path, built)
-        parts = _review_preview_parts(built)
+        built_digest = post_digest(built, identity, replies=all_replies)
+        stored_payload: dict[str, object] = dict(built)
+        if all_replies:
+            stored_payload["replies"] = [reply.to_payload() for reply in all_replies]
+        store.write_json(payload_path, stored_payload)
+        parts = [
+            *(_review_preview_parts(built) if has_review else []),
+            *_reply_preview_parts(all_replies),
+            *_overlap_preview_parts(overlaps_by_id, replied_ids=replied_ids),
+        ]
         markdown = _build_preview_markdown(
             destination=destination,
             commit_id=identity.reviewed_head_sha,
             event=active_event,
             preview_parts=parts,
+            has_review=has_review,
+            reply_count=len(all_replies),
         )
-        return built, built_digest, parts, markdown
+        return built, has_review, built_digest, parts, markdown
 
-    payload, digest, preview_parts, md_preview = _assemble(review_event)
+    payload, has_review, digest, preview_parts, md_preview = _assemble(review_event)
 
     tty_confirm = not auto and confirm_digest is None and sys.stdin.isatty()
     if preview_only or (not auto and confirm_digest is None and not tty_confirm):
+        serialized_overlaps = {
+            fid: [entry.to_dict() for entry in entries]
+            for fid, entries in overlaps_by_id.items()
+            if fid.upper() not in replied_ids
+        }
         confirmation: dict[str, Any] = {
             "run": run.id,
             "posted": False,
             "needs_confirmation": True,
             "status": "needs_confirmation",
             "event": review_event,
-            "action_label": walk_mod.review_event_label(review_event),
+            "action_label": (
+                walk_mod.review_event_label(review_event) if has_review else "Thread replies"
+            ),
             "commit_id": identity.reviewed_head_sha,
             "digest": digest,
-            "items": walk_res.kept_count,
+            "items": total_items,
+            "replies": len(all_replies),
+            "overlaps": serialized_overlaps,
             "warnings": warnings,
             "payload_path": str(payload_path),
             "markdown": md_preview,
@@ -625,6 +941,9 @@ def execute_post(
                 command.append("--include-p2")
             for fid in finding_ids or []:
                 command.extend(("--finding", fid))
+            for reply in all_replies:
+                if reply.finding_id:
+                    command.extend(("--reply", f"{reply.finding_id}={reply.thread_id}"))
             if max_comments is not None:
                 command.extend(("--max-comments", str(max_comments)))
             if review_event != "COMMENT":
@@ -648,12 +967,14 @@ def execute_post(
             console.warn(w)
         while True:
             console.untrusted(md_preview)
-            noun = "item" if walk_res.kept_count == 1 else "items"
-            action_label = walk_mod.review_event_label(review_event)
+            noun = "item" if total_items == 1 else "items"
+            action_label = (
+                walk_mod.review_event_label(review_event) if has_review else "Thread replies"
+            )
             try:
                 ans = (
                     input(
-                        f"  Post {action_label} review ({walk_res.kept_count} {noun}) to "
+                        f"  Post {action_label} ({total_items} {noun}) to "
                         f"{identity.base_nwo}#{identity.number} "
                         f"(digest {digest})? [y/N/c=comment/a=approve/r=request-changes]: "
                     )
@@ -673,19 +994,26 @@ def execute_post(
                 }
                 chosen = choices[ans]
                 if chosen != review_event:
-                    has_content = bool(walk_res.kept or walk_res.unanchored or review_body.strip())
-                    if chosen == "COMMENT" and not has_content:
+                    has_review_content = bool(
+                        walk_res.kept or walk_res.unanchored or review_body.strip()
+                    )
+                    if chosen == "COMMENT" and not (has_review_content or all_replies):
                         console.warn(
-                            "Comment reviews require at least one finding or a review comment."
+                            "Comment reviews require at least one finding, thread reply, "
+                            "or review comment."
                         )
                         continue
-                    if chosen == "REQUEST_CHANGES" and not has_content and not deduped_verdict:
+                    if (
+                        chosen == "REQUEST_CHANGES"
+                        and not has_review_content
+                        and not deduped_verdict
+                    ):
                         console.warn(
                             "Request changes requires at least one finding or a review comment."
                         )
                         continue
                     review_event = chosen
-                    payload, digest, preview_parts, md_preview = _assemble(review_event)
+                    payload, has_review, digest, preview_parts, md_preview = _assemble(review_event)
                 continue
             approved = False
             break
@@ -696,7 +1024,8 @@ def execute_post(
             "posted": False,
             "event": review_event,
             "digest": digest,
-            "items": walk_res.kept_count,
+            "items": total_items,
+            "replies": len(all_replies),
             "payload_path": str(payload_path),
             "status": "cancelled",
             "message": "Posting cancelled.",
@@ -716,14 +1045,31 @@ def execute_post(
                     "status": "duplicate",
                     "message": "Review already posted.",
                 }
-            walk_mod.post_review(repo_root, identity, payload)
+            if has_review:
+                walk_mod.post_review(repo_root, identity, payload)
+            if all_replies:
+                try:
+                    walk_mod.post_thread_replies(
+                        repo_root,
+                        identity,
+                        all_replies,
+                        verify_snapshot=not has_review,
+                    )
+                except walk_mod.PostError as exc:
+                    if has_review and not isinstance(exc, walk_mod.UnconfirmedPostError):
+                        raise walk_mod.UnconfirmedPostError(
+                            f"GitHub accepted the review, but a thread reply failed: {exc}. "
+                            "Check the pull request before retrying."
+                        ) from None
+                    raise
             try:
                 _record_post(
                     run,
                     identity=identity,
                     digest=digest,
-                    count=walk_res.kept_count,
+                    count=total_items,
                     event=review_event,
+                    reply_threads=[r.thread_id for r in all_replies],
                 )
             except OSError as exc:
                 audit_error = str(exc)
@@ -741,10 +1087,13 @@ def execute_post(
         "posted": True,
         "status": "posted",
         "event": review_event,
-        "action_label": walk_mod.review_event_label(review_event),
+        "action_label": (
+            walk_mod.review_event_label(review_event) if has_review else "Thread replies"
+        ),
         "audit_error": audit_error,
         "digest": digest,
-        "items": walk_res.kept_count,
+        "items": total_items,
+        "replies": len(all_replies),
         "skipped": walk_res.skipped,
         "pr": f"{identity.base_nwo}#{identity.number}",
     }

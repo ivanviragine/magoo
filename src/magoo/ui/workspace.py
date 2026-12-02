@@ -37,6 +37,7 @@ class PreparedReview:
 class PostPreview:
     token: str
     bodies: dict[str, str]
+    replies: dict[str, dict[str, str]]
     review_body: str
     event: walk.ReviewEvent
     digest: str
@@ -407,22 +408,35 @@ class Workspace:
             "comments": serialized_comments,
         }
 
+    def overlaps(self, run_id: int) -> dict[str, Any]:
+        run = self._run(run_id)
+        return post.load_thread_overlaps(run, repo_root=self.root)
+
     def preview_post(
         self,
         run_id: int,
         bodies: dict[str, str],
         review_body: str,
         event: walk.ReviewEvent = "COMMENT",
+        replies: dict[str, dict[str, str]] | None = None,
     ) -> dict[str, Any]:
+        clean_replies = replies or {}
         with self.delivery_lock:
             if self.closed:
                 raise ValueError("Magoo is shutting down.")
             self.pending.pop(run_id, None)
-            result = self._post(run_id, bodies, review_body, event=event, preview_only=True)
+            result = self._post(
+                run_id,
+                bodies,
+                review_body,
+                event=event,
+                replies=clean_replies,
+                preview_only=True,
+            )
             if result.get("needs_confirmation"):
                 token = secrets.token_urlsafe(24)
                 self.pending[run_id] = PostPreview(
-                    token, bodies, review_body, result["event"], result["digest"]
+                    token, bodies, clean_replies, review_body, result["event"], result["digest"]
                 )
                 return {**result, "approval": token}
             return result
@@ -440,6 +454,7 @@ class Workspace:
                 preview.bodies,
                 preview.review_body,
                 event=preview.event,
+                replies=preview.replies,
                 confirm_digest=preview.digest,
             )
 
@@ -456,10 +471,13 @@ class Workspace:
         review_body: str,
         *,
         event: walk.ReviewEvent = "COMMENT",
+        replies: dict[str, dict[str, str]] | None = None,
         preview_only: bool = False,
         confirm_digest: str | None = None,
     ) -> dict[str, Any]:
         run = self._run(run_id)
+        reply_targets = {fid: entry["thread_id"] for fid, entry in (replies or {}).items()}
+        reply_bodies = {fid: entry["body"] for fid, entry in (replies or {}).items()}
         try:
             result = post.execute_post(
                 run,
@@ -468,6 +486,8 @@ class Workspace:
                 edited_bodies=bodies,
                 review_body=review_body,
                 event=event,
+                reply_targets=reply_targets or None,
+                reply_bodies=reply_bodies or None,
                 preview_only=preview_only,
                 confirm_digest=confirm_digest,
             )

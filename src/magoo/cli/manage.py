@@ -272,8 +272,22 @@ def cmd_post(
         str,
         typer.Option("--body", help="Optional main GitHub review comment (Markdown)."),
     ] = "",
+    reply: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--reply",
+            help="Reply on an existing PR thread as FINDING_ID=THREAD_ID (repeatable).",
+        ),
+    ] = None,
+    semantic_overlap: Annotated[
+        bool,
+        typer.Option(
+            "--semantic-overlap/--no-semantic-overlap",
+            help="Compare drafts semantically against relevant existing PR threads.",
+        ),
+    ] = True,
     walk: Annotated[
-        bool, typer.Option("--walk", help="Interactively keep/edit/skip/elaborate/dig.")
+        bool, typer.Option("--walk", help="Interactively keep/edit/skip/reply/elaborate/dig.")
     ] = False,
     markdown: Annotated[
         bool, typer.Option("--markdown", help="Print Markdown review without posting.")
@@ -297,6 +311,14 @@ def cmd_post(
     root = _repo_root(repo)
     with console.json_mode(as_json):
         try:
+            reply_targets: dict[str, str] = {}
+            for spec in reply or []:
+                fid, sep, tid = spec.partition("=")
+                if not sep or not fid.strip() or not tid.strip():
+                    raise post_mod.PostServiceError(
+                        f"Invalid `--reply` value `{spec}`. Expected FINDING_ID=THREAD_ID."
+                    )
+                reply_targets[fid.strip()] = tid.strip()
             folder = store.find_run(root, run_ref)
             res = post_mod.execute_post(
                 folder,
@@ -305,6 +327,8 @@ def cmd_post(
                 include_p2=include_p2,
                 event=event,
                 review_body=body,
+                reply_targets=reply_targets or None,
+                semantic_overlap=semantic_overlap,
                 walk_interactive=walk,
                 markdown_only=markdown,
                 confirm_digest=confirm,

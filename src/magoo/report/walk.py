@@ -27,6 +27,13 @@ from typing import Any, Literal
 import structlog
 
 from magoo.report.diff import DiffAnchor, DiffIndex, DiffSide
+from magoo.report.threads import (
+    ReviewThread,
+    ThreadOverlap,
+    ThreadReply,
+    fetch_review_threads,
+    post_thread_reply,
+)
 from magoo.targets.base import PullRequestIdentity
 from magoo.ui.console import console
 
@@ -106,6 +113,7 @@ class BodyNote:
     """One finding that must be delivered in the review body, not inline."""
 
     body: str
+    finding_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -118,12 +126,14 @@ class WalkResult:
     unanchored: list[str] = field(default_factory=list)
     """Drafts with no usable `path:line`. Never silently dropped — they go into
     the review body so the observation still reaches the author."""
+    replies: list[ThreadReply] = field(default_factory=list)
+    """Drafts explicitly redirected by the user as replies on existing PR threads."""
     cancelled: bool = False
 
     @property
     def kept_count(self) -> int:
-        """Total outward-facing observations kept across both delivery forms."""
-        return len(self.kept) + len(self.unanchored)
+        """Total outward-facing observations kept across all delivery forms."""
+        return len(self.kept) + len(self.unanchored) + len(self.replies)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +144,7 @@ class DeliverySnapshot:
     current_base_sha: str
     review_comments: list[dict[str, object]]
     review_bodies: list[str] = field(default_factory=list)
+    review_threads: list[ReviewThread] = field(default_factory=list)
 
 
 def parse_drafts(content: str) -> tuple[list[DraftComment], list[str]]:
@@ -197,7 +208,7 @@ def resolve_draft(draft: DraftComment, index: DiffIndex) -> DraftComment | BodyN
     """Anchor one draft, preserving its text as a body note if the anchor fails."""
     anchor = index.resolve(draft.path, draft.line, draft.end_line, draft.side_hint)
     if anchor is None:
-        return BodyNote(body=_invalid_anchor_note(draft))
+        return BodyNote(body=_invalid_anchor_note(draft), finding_id=draft.finding_id)
     return replace(draft, anchor=anchor)
 
 
@@ -285,6 +296,7 @@ def walk(
     max_comments: int,
     elaborate_fn: Any = None,
     dig_fn: Any = None,
+    overlaps: dict[str, list[ThreadOverlap]] | None = None,
 ) -> WalkResult:
     """Walk inline drafts followed by body notes."""
     return walk_items(
@@ -293,6 +305,7 @@ def walk(
         max_comments=max_comments,
         elaborate_fn=elaborate_fn,
         dig_fn=dig_fn,
+        overlaps=overlaps,
     )
 
 
@@ -303,6 +316,7 @@ def walk_items(
     max_comments: int,
     elaborate_fn: Any = None,
     dig_fn: Any = None,
+    overlaps: dict[str, list[ThreadOverlap]] | None = None,
 ) -> WalkResult:
     """Decide which drafts to keep.
 
@@ -323,19 +337,24 @@ def walk_items(
             result.skipped += len(items) - index + 1
             break
 
-        outcome, item = _walk_one(
+        outcome, chosen = _walk_one(
             item,
             index=index,
             total=len(items),
             elaborate_fn=elaborate_fn,
             dig_fn=dig_fn,
+            overlaps=overlaps,
         )
         if outcome == "quit":
             return WalkResult(skipped=len(items), cancelled=True)
         if outcome == "skip":
             result.skipped += 1
             continue
-        _keep_walk_item(result, item)
+        if outcome == "reply" and isinstance(chosen, ThreadReply):
+            result.replies.append(chosen)
+            continue
+        assert isinstance(chosen, (DraftComment, BodyNote))
+        _keep_walk_item(result, chosen)
 
     return result
 
@@ -354,12 +373,13 @@ def _walk_one(
     total: int,
     elaborate_fn: Any = None,
     dig_fn: Any = None,
-) -> tuple[str, DraftComment | BodyNote]:
-    """Show one draft and loop on ``edit``/``elaborate``/``dig`` until keep/skip/quit."""
+    overlaps: dict[str, list[ThreadOverlap]] | None = None,
+) -> tuple[str, DraftComment | BodyNote | ThreadReply]:
+    """Show one draft and loop on ``edit``/``elaborate``/``dig`` until keep/reply/skip/quit."""
     while True:
         console.empty()
         console.kv("comment", f"{index} of {total}")
-        finding_id = item.finding_id if isinstance(item, DraftComment) else None
+        finding_id = item.finding_id
         if isinstance(item, DraftComment):
             console.kv("priority", item.priority)
             console.kv("anchor", f"{item.path}:{item.line}")
@@ -369,7 +389,23 @@ def _walk_one(
         console.untrusted(item.body)
         console.empty()
 
+        item_overlaps = overlaps.get(finding_id, []) if (overlaps and finding_id) else []
+        if item_overlaps:
+            console.warn("Likely overlap with existing PR review thread(s):")
+            for idx, overlap in enumerate(item_overlaps, start=1):
+                thread = overlap.thread
+                link = f" · {thread.url}" if thread.url else ""
+                console.untrusted(
+                    f"  [{idx}] ({thread.state_label}) {thread.location_label}{link}\n"
+                    f"      Why it may match: {overlap.reason}"
+                )
+                if overlap.context_note:
+                    console.warn(f"      {overlap.context_note}")
+            console.empty()
+
         opts: list[str] = ["k", "e", "s"]
+        if item_overlaps:
+            opts.append("r")
         if finding_id and elaborate_fn is not None:
             opts.append("l")
         if finding_id and dig_fn is not None:
@@ -380,6 +416,23 @@ def _walk_one(
         if choice == "e":
             item = _edit(item) if isinstance(item, DraftComment) else _edit_note(item)
             continue
+        if choice == "r" and item_overlaps:
+            selected = _choose_overlap(item_overlaps)
+            if selected is None:
+                continue
+            thread = selected.thread
+            return (
+                "reply",
+                ThreadReply(
+                    finding_id=finding_id,
+                    thread_id=thread.thread_id,
+                    thread_url=thread.url,
+                    thread_state=thread.state_label,
+                    path=thread.path,
+                    line=thread.effective_line,
+                    body=item.body,
+                ),
+            )
         if choice == "l" and finding_id and elaborate_fn is not None:
             console.empty()
             console.untrusted(str(elaborate_fn(finding_id)))
@@ -407,6 +460,21 @@ def _walk_one(
         return "keep", item
 
 
+def _choose_overlap(overlaps: list[ThreadOverlap]) -> ThreadOverlap | None:
+    if len(overlaps) == 1:
+        return overlaps[0]
+    try:
+        raw = input(f"  Reply on which thread? [1-{len(overlaps)}, empty to cancel]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not raw.isdigit():
+        return None
+    picked = int(raw)
+    if 1 <= picked <= len(overlaps):
+        return overlaps[picked - 1]
+    return None
+
+
 def _edit(draft: DraftComment) -> DraftComment:
     """Open ``$EDITOR``/``$VISUAL`` on the draft body and return the edited copy.
 
@@ -420,7 +488,7 @@ def _edit(draft: DraftComment) -> DraftComment:
 
 def _edit_note(note: BodyNote) -> BodyNote:
     edited = _edit_text(note.body)
-    return BodyNote(body=edited) if edited != note.body else note
+    return BodyNote(body=edited, finding_id=note.finding_id) if edited != note.body else note
 
 
 def _edit_text(original: str) -> str:
@@ -468,6 +536,7 @@ def _ask(question: str, options: tuple[str, ...], default: str) -> str:
         "k": "keep",
         "e": "edit",
         "s": "skip",
+        "r": "reply on thread",
         "l": "elaborate",
         "d": "dig",
         "q": "quit",
@@ -575,11 +644,55 @@ def fetch_delivery_snapshot(repo_root: Path, identity: PullRequestIdentity) -> D
     reviews = _flatten_pages(reviews_data, description="reviews")
     review_bodies = [body for review in reviews if isinstance((body := review.get("body")), str)]
     current_head, current_base = _fetch_current_commits(binary, repo_root, identity)
+    try:
+        review_threads = fetch_review_threads(binary, repo_root, identity)
+    except Exception as exc:
+        log.warning("review.threads_fetch_failed", error=str(exc))
+        review_threads = []
     return DeliverySnapshot(
         current_head_sha=current_head,
         current_base_sha=current_base,
         review_comments=comments,
         review_bodies=review_bodies,
+        review_threads=review_threads,
+    )
+
+
+def post_thread_replies(
+    repo_root: Path,
+    identity: PullRequestIdentity,
+    replies: list[ThreadReply],
+    *,
+    verify_snapshot: bool = True,
+) -> None:
+    """Submit user-confirmed replies onto existing PR review threads."""
+    import shutil
+
+    if not replies:
+        return
+    binary = shutil.which("gh")
+    if binary is None:
+        raise PostError("GitHub CLI (gh) is required to post thread replies.")
+    if verify_snapshot:
+        current_head, current_base = _fetch_current_commits(binary, repo_root, identity)
+        require_reviewed_snapshot(identity, current_head, current_base)
+    sent = 0
+    for reply in replies:
+        try:
+            post_thread_reply(binary, repo_root, identity, reply)
+            sent += 1
+        except PostError as exc:
+            if sent > 0 and not isinstance(exc, UnconfirmedPostError):
+                raise UnconfirmedPostError(
+                    f"Posted {sent} thread reply(s), then GitHub rejected the next reply: {exc}. "
+                    "Check the pull request before retrying."
+                ) from None
+            raise
+    log.info(
+        "review.thread_replies_posted",
+        nwo=identity.base_nwo,
+        pr=identity.number,
+        replies=sent,
     )
 
 

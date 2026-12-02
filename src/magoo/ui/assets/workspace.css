@@ -272,6 +272,29 @@ label.keep input { margin: .24rem 0 0; }
 .draft .muted { font-family: var(--mono); overflow-wrap: anywhere; }
 .draft-placement { display: block; margin: .25rem 0 0 1rem; }
 .draft-preview { padding: .75rem; border-radius: 8px; background: var(--surface); }
+.overlap-list { display: grid; gap: .45rem; margin-top: .25rem; }
+.overlap-card {
+  display: grid;
+  gap: .3rem;
+  padding: .6rem .75rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warning);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: .85rem;
+}
+.overlap-card[data-selected="true"] { border-left-color: var(--primary); }
+.overlap-meta { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; justify-content: space-between; }
+.overlap-state {
+  display: inline-block;
+  padding: .1rem .45rem;
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: .78rem;
+  font-weight: 650;
+}
+.overlap-note { color: var(--warning); font-size: .8rem; margin: 0; }
 .delivery-status, .inline-error {
   margin-bottom: .85rem;
   padding: .72rem .95rem;
