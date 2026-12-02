@@ -149,6 +149,10 @@ def test_prompts_include_untrusted_boundary_and_strict_instructions() -> None:
     )
     assert "STRICT REFUTATION MODE" in c
     assert "F1" in c
+    assert "Treat each candidate finding as a claim" in c
+    assert "supports or refutes" in c
+    assert "assess its behavior on the merits" in r
+    assert "understand intended behavior; verify actual behavior in the code" in r
 
 
 @pytest.mark.parametrize("note", ["Not checked", "N/A", "Not applicable.", "skipped"])

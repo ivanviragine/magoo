@@ -24,7 +24,10 @@ from magoo.cli.ui import ui
 
 app = typer.Typer(
     name="magoo",
-    help="Adversarial code review across AI tools and models, powered by Crossby.",
+    help=(
+        "Code review with independent challenges to proposed findings across AI tools and "
+        "models, powered by Crossby."
+    ),
     no_args_is_help=True,
     add_completion=True,
 )
@@ -64,7 +67,7 @@ def main(
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
 ) -> None:
-    """Adversarial code review across AI tools and models, powered by Crossby."""
+    """Code review with independent challenges to proposed findings, powered by Crossby."""
     from magoo.logging_setup import configure
 
     configure(verbose=verbose)

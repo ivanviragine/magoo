@@ -5,7 +5,7 @@ from __future__ import annotations
 GOTCHAS_TEXT = """\
 ## Gotchas
 
-- **Trust the code over the PR description.** Descriptions drift, lie, or lag.
+- **Verify behavior in code.** Use the PR description to understand the intended change.
 - **A green diff is not a reviewed diff.** Read full functions and both sides of a
   call, not just the highlighted lines.
 - **Don't turn pre-existing debt into this PR's work.** Report it only when this PR
@@ -32,8 +32,8 @@ GOTCHAS_TEXT = """\
 CHALLENGE_RUBRIC = """\
 ## Adversarial Challenge Rubric (Phase 5)
 
-Your sole job is to attack every candidate finding. Do not trust the candidates; do not
-rubber-stamp them and do not discard them casually — **verify each one in the real code**:
+Treat every candidate finding as a claim. Look for evidence that supports or refutes it
+in the reviewed code and give a verdict based on what you find.
 
 - **Refute first.** What would have to be true for this to be a real bug? Is it actually
   true in the codebase? Construct the concrete input/state/call sequence that triggers it.

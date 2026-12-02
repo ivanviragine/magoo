@@ -1,7 +1,7 @@
 ---
 name: magoo
 description: >
-  Run a repeatable, multi-tool adversarial code review using Magoo on local changes,
+  Run a repeatable, multi-tool code review with independent challenges to proposed findings using Magoo on local changes,
   a branch, a pull request, or a stash. Magoo itself orchestrates blind baseline,
   parallel lens reviewers, draft challenge, reconciliation, P0–P3 classification,
   and a final challenge of the report. It checks phase receipts before returning findings. Use when
