@@ -97,6 +97,21 @@ class ReviewerOutput(_StrictModel):
 # --- Stage 2: Adversarial Challenge (Phases 5-6) ---------------------------
 
 
+class CodeEvidenceRef(_StrictModel):
+    """One verifiable code reference in the pinned review snapshot."""
+
+    path: NonEmpty
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    excerpt: NonEmpty
+
+    @model_validator(mode="after")
+    def _valid_range(self) -> CodeEvidenceRef:
+        if self.end_line < self.start_line:
+            raise ValueError("end_line must be greater than or equal to start_line.")
+        return self
+
+
 class ChallengeVerdict(_StrictModel):
     id: NonEmpty
     verdict: Literal["confirmed", "unconfirmed", "dropped"]
@@ -105,6 +120,7 @@ class ChallengeVerdict(_StrictModel):
     dominance: NonEmpty
     specificity: NonEmpty
     evidence: NonEmpty
+    code_evidence: list[CodeEvidenceRef] = Field(default_factory=list)
 
 
 class ChallengeOutput(_StrictModel):
@@ -242,6 +258,8 @@ class FinalChallengeVerdict(_StrictModel):
     verdict: Literal["confirmed", "refuted", "unconfirmed"]
     evidence: NonEmpty
     priority: Priority | None
+    depends_on_outside_diff: bool = False
+    code_evidence: list[CodeEvidenceRef] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _priority_for_confirmed_only(self) -> FinalChallengeVerdict:

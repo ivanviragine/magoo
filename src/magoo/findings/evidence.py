@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import stat
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from magoo import store
 from magoo.findings.models import AuthorNote, Dismissal, Finding, HistoryEntry, RunOutcome
 
+if TYPE_CHECKING:
+    from magoo.method.schemas import CodeEvidenceRef
+
 MIN_EVIDENCE_CHARS = 12
 SNAPSHOT_VERSION = 1
+_MAX_EVIDENCE_FILE_BYTES = 1024 * 1024
+_MAX_EVIDENCE_SPAN_LINES = 100
 _QUOTE_MARKS = " \t\n\"'`\u201c\u201d\u2018\u2019\u2026."
 
 
@@ -56,6 +65,90 @@ def check_evidence(
             return False, "the text cited as deleted is still present"
         return True, None
     return False, f"`{kind}` is not a valid evidence kind (expected `quote` or `deletion`)"
+
+
+def _clean_rel_path(rel_path: str) -> str:
+    cleaned = rel_path.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _read_snapshot_file(root: Path, rel_path: str) -> str | None:
+    """Safely read a regular UTF-8 file inside ``root`` without following symlinks."""
+    cleaned = _clean_rel_path(rel_path)
+    if not cleaned:
+        return None
+    path = Path(cleaned)
+    if path.is_absolute() or not path.parts or ".." in path.parts:
+        return None
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        return None
+    try:
+        with contextlib.ExitStack() as stack:
+            parent = os.open(root.resolve(), os.O_DIRECTORY)
+            stack.callback(os.close, parent)
+            for part in path.parts[:-1]:
+                parent = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, parent)
+            fd = os.open(path.name, os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    return None
+                data = handle.read(_MAX_EVIDENCE_FILE_BYTES + 1)
+                if len(data) > _MAX_EVIDENCE_FILE_BYTES:
+                    return None
+                return data.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def verify_code_evidence(
+    refs: Sequence[CodeEvidenceRef],
+    *,
+    worktree: Path,
+    related_roots: Mapping[str, Path] | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify structured file/line/excerpt references against the pinned snapshot."""
+    if not refs:
+        return False, ["no code_evidence references were provided"]
+    errors: list[str] = []
+    extra = related_roots or {}
+    for ref in refs:
+        span = ref.end_line - ref.start_line + 1
+        if span > _MAX_EVIDENCE_SPAN_LINES:
+            errors.append(
+                f"`{ref.path}:{ref.start_line}-{ref.end_line}` spans {span} lines "
+                f"(maximum is {_MAX_EVIDENCE_SPAN_LINES})"
+            )
+            continue
+        content = _read_snapshot_file(worktree, ref.path)
+        if content is None and extra:
+            cleaned = _clean_rel_path(ref.path)
+            prefix, sep, rest = cleaned.partition("/")
+            if sep and prefix in extra:
+                content = _read_snapshot_file(extra[prefix], rest)
+        if content is None:
+            errors.append(f"`{ref.path}` was not found in the pinned snapshot")
+            continue
+        lines = content.splitlines()
+        if ref.start_line > len(lines) or ref.end_line > len(lines):
+            errors.append(
+                f"`{ref.path}:{ref.start_line}-{ref.end_line}` is out of bounds "
+                f"(file has {len(lines)} line(s))"
+            )
+            continue
+        wanted = normalise(ref.excerpt.strip(_QUOTE_MARKS))
+        if not wanted:
+            errors.append(f"`{ref.path}:{ref.start_line}-{ref.end_line}` excerpt is empty")
+            continue
+        window = normalise("\n".join(lines[ref.start_line - 1 : ref.end_line]))
+        if wanted not in window:
+            errors.append(
+                f"`{ref.path}:{ref.start_line}-{ref.end_line}` excerpt did not match "
+                "the pinned snapshot"
+            )
+    return not errors, errors
 
 
 def material_files(run: store.RunFolder) -> dict[str, str | None]:

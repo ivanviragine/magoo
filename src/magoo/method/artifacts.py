@@ -129,6 +129,12 @@ def render_challenge_md(verdicts: Sequence[ChallengeVerdict]) -> str:
         parts.append(f"Dominance: {v.dominance}")
         parts.append(f"Specificity: {v.specificity}")
         parts.append(f"Evidence: {v.evidence}")
+        if v.code_evidence:
+            refs = "; ".join(
+                f"`{ref.path}:{ref.start_line}-{ref.end_line}` (`{ref.excerpt}`)"
+                for ref in v.code_evidence
+            )
+            parts.append(f"Code evidence: {refs}")
         parts.append("")
     return "\n".join(parts).rstrip() + "\n"
 

@@ -55,7 +55,7 @@ those companies. Provider routing and restrictions are recorded in `plan.json`.
 | 2–4 | Every planned reviewer completes a separate turn and accounts for all assigned lenses. |
 | 5–6 | The draft challenge gives each candidate an evidence-backed disposition. It can confirm, leave unconfirmed, or drop a draft. |
 | 7–8 | The reconciler accounts for both witnesses and classifies the proposed findings. The baseline seal is checked. |
-| 9 | A fresh turn checks the proposed report, including baseline promotions. Every open candidate gets a confirmed, refuted, or unconfirmed verdict. Incomplete review or an unresolved P0/P1 blocks publication. |
+| 9 | A fresh turn checks the proposed report, including baseline promotions. Every open candidate gets a confirmed, refuted, or unconfirmed verdict. Blocking P0/P1 decisions that depend on code outside the diff require structured `code_evidence` verified against the pinned snapshot. Incomplete review or an unresolved P0/P1 blocks publication. |
 
 The baseline firewall is `confirmed` when the seal matches and the backend
 verifies outside-workspace read isolation. With backends where Magoo cannot
@@ -71,5 +71,7 @@ and `magoo resume` recheck enforcement and fail the gate if verification drops.
 
 Receipts verify completion, schema, and evidence accounting. A completed review
 can still miss a regression or misjudge its evidence. Warnings such as zero
-recorded tool steps help you decide when to inspect a finding more closely.
+recorded tool steps (for reviewers, draft challengers, or Phase 9 final
+challenge when candidates exist and telemetry reports zero) help you decide
+when to inspect a finding more closely.
 [Artifacts and exit codes](artifacts-and-exit-codes.md)
