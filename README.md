@@ -1,6 +1,6 @@
 # Magoo PR
 
-**Adversarial pull request review across AI tools and models, powered by Crossby.**
+**Pull request review with independent challenges to proposed findings, powered by Crossby.**
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/ivanviragine/magoo-pr/main/docs/images/magoo-pr.jpeg"

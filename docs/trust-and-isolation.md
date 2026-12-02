@@ -25,7 +25,9 @@ and discovered review context.
 | `stash` | Stash parent commit |
 
 Diffs, candidate files, PR metadata, and tool output are untrusted review
-material. The pinned project configuration can guide review focus and reporting.
+material. This boundary governs which inputs can instruct the reviewer. Reviewers
+assess the change on its merits. Challengers test proposed findings against the
+code. The pinned project configuration can guide review focus and reporting.
 User authorization governs automatic posting, MCP access, and additional
 repository snapshots. [Configuration and recipes](configuration.md)
 

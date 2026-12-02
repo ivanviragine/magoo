@@ -1,3 +1,3 @@
-"""Repeatable, adversarial AI code review that refuses incomplete method runs."""
+"""Repeatable AI code review with independent challenges to proposed findings."""
 
 __version__ = "0.7.0"
