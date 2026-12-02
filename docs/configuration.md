@@ -7,14 +7,20 @@ for the exact plan for a target.
 
 ## Built-in recipes
 
-Run `magoo setup --review-defaults` to propose recipe assignments from your
-installed AI CLIs. Setup uses model lists from Cursor and OpenCode when they
-are available and offers catalog suggestions or the tool's default model
-otherwise. It checks the local CLI and reasoning effort without running a
-model turn, then shows which providers each recipe would use. Save the
-proposal or edit the tool, model, and effort for any seat. Plain `magoo setup`
-offers this on the first interactive run. `magoo setup --skills-only` installs
-skills by itself.
+Run `magoo setup` to install the skills and configure the built-in recipes.
+Setup proposes assignments from your installed AI CLIs. It uses model lists
+from Cursor and OpenCode when available and offers catalog suggestions or the
+tool's default model otherwise. It preflights the local CLI and reasoning
+effort, then shows which providers each recipe would use. In a terminal,
+save the proposal or edit any seat. In a non-interactive shell, setup displays
+the proposal. Use `magoo setup --review-defaults` to configure just the recipes
+or `magoo setup --skills-only` to install just the skills.
+
+For agent-assisted setup, use `magoo setup --preview` to get a JSON proposal.
+Copy its `defaults` object into a temporary JSON file, edit the seat choices,
+and recheck with `magoo setup --preview --defaults-file <file>`. Save the
+verified `defaults` object from that preview with
+`magoo setup --defaults-file <file>` after reviewing its providers.
 
 Choices live in `~/.magoo/starter-defaults.json` or the directory set by
 `MAGOO_HOME`. The saved choices apply to bundled recipes and keep their lens

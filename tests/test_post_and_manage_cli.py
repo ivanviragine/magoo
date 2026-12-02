@@ -273,7 +273,9 @@ def test_runs_report_note_dismiss_explain_recipe_and_setup(
     assert rec_new.exit_code == 0
     assert (magoo_home / "recipes" / "custom-sec.yml").is_file()
 
-    setup_res = runner.invoke(app, ["setup", "--tool", "claude", "-C", str(repo_with_branch)])
+    setup_res = runner.invoke(
+        app, ["setup", "--skills-only", "--tool", "claude", "-C", str(repo_with_branch)]
+    )
     assert setup_res.exit_code == 0
     assert (repo_with_branch / ".claude" / "skills" / "magoo" / "SKILL.md").is_file()
     assert (repo_with_branch / ".claude" / "skills" / "magoo-recipe" / "SKILL.md").is_file()
@@ -352,14 +354,16 @@ def test_tools_report_open_setup_global_and_interactive_recipe_wizard(
     fake_home = tmp_path / "fake-home"
     fake_home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
-    global_setup = runner.invoke(app, ["setup", "--global", "--tool", "antigravity"])
+    global_setup = runner.invoke(
+        app, ["setup", "--skills-only", "--global", "--tool", "antigravity"]
+    )
     assert global_setup.exit_code == 0, global_setup.output
     assert (fake_home / ".gemini" / "antigravity-cli" / "skills" / "magoo" / "SKILL.md").is_file()
     assert (
         fake_home / ".gemini" / "antigravity-cli" / "skills" / "magoo-recipe" / "SKILL.md"
     ).is_file()
 
-    copilot_setup = runner.invoke(app, ["setup", "--global", "--tool", "copilot"])
+    copilot_setup = runner.invoke(app, ["setup", "--skills-only", "--global", "--tool", "copilot"])
     assert copilot_setup.exit_code == 0, copilot_setup.output
     for name in ("magoo", "magoo-recipe"):
         assert (fake_home / ".copilot" / "skills" / name / "SKILL.md").is_file()

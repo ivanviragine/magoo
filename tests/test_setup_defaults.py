@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,7 +80,7 @@ def test_setup_saves_all_built_in_recipes_from_detected_models(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(prompts, "select", lambda _title, _options: 0)
-    result = CliRunner().invoke(app, ["setup", "-C", str(repo_with_branch)])
+    result = CliRunner().invoke(app, ["setup", "--tool", "cursor", "-C", str(repo_with_branch)])
     assert result.exit_code == 0, result.output
     assert "Saved review defaults" in result.output
     assert "providers Cursor" in result.output
@@ -125,7 +126,7 @@ def test_reconfigure_edits_one_seat_and_preserves_existing_project_policy(
     previous = starter_defaults.read(magoo_home)
     changed: list[str] = []
     monkeypatch.setattr(prompts, "select", select)
-    second = runner.invoke(app, ["setup", "--review-defaults"])
+    second = runner.invoke(app, ["setup", "--tool", "cursor", "-C", str(repo)])
     assert second.exit_code == 0, second.output
     current = starter_defaults.read(magoo_home)
     previous["paranoid"]["seats"]["final-challenge"]["model"] = "composer-2.5-fast"
@@ -147,3 +148,51 @@ def test_reconfigure_edits_one_seat_and_preserves_existing_project_policy(
     explicit.write_text("challenger: {tool: claude, effort: high}\n", encoding="utf-8")
     custom = loader.resolve_run_config(repo_root=repo, recipe_ref=str(explicit))
     assert custom.recipe.challenger.tool == "claude"
+
+
+def test_agent_can_preview_edit_and_save_defaults_without_an_interactive_terminal(
+    repo: Path,
+    magoo_home: Path,
+    cursor_only: list[api.AskRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(prompts, "is_tty", lambda: False)
+    runner = CliRunner()
+    plain = runner.invoke(app, ["setup", "--tool", "cursor", "-C", str(repo)])
+    assert plain.exit_code == 0, plain.output
+    assert "providers Cursor" in plain.output
+    assert not starter_defaults.path(magoo_home).exists()
+
+    proposed = runner.invoke(app, ["setup", "--preview"])
+    assert proposed.exit_code == 0, proposed.output
+    data = json.loads(proposed.stdout)
+    assert data["configured_recipes"] == []
+    assert data["errors"] == {}
+    assert data["tools"][0]["model_ids"] == ["composer-2.5", "composer-2.5-fast"]
+    assert not starter_defaults.path(magoo_home).exists()
+
+    edited = repo / "proposed-defaults.json"
+    data["defaults"]["quick"]["seats"]["baseline"]["model"] = "composer-2.5-fast"
+    data["defaults"]["quick"]["providers"] = ["openai"]
+    edited.write_text(json.dumps(data["defaults"]), encoding="utf-8")
+    args = ["setup", "--defaults-file", str(edited)]
+
+    blocked = runner.invoke(app, args)
+    assert blocked.exit_code == 1
+    assert "Provider routes differ" in blocked.output
+    assert not starter_defaults.path(magoo_home).exists()
+
+    verified = runner.invoke(app, [*args, "--preview"])
+    assert verified.exit_code == 0, verified.output
+    data = json.loads(verified.stdout)
+    assert data["errors"] == {}
+    assert data["defaults"]["quick"]["providers"] == ["cursor"]
+    assert not starter_defaults.path(magoo_home).exists()
+
+    edited.write_text(json.dumps(data["defaults"]), encoding="utf-8")
+    applied = runner.invoke(app, args)
+    assert applied.exit_code == 0, applied.output
+    effective = loader.resolve_run_config(repo_root=repo, recipe_ref="quick").recipe
+    assert effective.baseline is not None and effective.baseline.model == "composer-2.5-fast"
+    assert effective.providers == ("cursor",)
+    assert any(request.backend.model == "composer-2.5-fast" for request in cursor_only)

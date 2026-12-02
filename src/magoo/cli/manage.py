@@ -463,14 +463,24 @@ def cmd_setup(
             help="Configure built-in recipe defaults only, or install skills only.",
         ),
     ] = None,
+    preview: Annotated[
+        bool, typer.Option("--preview", help="Print the built-in defaults proposal as JSON.")
+    ] = False,
+    defaults_file: Annotated[
+        Path | None,
+        typer.Option("--defaults-file", help="Validate or save a reviewed defaults proposal."),
+    ] = None,
     repo: Annotated[
         Path,
         typer.Option("--repo-path", "-C", help="Project where setup writes skills."),
     ] = Path("."),
 ) -> None:
     """Install Magoo skills and configure the built-in review recipes."""
-    if review_defaults is True:
-        _configure_review_defaults()
+    if preview or defaults_file is not None or review_defaults is True:
+        if review_defaults is False:
+            console.error("Choose either --skills-only or the review defaults options.")
+            raise typer.Exit(2)
+        _configure_review_defaults(preview=preview, defaults_file=defaults_file)
         return
 
     roots_map = _GLOBAL_SKILL_ROOTS if global_install else _PROJECT_SKILL_ROOTS
@@ -508,25 +518,19 @@ def cmd_setup(
     for path in skipped:
         console.info(f"Already exists (pass --force to update): {path}")
 
-    if review_defaults is None and choice == "all":
-        from crossby.ui import prompts
-
-        from magoo.recipes import loader, starter_defaults
-
-        if prompts.is_tty() and not starter_defaults.path(loader.magoo_home()).is_file():
-            _configure_review_defaults()
+    if review_defaults is not False:
+        _configure_review_defaults()
 
 
-def _configure_review_defaults() -> None:
+def _configure_review_defaults(*, preview: bool = False, defaults_file: Path | None = None) -> None:
     from crossby.ui import prompts
 
     from magoo.cli.setup_defaults import configure
 
-    if not prompts.is_tty():
-        console.error("Run magoo setup --review-defaults in an interactive terminal.")
-        raise typer.Exit(1)
     try:
-        written = configure()
+        written = configure(
+            preview=preview, defaults_file=defaults_file, interactive=prompts.is_tty()
+        )
     except typer.Exit:
         raise
     except (OSError, RuntimeError, ValueError) as exc:
