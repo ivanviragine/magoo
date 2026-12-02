@@ -127,6 +127,7 @@ class RunReceipts(_Model):
     recipe: str
     method_version: str = "1.15"
     firewall_status: FirewallStatus = "skipped"
+    require_baseline_isolation: bool = False
     scoped_lenses: list[str] = Field(default_factory=list)
     context_sha256: str = ""
     baseline: BaselineReceipt = Field(default_factory=BaselineReceipt)
@@ -146,6 +147,9 @@ class RunReceipts(_Model):
         reasons: list[str] = []
         warnings: list[str] = []
 
+        require_isolation = self.require_baseline_isolation or (
+            plan is not None and plan.require_baseline_isolation
+        )
         if self.baseline.status == "confirmed":
             if not self.reconciler.baseline_seal_intact:
                 self.firewall_status = "failed"
@@ -155,10 +159,17 @@ class RunReceipts(_Model):
                 )
             elif self.baseline.isolated:
                 self.firewall_status = "confirmed"
+            elif require_isolation:
+                self.firewall_status = "failed"
+                reasons.append(
+                    "Baseline seal matched, but outside-workspace read isolation was not "
+                    "verified (required by policy)."
+                )
             else:
                 self.firewall_status = "unverified"
                 warnings.append(
-                    "The baseline seal matched, but the backend did not verify isolation."
+                    "The baseline seal matched, but the backend did not verify "
+                    "outside-workspace read isolation."
                 )
         elif self.baseline.status == "skipped":
             self.firewall_status = "skipped"

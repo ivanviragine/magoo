@@ -1018,3 +1018,110 @@ def test_resuming_version_two_preserves_approved_empty_stage_shortcuts(
     assert calls[2:] == (["synthesizer"] if baseline_has_concern else [])
     assert result.receipts.final_challenge is None
     assert result.exit_code == EXIT_CLEAN
+
+
+def test_require_baseline_isolation_rechecks_enforcement_on_execution_and_resume(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    root = repo_with_branch
+    target = branch_target.resolve(root, "feature")
+    config = resolve_run_config(
+        repo_root=root,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "codex", "require_baseline_isolation": True},
+    )
+
+    def enforcing_preflight(request: AskRequest, **_kwargs: object) -> api.PreflightReport:
+        return api.PreflightReport(
+            provenance=CliProvenance(tool=request.backend.tool, installed_version="1.0.0"),
+            restrictions=tuple(
+                Restriction(channel=channel, state=RestrictionState.ENFORCED)
+                for channel in request.require_blocked
+            ),
+            unmet=(),
+        )
+
+    plan, inputs = build_plan(
+        repo_root=root,
+        target=target,
+        config=config,
+        preflight=enforcing_preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert plan.require_baseline_isolation is True
+    assert plan.refusals == []
+
+    # 1) Enforced non-Claude backend passes with confirmed firewall status.
+    run_ok = pipeline.prepare_run(
+        repo_root=root, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    def ask_enforced(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "blind baseline code review" in p:
+            assert RestrictionChannel.READS_OUTSIDE_WORKSPACE in request.require_blocked
+            return _ok_result(request, _baseline_payload())
+        if "Phases 2-4" in p:
+            return _ok_result(request, _reviewer_payload(list(LENSES)))
+        if "Phase 5 (Adversarial Challenge)" in p:
+            return _ok_result(request, _challenge_payload(["F1"]))
+        if "Final Challenge (Phase 9)" in p:
+            return _ok_result(request, _final_challenge_payload(p))
+        return _ok_result(request, _reconcile_payload(finding_ids=["F1"]))
+
+    res_ok = pipeline.execute_run(run_ok, ask=ask_enforced, target=target, config=config)
+    assert res_ok.trustworthy, res_ok.receipts.reasons
+    assert res_ok.receipts.firewall_status == "confirmed"
+    assert res_ok.receipts.baseline.isolated is True
+    assert res_ok.receipts.require_baseline_isolation is True
+
+    # 2) Saved plan executed/resumed after backend loses outside-workspace read enforcement fails.
+    run_drop = pipeline.prepare_run(
+        repo_root=root, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    def ask_dropped_capability(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "blind baseline code review" in p:
+            assert RestrictionChannel.READS_OUTSIDE_WORKSPACE in request.require_blocked
+            return AskResult(
+                status=AskStatus.SUCCEEDED,
+                output=JsonOutput(value=_baseline_payload()),
+                duration_seconds=0.2,
+                usage=UsageReport(tool_steps=0, source="test"),
+                provenance=CliProvenance(tool=request.backend.tool, installed_version="1.0.0"),
+                delivery="prompt",
+                restrictions=(
+                    Restriction(
+                        channel=RestrictionChannel.FILE_EDITS, state=RestrictionState.ENFORCED
+                    ),
+                    Restriction(
+                        channel=RestrictionChannel.SHELL_WRITES, state=RestrictionState.ENFORCED
+                    ),
+                ),
+            )
+        if "Phases 2-4" in p:
+            return _ok_result(request, _reviewer_payload(list(LENSES)))
+        raise AssertionError(f"Unexpected downstream call: {p[:80]}")
+
+    res_drop = pipeline.execute_run(run_drop, ask=ask_dropped_capability, resume=True)
+    assert not res_drop.trustworthy
+    assert res_drop.exit_code == EXIT_GATE_FAILED
+    assert res_drop.receipts.firewall_status == "failed"
+    assert any("outside-workspace read isolation" in r for r in res_drop.receipts.reasons)
+
+    # 3) Receipt evaluation keeps seal integrity distinct from read isolation.
+    from magoo.engine.receipts import RunReceipts
+
+    receipts_unverified = RunReceipts.model_validate(res_ok.receipts.model_dump())
+    receipts_unverified.baseline.isolated = False
+    receipts_unverified.reconciler.baseline_seal_intact = True
+    receipts_unverified.evaluate(plan=plan)
+    assert not receipts_unverified.overall_passed
+    assert receipts_unverified.firewall_status == "failed"
+    assert any(
+        "Baseline seal matched" in r and "outside-workspace read isolation" in r
+        for r in receipts_unverified.reasons
+    )

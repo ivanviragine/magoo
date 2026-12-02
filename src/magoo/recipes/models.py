@@ -137,6 +137,7 @@ class Recipe(_Frozen):
     final_challenge: Seat | None = None
     combine_challenge_and_classify: bool = False
     providers: tuple[str, ...] | None = None
+    require_baseline_isolation: bool = False
     turn_timeout: float = DEFAULT_TURN_TIMEOUT
     reporting: ReportingPolicy = Field(default_factory=ReportingPolicy)
 
@@ -235,6 +236,7 @@ class ResolvedRunConfig(BaseModel):
     context: list[str] = Field(default_factory=list)
     extra_repos: list[RelatedRepository] = Field(default_factory=list)
     release_context: ReleaseContext | None = None
+    require_baseline_isolation: bool = False
     post: PostMode = "draft"
     keep_worktree: bool = False
     audit: ResolutionAudit = Field(default_factory=ResolutionAudit, exclude=True)
@@ -281,4 +283,6 @@ class ResolvedRunConfig(BaseModel):
             rows.append(("weighted", ", ".join(self.weight)))
         if self.recipe.providers is not None:
             rows.append(("providers", ", ".join(self.recipe.providers)))
+        if self.require_baseline_isolation:
+            rows.append(("baseline isolation", "required"))
         return rows

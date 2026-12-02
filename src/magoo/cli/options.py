@@ -155,6 +155,13 @@ ProvidersOpt = Annotated[
         ),
     ),
 ]
+RequireBaselineIsolation = Annotated[
+    bool | None,
+    typer.Option(
+        "--require-baseline-isolation/--no-require-baseline-isolation",
+        help="Require the Phase 0 baseline backend to block reads outside its workspace.",
+    ),
+]
 Rigor = Annotated[
     str | None,
     typer.Option(

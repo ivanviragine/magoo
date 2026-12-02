@@ -60,7 +60,14 @@ those companies. Provider routing and restrictions are recorded in `plan.json`.
 The baseline firewall is `confirmed` when the seal matches and the backend
 verifies outside-workspace read isolation. With backends where Magoo cannot
 verify that isolation, the baseline runs before the reviewers and reports
-`unverified`. A broken seal fails the gate.
+`unverified` (while still checking the SHA-256 seal). A broken seal always fails
+the gate.
+
+Enable `--require-baseline-isolation` (or `require_baseline_isolation: true` in
+a recipe, `.magoo.yml`, or `~/.magoo/config.yml`) when reviews must refuse any
+baseline backend that cannot enforce `reads_outside_workspace`. `magoo check`
+displays the effective restriction and refuses unverified baselines; execution
+and `magoo resume` recheck enforcement and fail the gate if verification drops.
 
 Receipts verify completion, schema, and evidence accounting. A completed review
 can still miss a regression or misjudge its evidence. Warnings such as zero
