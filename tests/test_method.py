@@ -12,7 +12,9 @@ from magoo.method.prompts import IndexedDraft, baseline_prompt, challenger_promp
 from magoo.method.schemas import (
     BaselineOutput,
     ChallengeOutput,
+    CodeEvidenceRef,
     DigOutput,
+    FinalChallengeOutput,
     JsonParseError,
     QuickChallengeClassifyOutput,
     ReconcileClassifyOutput,
@@ -58,6 +60,7 @@ def test_all_nine_review_skill_lenses_present_and_normalizable() -> None:
         ChallengeOutput,
         ReconcileClassifyOutput,
         QuickChallengeClassifyOutput,
+        FinalChallengeOutput,
         DigOutput,
     ],
 )
@@ -65,6 +68,17 @@ def test_strict_json_schemas_enforce_closed_objects_and_all_required(model_cls: 
     schema = strict_json_schema(model_cls)
     assert "$defs" not in schema
     _assert_strict_objects(schema)
+
+
+def test_code_evidence_ref_validates_line_order() -> None:
+    ref = CodeEvidenceRef(
+        path="src/auth.py", start_line=10, end_line=12, excerpt="if user is None:"
+    )
+    assert ref.end_line == 12
+    with pytest.raises(
+        ValidationError, match="end_line must be greater than or equal to start_line"
+    ):
+        CodeEvidenceRef(path="src/auth.py", start_line=12, end_line=10, excerpt="if user is None:")
 
 
 def test_strict_json_schema_preserves_title_field_inside_properties() -> None:

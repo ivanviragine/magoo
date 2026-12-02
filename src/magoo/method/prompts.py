@@ -346,6 +346,14 @@ def challenger_prompt(
                 "dominance": "Whether a more fundamental failure already dominates this.",
                 "specificity": "Introduced or worsened by this change, vs. pre-existing.",
                 "evidence": "Verified file:line and concrete trigger (or refutation).",
+                "code_evidence": [
+                    {
+                        "path": "src/caller.py",
+                        "start_line": 12,
+                        "end_line": 15,
+                        "excerpt": "Exact line(s) inspected in the pinned checkout.",
+                    }
+                ],
             }
         ]
     }
@@ -713,6 +721,15 @@ def final_challenge_prompt(
                 "verdict": "confirmed",
                 "evidence": "Exact code location and the reachable path that survived refutation.",
                 "priority": "P1",
+                "depends_on_outside_diff": True,
+                "code_evidence": [
+                    {
+                        "path": "src/caller.py",
+                        "start_line": 12,
+                        "end_line": 15,
+                        "excerpt": "Exact line(s) from the pinned checkout supporting the verdict.",
+                    }
+                ],
             }
         ],
         "review_complete": True,
@@ -743,6 +760,15 @@ evidence. Give exactly one verdict per input ID:
 - "confirmed": concrete code evidence supports the finding. Give its warranted priority.
 - "refuted": the code disproves the finding or another finding covers it. Set priority to null.
 - "unconfirmed": the material does not establish or refute it. Set priority to null.
+
+For each verdict, set `depends_on_outside_diff` to `true` when confirming or refuting the
+finding depends on code outside the pinned diff (such as an unchanged caller, guard,
+permission check, or config file), and `false` when the pinned diff is self-contained.
+Whenever `depends_on_outside_diff` is `true` on a P0/P1 decision—or whenever you cite files
+outside the diff—populate `code_evidence` with one or more exact `{{"path", "start_line",
+"end_line", "excerpt"}}` entries verified against the pinned checkout (or
+`<snapshot-id>/<path>` for a related repository). Magoo verifies these references against
+the pinned snapshot; unverified blocking claims are downgraded to `unconfirmed`.
 
 Compare the entire result with both witnesses and the reconciliation. If a material
 omission or contradiction makes the report incomplete, set review_complete to false

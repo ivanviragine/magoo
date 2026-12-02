@@ -65,6 +65,7 @@ from magoo.method.schemas import (
     ClassifiedFinding,
     DigOutput,
     FinalChallengeOutput,
+    FinalChallengeVerdict,
     PriorVerdictItem,
     QuickChallengeClassifyOutput,
     ReconcileClassifyOutput,
@@ -73,6 +74,7 @@ from magoo.method.schemas import (
 )
 from magoo.recipes.models import PRIORITY_ORDER, ReportingPolicy, ResolvedRunConfig
 from magoo.recipes.related import RelatedRepository
+from magoo.report.diff import DiffIndex
 from magoo.report.walk import parse_anchor
 from magoo.sandbox import related as related_snapshots
 from magoo.sandbox.worktree import Sandbox, create_detached_worktree, write_untracked_snapshot
@@ -644,6 +646,7 @@ def execute_run(
                 receipts=receipts,
                 reporting=reporting,
                 target_summary=target_summary,
+                diff_text=diff_text,
                 reviewed_diff=_reviewed_diff(diff_text, diff_path),
                 related_pairs=related_pairs,
                 readable_dirs=[*related_dirs, *diff_dirs],
@@ -1136,6 +1139,72 @@ def _run_full_stages2_and_3(
     )
 
 
+def _location_outside_diff(location: str, diff_index: DiffIndex) -> bool:
+    """Return True when ``location`` points outside the hunks of the pinned diff."""
+    anchor = parse_anchor(location)
+    if anchor is not None:
+        path, start_line, end_line = anchor
+        if not diff_index.contains(path, start_line):
+            return True
+        if end_line is None:
+            return False
+        if not diff_index.contains(path, end_line):
+            return True
+        if end_line - start_line <= 200:
+            return any(
+                not diff_index.contains(path, line) for line in range(start_line, end_line + 1)
+            )
+        return False
+    cleaned = location.strip().strip("`")
+    if cleaned and " " not in cleaned and ("/" in cleaned or "." in cleaned):
+        return not diff_index.has_file(cleaned)
+    return False
+
+
+def _verify_final_verdicts(
+    verdicts: list[FinalChallengeVerdict],
+    *,
+    candidates: dict[str, Finding],
+    diff_text: str,
+    worktree: Path,
+    related_pairs: list[tuple[str, str]],
+) -> tuple[list[FinalChallengeVerdict], dict[str, str]]:
+    """Verify structured snapshot evidence for blocking Phase 9 decisions."""
+    diff_index = DiffIndex.parse(diff_text)
+    related_roots = {snap_id: Path(snap_path) for snap_id, snap_path in related_pairs}
+    verified: list[FinalChallengeVerdict] = []
+    evidence_failures: dict[str, str] = {}
+    for verdict in verdicts:
+        finding = candidates[verdict.id]
+        is_blocking = finding.rank <= 1 or verdict.priority in {"P0", "P1"}
+        if is_blocking and verdict.verdict in {"confirmed", "refuted"}:
+            outside_diff = verdict.depends_on_outside_diff or _location_outside_diff(
+                finding.location, diff_index
+            )
+            if outside_diff or verdict.code_evidence:
+                ok, errors = ev.verify_code_evidence(
+                    verdict.code_evidence,
+                    worktree=worktree,
+                    related_roots=related_roots,
+                )
+                if not ok:
+                    reason = "; ".join(errors)
+                    evidence_failures[verdict.id] = (
+                        verdict.priority if verdict.priority in {"P0", "P1"} else finding.priority
+                    )
+                    verdict = verdict.model_copy(
+                        update={
+                            "verdict": "unconfirmed",
+                            "priority": None,
+                            "evidence": (
+                                f"{verdict.evidence} [Evidence verification failed: {reason}]"
+                            ).strip(),
+                        }
+                    )
+        verified.append(verdict)
+    return verified, evidence_failures
+
+
 def _run_final_challenge(
     *,
     run: store.RunFolder,
@@ -1147,6 +1216,7 @@ def _run_final_challenge(
     receipts: rc.RunReceipts,
     reporting: ReportingPolicy,
     target_summary: str,
+    diff_text: str,
     reviewed_diff: str,
     related_pairs: list[tuple[str, str]],
     readable_dirs: list[Path],
@@ -1255,18 +1325,34 @@ def _run_final_challenge(
         return None
 
     parsed: FinalChallengeOutput = turn.parsed
+    verified_verdicts, evidence_failures = _verify_final_verdicts(
+        parsed.verdicts,
+        candidates=candidates,
+        diff_text=diff_text,
+        worktree=run.worktree,
+        related_pairs=related_pairs,
+    )
     receipt.summary = parsed.summary
-    receipt.verdicts = parsed.verdicts
+    receipt.verdicts = verified_verdicts
     lines = ["# Final challenge", "", parsed.summary, ""]
-    for verdict in parsed.verdicts:
+    for verdict in verified_verdicts:
         priority = f" ({verdict.priority})" if verdict.priority else ""
         lines.append(f"- {verdict.id} — {verdict.verdict}{priority}: {verdict.evidence}")
+        for ref in verdict.code_evidence:
+            span = (
+                f"{ref.start_line}-{ref.end_line}"
+                if ref.end_line != ref.start_line
+                else str(ref.start_line)
+            )
+            lines.append(f"  - Evidence: `{ref.path}:{span}` — `{ref.excerpt}`")
     run.final_challenge_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     blockers = [
-        f"{verdict.id} ({candidates[verdict.id].priority}): {verdict.evidence}"
-        for verdict in parsed.verdicts
-        if verdict.verdict == "unconfirmed" and candidates[verdict.id].rank <= 1
+        f"{verdict.id} ({evidence_failures.get(verdict.id, candidates[verdict.id].priority)}): "
+        f"{verdict.evidence}"
+        for verdict in verified_verdicts
+        if verdict.verdict == "unconfirmed"
+        and (candidates[verdict.id].rank <= 1 or verdict.id in evidence_failures)
     ]
     if blockers:
         receipt.error = "Unresolved blocking findings: " + "; ".join(blockers)
@@ -1276,7 +1362,7 @@ def _run_final_challenge(
         return None
 
     receipt.status = "confirmed"
-    decisions = {item.id: item for item in parsed.verdicts}
+    decisions = {item.id: item for item in verified_verdicts}
     turn_ref = TurnRef(run=run.id, turn=turn.turn_id, participant=seat.id)
     verified: list[Finding] = []
     for finding in outcome.raw_findings:

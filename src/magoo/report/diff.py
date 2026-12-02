@@ -143,6 +143,15 @@ class DiffIndex:
 
         return index
 
+    def contains(self, path: str, line: int) -> bool:
+        """Whether ``path:line`` appears on either side of a reviewed diff hunk."""
+        return (_normalize_rel_path(path), line) in self._positions
+
+    def has_file(self, path: str) -> bool:
+        """Whether ``path`` has any hunk in the reviewed diff."""
+        normalized = _normalize_rel_path(path)
+        return any(key_path == normalized for key_path, _ in self._positions)
+
     def resolve(
         self,
         path: str,
@@ -304,3 +313,10 @@ def _decode_git_path(value: str) -> str:
 
 def _strip_prefix(value: str, prefix: str) -> str:
     return value[len(prefix) :] if value.startswith(prefix) else value
+
+
+def _normalize_rel_path(value: str) -> str:
+    cleaned = value.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned

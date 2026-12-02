@@ -221,6 +221,17 @@ class RunReceipts(_Model):
                 f"{', '.join(self.reconciler.missing_ids)}"
             )
 
+        if (
+            self.final_challenge is not None
+            and self.final_challenge.status == "confirmed"
+            and self.final_challenge.input_ids
+            and self.final_challenge.tool_steps == 0
+        ):
+            warnings.append(
+                "Final challenge answered with 0 tool steps "
+                "(did not open repository files to verify proposed findings)."
+            )
+
         if plan is not None and plan.requires_full_phases:
             expected_seats = Counter(seat.id for seat in plan.seats if seat.stage == "reviewer")
             if Counter(receipt.seat_id for receipt in self.reviewers) != expected_seats:

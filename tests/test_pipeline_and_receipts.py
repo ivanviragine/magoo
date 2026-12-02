@@ -1125,3 +1125,293 @@ def test_require_baseline_isolation_rechecks_enforcement_on_execution_and_resume
         "Baseline seal matched" in r and "outside-workspace read isolation" in r
         for r in receipts_unverified.reasons
     )
+
+
+def test_phase9_zero_tool_steps_warning_distinguishes_zero_from_unavailable() -> None:
+    from magoo.engine.receipts import (
+        BaselineReceipt,
+        ChallengerReceipt,
+        FinalChallengeReceipt,
+        ReconcilerReceipt,
+        ReviewerReceipt,
+        RunReceipts,
+    )
+
+    def _receipts(tool_steps: int | None, input_ids: list[str]) -> RunReceipts:
+        r = RunReceipts(
+            recipe="standard",
+            baseline=BaselineReceipt(status="confirmed", sha256="abc", isolated=True, turn_id="t0"),
+            reviewers=[
+                ReviewerReceipt(seat_id="rev", status="confirmed", tool_steps=2, turn_id="t1")
+            ],
+            challenger=ChallengerReceipt(
+                status="confirmed", input_ids=["F1"], tool_steps=2, turn_id="t2"
+            ),
+            reconciler=ReconcilerReceipt(
+                status="confirmed", baseline_seal_intact=True, turn_id="t3"
+            ),
+            final_challenge=FinalChallengeReceipt(
+                status="confirmed",
+                input_ids=input_ids,
+                tool_steps=tool_steps,
+                turn_id="t4",
+            ),
+        )
+        r.evaluate()
+        return r
+
+    r_zero = _receipts(tool_steps=0, input_ids=["F1"])
+    assert r_zero.overall_passed
+    assert any("Final challenge answered with 0 tool steps" in w for w in r_zero.warnings)
+
+    r_none = _receipts(tool_steps=None, input_ids=["F1"])
+    assert r_none.overall_passed
+    assert not any("Final challenge answered with 0 tool steps" in w for w in r_none.warnings)
+
+    r_empty = _receipts(tool_steps=0, input_ids=[])
+    assert r_empty.overall_passed
+    assert not any("Final challenge answered with 0 tool steps" in w for w in r_empty.warnings)
+
+
+def test_verify_code_evidence_checks_worktree_related_and_safety(tmp_path: Path) -> None:
+    from magoo.findings.evidence import verify_code_evidence
+    from magoo.method.schemas import CodeEvidenceRef
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "src").mkdir()
+    (wt / "src" / "auth.py").write_text(
+        "def guard(user):\n    if user is None:\n        return False\n    return True\n",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret-token\n", encoding="utf-8")
+    (wt / "src" / "link.py").symlink_to(outside)
+
+    related = tmp_path / "related-api"
+    related.mkdir()
+    (related / "client.py").write_text("TIMEOUT = 30\n", encoding="utf-8")
+
+    ok, errs = verify_code_evidence(
+        [
+            CodeEvidenceRef(
+                path="src/auth.py",
+                start_line=2,
+                end_line=3,
+                excerpt="if user is None: return False",
+            )
+        ],
+        worktree=wt,
+    )
+    assert ok and errs == []
+
+    ok_rel, errs_rel = verify_code_evidence(
+        [
+            CodeEvidenceRef(
+                path="api@abc/client.py", start_line=1, end_line=1, excerpt="TIMEOUT = 30"
+            )
+        ],
+        worktree=wt,
+        related_roots={"api@abc": related},
+    )
+    assert ok_rel and errs_rel == []
+
+    ok_empty, errs_empty = verify_code_evidence([], worktree=wt)
+    assert not ok_empty and "no code_evidence" in errs_empty[0]
+
+    ok_mismatch, errs_mismatch = verify_code_evidence(
+        [CodeEvidenceRef(path="src/auth.py", start_line=1, end_line=2, excerpt="return True")],
+        worktree=wt,
+    )
+    assert not ok_mismatch and "did not match" in errs_mismatch[0]
+
+    ok_oob, errs_oob = verify_code_evidence(
+        [CodeEvidenceRef(path="src/auth.py", start_line=1, end_line=99, excerpt="def guard")],
+        worktree=wt,
+    )
+    assert not ok_oob and "out of bounds" in errs_oob[0]
+
+    ok_traversal, _ = verify_code_evidence(
+        [CodeEvidenceRef(path="../secret.txt", start_line=1, end_line=1, excerpt="top-secret")],
+        worktree=wt,
+    )
+    assert not ok_traversal
+
+    ok_abs, _ = verify_code_evidence(
+        [CodeEvidenceRef(path=str(outside), start_line=1, end_line=1, excerpt="top-secret")],
+        worktree=wt,
+    )
+    assert not ok_abs
+
+    ok_symlink, _ = verify_code_evidence(
+        [CodeEvidenceRef(path="src/link.py", start_line=1, end_line=1, excerpt="top-secret")],
+        worktree=wt,
+    )
+    assert not ok_symlink
+
+
+def test_phase9_verifies_outside_diff_evidence_for_blocking_findings(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    import subprocess
+
+    # Add an unchanged caller file on main and merge into feature so it lives outside the diff.
+    def _git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args], cwd=repo_with_branch, check=True, capture_output=True, text=True
+        )
+
+    _git("checkout", "main")
+    (repo_with_branch / "caller.py").write_text(
+        "from app import div\n\ndef run(x):\n    return div(x, 0)\n",
+        encoding="utf-8",
+    )
+    _git("add", "caller.py")
+    _git("commit", "-m", "add unchanged caller")
+    _git("checkout", "feature")
+    _git("rebase", "main")
+
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+
+    def _run_with_phase9(
+        final_payload: dict[str, Any],
+        *,
+        reconcile_location: str = "app.py:6",
+        reconcile_priority: str = "P1",
+    ) -> pipeline.SessionResult:
+        run_folder = pipeline.prepare_run(
+            repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+        )
+
+        def fake_ask(request: AskRequest, **_kwargs: object) -> AskResult:
+            p = request.prompt
+            if "blind baseline code review" in p:
+                return _ok_result(request, _baseline_payload())
+            if "Phases 2-4" in p:
+                return _ok_result(request, _reviewer_payload(list(LENSES)))
+            if "Phase 5 (Adversarial Challenge)" in p:
+                return _ok_result(request, _challenge_payload(["F1"]))
+            if "Final Challenge (Phase 9)" in p:
+                return _ok_result(request, final_payload)
+            rec = _reconcile_payload(finding_ids=["F1"])
+            rec["findings"][0]["location"] = reconcile_location
+            rec["findings"][0]["priority"] = reconcile_priority
+            return _ok_result(request, rec)
+
+        return pipeline.execute_run(run_folder, ask=fake_ask, target=target, config=config)
+
+    # 1) Outside-diff P1 confirmation WITHOUT code_evidence is downgraded to unconfirmed & fails.
+    res_missing = _run_with_phase9(
+        {
+            "verdicts": [
+                {
+                    "id": "F1",
+                    "verdict": "confirmed",
+                    "priority": "P1",
+                    "evidence": "caller.py passes 0 into div().",
+                    "depends_on_outside_diff": True,
+                    "code_evidence": [],
+                }
+            ],
+            "review_complete": True,
+            "summary": "Checked caller.",
+        }
+    )
+    assert not res_missing.trustworthy
+    assert res_missing.exit_code == EXIT_GATE_FAILED
+    assert res_missing.receipts.final_challenge is not None
+    assert res_missing.receipts.final_challenge.verdicts[0].verdict == "unconfirmed"
+    assert "Evidence verification failed" in (res_missing.receipts.final_challenge.error or "")
+
+    # 2) Outside-diff P1 confirmation WITH valid snapshot code_evidence passes and records citation.
+    res_verified = _run_with_phase9(
+        {
+            "verdicts": [
+                {
+                    "id": "F1",
+                    "verdict": "confirmed",
+                    "priority": "P1",
+                    "evidence": "caller.py passes 0 into div().",
+                    "depends_on_outside_diff": True,
+                    "code_evidence": [
+                        {
+                            "path": "caller.py",
+                            "start_line": 3,
+                            "end_line": 4,
+                            "excerpt": "return div(x, 0)",
+                        }
+                    ],
+                }
+            ],
+            "review_complete": True,
+            "summary": "Verified unchanged caller against snapshot.",
+        }
+    )
+    assert res_verified.trustworthy, res_verified.receipts.reasons
+    final_md = (res_verified.run_dir / "final-challenge.md").read_text(encoding="utf-8")
+    assert "`caller.py:3-4`" in final_md
+
+    # 3) Finding anchored outside the diff fails even if depends_on_outside_diff is False.
+    res_out_loc = _run_with_phase9(
+        {
+            "verdicts": [
+                {
+                    "id": "F1",
+                    "verdict": "refuted",
+                    "priority": None,
+                    "evidence": "caller.py guards zero.",
+                    "depends_on_outside_diff": False,
+                    "code_evidence": [],
+                }
+            ],
+            "review_complete": True,
+            "summary": "Refuted.",
+        },
+        reconcile_location="caller.py:4",
+    )
+    assert not res_out_loc.trustworthy
+    assert res_out_loc.exit_code == EXIT_GATE_FAILED
+
+    # 4) Upgrading P2 -> P1 on an unverified outside-diff claim also blocks publication.
+    res_upgrade = _run_with_phase9(
+        {
+            "verdicts": [
+                {
+                    "id": "F1",
+                    "verdict": "confirmed",
+                    "priority": "P1",
+                    "evidence": "caller.py triggers it on every request.",
+                    "depends_on_outside_diff": True,
+                    "code_evidence": [
+                        {
+                            "path": "caller.py",
+                            "start_line": 4,
+                            "end_line": 4,
+                            "excerpt": "nonexistent_call()",
+                        }
+                    ],
+                }
+            ],
+            "review_complete": True,
+            "summary": "Upgraded to P1.",
+        },
+        reconcile_priority="P2",
+    )
+    assert not res_upgrade.trustworthy
+    assert res_upgrade.exit_code == EXIT_GATE_FAILED
+    assert res_upgrade.receipts.final_challenge is not None
+    assert "F1 (P1)" in (res_upgrade.receipts.final_challenge.error or "")
