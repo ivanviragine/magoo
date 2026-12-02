@@ -102,6 +102,6 @@ with `-r` to select a local project draft.
    - Never dismiss a finding on your own. Only after the user explicitly asks:
      `magoo dismiss F3 --note "<user's reason>"`
    - Never post to GitHub without showing the exact preview and receiving the user's go:
-     1. Preview: `magoo post <run_id> [--include-p2] [--finding F1 ...]` (defaults to P0/P1; non-TTY prints preview + digest).
+     1. Preview: `magoo post <run_id> [--include-p2] [--event comment|approve|request-changes] [--finding F1 ...]` (defaults to P0/P1 and `comment`; non-TTY prints preview + digest).
      2. Only after user confirms: `magoo post <run_id> --confirm <digest>`.
      3. Never post review comments via `gh` directly when Magoo drafted them.

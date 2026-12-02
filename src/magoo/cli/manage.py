@@ -261,6 +261,17 @@ def cmd_post(
         bool,
         typer.Option("--include-p2", help="Include P2 findings in the default batch."),
     ] = False,
+    event: Annotated[
+        str,
+        typer.Option(
+            "--event",
+            help="GitHub review action: comment (default), approve, or request-changes.",
+        ),
+    ] = "comment",
+    body: Annotated[
+        str,
+        typer.Option("--body", help="Optional main GitHub review comment (Markdown)."),
+    ] = "",
     walk: Annotated[
         bool, typer.Option("--walk", help="Interactively keep/edit/skip/elaborate/dig.")
     ] = False,
@@ -292,6 +303,8 @@ def cmd_post(
                 repo_root=root,
                 finding_ids=finding,
                 include_p2=include_p2,
+                event=event,
+                review_body=body,
                 walk_interactive=walk,
                 markdown_only=markdown,
                 confirm_digest=confirm,
@@ -318,8 +331,10 @@ def cmd_post(
             return
 
         if res.get("posted"):
+            action = res.get("action_label") or "Comment"
             console.success(
-                f"Posted {res['items']} item(s) to {res['pr']} (digest {res['digest']})."
+                f"Posted {action} review ({res['items']} item(s)) to {res['pr']} "
+                f"(digest {res['digest']})."
             )
             return
 

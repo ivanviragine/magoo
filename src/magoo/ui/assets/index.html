@@ -131,6 +131,14 @@
         <p id="comment-error" class="inline-error" role="alert" hidden></p>
         <form id="comment-form" class="panel">
           <div class="field">
+            <label for="review-event">GitHub review action</label>
+            <select id="review-event">
+              <option value="COMMENT">Comment (default)</option>
+              <option value="APPROVE">Approve</option>
+              <option value="REQUEST_CHANGES">Request changes</option>
+            </select>
+          </div>
+          <div class="field">
             <label for="review-body">Main review comment (optional)</label>
             <textarea id="review-body" rows="3" spellcheck="false"
                       placeholder="Write a review comment in Markdown"></textarea>
@@ -157,6 +165,14 @@
     <h2 id="confirm-title">Confirm GitHub review</h2>
     <a id="confirm-pr" target="_blank" rel="noopener noreferrer" hidden></a>
     <p id="confirm-target"></p>
+    <div class="field">
+      <label for="confirm-event">Review action</label>
+      <select id="confirm-event">
+        <option value="COMMENT">Comment</option>
+        <option value="APPROVE">Approve</option>
+        <option value="REQUEST_CHANGES">Request changes</option>
+      </select>
+    </div>
     <div id="payload" role="region" aria-label="Review preview" tabindex="0"></div>
     <details id="payload-source">
       <summary>Markdown source</summary>

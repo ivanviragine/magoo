@@ -44,7 +44,12 @@ payload before approving it on an interactive terminal.
 
 ## Checks before submission
 
-- Magoo submits kept comments in one GitHub review with the `COMMENT` event.
+- Magoo submits kept comments in one GitHub review. `COMMENT` is the default
+  action and the only action permitted for unattended `--auto` delivery. Users
+  can explicitly select `Approve` (`--event approve`) or `Request changes`
+  (`--event request-changes`) in the terminal or browser final preview; the
+  chosen action is bound to the confirmation digest and recorded in `posts.jsonl`.
+  Complete clean runs can be explicitly approved with zero inline comments.
 - Inline anchors are checked against the pinned PR diff. Out-of-hunk findings
   become notes in the review body.
 - Live base and head SHAs must match the reviewed PR. If the PR moved, rerun

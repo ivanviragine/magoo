@@ -490,3 +490,70 @@ def test_browser_preselects_only_p0_and_p1_while_allowing_explicit_p2_delivery(
     assert posted[0]["comments"] == [
         {"path": "util.py", "line": 2, "side": "RIGHT", "body": by_id["F2"]["body"]}
     ]
+
+
+def test_browser_explicit_approve_clean_run_and_request_changes_confirmation(
+    server: ReviewServer,
+    services: tuple[dict[str, str], list[dict[str, object]]],
+) -> None:
+    _, posted = services
+    assert (
+        _request(
+            server,
+            "/api/preview",
+            {"tab": 1, "target": "123", "recipe": "standard", "tool": "claude"},
+        )[0]
+        == 202
+    )
+    _wait_for_worker(server)
+    job = _request(server, "/api/status")[1]["tabs"][0]
+    assert _request(server, "/api/start", {"tab": 1, "preview": job["preview"]})[0] == 202
+    _wait_for_worker(server)
+    run_id = _request(server, "/api/status")[1]["tabs"][0]["run"]
+
+    # Previewing a different action invalidates the earlier approval token and changes the digest.
+    status, comment_preview = _request(
+        server,
+        "/api/preview-post",
+        {"run": run_id, "bodies": {"F1": "Please fix."}, "event": "COMMENT"},
+    )
+    assert status == 200 and comment_preview["event"] == "COMMENT"
+    status, rc_preview = _request(
+        server,
+        "/api/preview-post",
+        {"run": run_id, "bodies": {"F1": "Please fix."}, "event": "REQUEST_CHANGES"},
+    )
+    assert status == 200 and rc_preview["event"] == "REQUEST_CHANGES"
+    assert rc_preview["digest"] != comment_preview["digest"]
+    assert (
+        _request(server, "/api/post", {"run": run_id, "approval": comment_preview["approval"]})[0]
+        == 400
+    )
+    status, delivered = _request(
+        server, "/api/post", {"run": run_id, "approval": rc_preview["approval"]}
+    )
+    assert status == 200 and delivered["posted"] is True
+    assert posted[-1]["event"] == "REQUEST_CHANGES"
+
+    # Clean run (zero open findings) can be explicitly approved with zero inline comments.
+    run = store.find_run(server.workspace.root, run_id)
+    outcome = store.read_json(run.findings_json)
+    outcome["findings"] = outcome["raw_findings"] = []
+    outcome["status"] = "clean"
+    store.write_json(run.findings_json, outcome)
+
+    status, approve_preview = _request(
+        server,
+        "/api/preview-post",
+        {"run": run_id, "bodies": {}, "review_body": "Clean review.", "event": "APPROVE"},
+    )
+    assert status == 200, approve_preview
+    assert approve_preview["event"] == "APPROVE"
+    assert approve_preview["items"] == 0
+    status, approved = _request(
+        server, "/api/post", {"run": run_id, "approval": approve_preview["approval"]}
+    )
+    assert status == 200 and approved["posted"] is True
+    assert posted[-1]["event"] == "APPROVE"
+    assert posted[-1]["comments"] == []
+    assert posted[-1]["body"] == "Clean review."
