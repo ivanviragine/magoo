@@ -444,6 +444,8 @@ def execute_post(
     auto: bool = False,
     max_comments: int | None = None,
     dig_fn: Any = None,
+    discuss_fn: Any = None,
+    apply_revision_fn: Any = None,
     edited_bodies: dict[str, str] | None = None,
     review_body: str = "",
     preview_only: bool = False,
@@ -773,6 +775,8 @@ def execute_post(
             max_comments=remaining_cap,
             elaborate_fn=_elaborate,
             dig_fn=dig_fn,
+            discuss_fn=discuss_fn,
+            apply_revision_fn=apply_revision_fn,
             overlaps=overlaps_by_id,
         )
         if items

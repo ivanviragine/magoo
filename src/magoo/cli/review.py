@@ -221,7 +221,7 @@ def _handle_delivery(result: Any, *, repo_root: Path, post_mode: str, post_mod: 
             )
         return None
     from magoo import store
-    from magoo.engine.pipeline import run_dig
+    from magoo.engine.pipeline import apply_finding_revision, run_dig, run_discuss
     from magoo.findings.policy import EXIT_DELIVERY_FAILED
 
     run_folder = store.RunFolder(repo_root, result.run_id)
@@ -232,6 +232,12 @@ def _handle_delivery(result: Any, *, repo_root: Path, post_mode: str, post_mod: 
             walk_interactive=(post_mode == "walk"),
             auto=(post_mode == "auto"),
             dig_fn=lambda fid: run_dig(run_folder, fid),
+            discuss_fn=lambda fid, q, draft: run_discuss(
+                run_folder, fid, question=q, current_draft=draft
+            ),
+            apply_revision_fn=lambda fid, did: apply_finding_revision(
+                run_folder, fid, discussion_id=did
+            ),
         )
     except post_mod.PostServiceError as exc:
         res = {"status": exc.status, "error": str(exc)}

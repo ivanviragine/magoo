@@ -69,6 +69,19 @@ class _ConfirmPost(_Input):
     approval: str
 
 
+class _Discuss(_Input):
+    run: int = Field(gt=0)
+    finding_id: str = Field(min_length=1, max_length=64)
+    question: str = Field(default="", max_length=2000)
+    current_draft: str = Field(default="", max_length=20000)
+
+
+class _ApplyRevision(_Input):
+    run: int = Field(gt=0)
+    finding_id: str = Field(min_length=1, max_length=64)
+    discussion_id: str = Field(min_length=1, max_length=128)
+
+
 class _OpenReport(_Input):
     run: int = Field(gt=0)
     embedded: bool = False
@@ -286,6 +299,21 @@ class _Handler(BaseHTTPRequestHandler):
                 approval = _ConfirmPost.model_validate_json(body)
                 workspace.cancel_post(approval.run, approval.approval)
                 self._json({"status": "cancelled"})
+            elif self.path == "/api/discuss":
+                discuss_req = _Discuss.model_validate_json(body)
+                self._json(
+                    workspace.discuss(
+                        discuss_req.run,
+                        discuss_req.finding_id,
+                        question=discuss_req.question,
+                        current_draft=discuss_req.current_draft,
+                    )
+                )
+            elif self.path == "/api/apply-revision":
+                rev_req = _ApplyRevision.model_validate_json(body)
+                self._json(
+                    workspace.apply_revision(rev_req.run, rev_req.finding_id, rev_req.discussion_id)
+                )
             else:
                 self._json({"error": "Page not found."}, HTTPStatus.NOT_FOUND)
         except (ValueError, RuntimeError, OSError) as exc:

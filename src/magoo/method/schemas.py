@@ -282,6 +282,17 @@ class DigOutput(_StrictModel):
     dominance: NonEmpty
     specificity: NonEmpty
     rationale: NonEmpty
+    depends_on_outside_diff: bool = False
+    code_evidence: list[CodeEvidenceRef] = Field(default_factory=list)
+    proposed_draft: str | None = None
+
+    @model_validator(mode="after")
+    def _priority_matches_verdict(self) -> DigOutput:
+        if self.verdict == "reprioritize" and self.priority is None:
+            raise ValueError("Set a priority when verdict is 'reprioritize'.")
+        if self.verdict == "drop" and self.priority is not None:
+            raise ValueError("Set priority to null when verdict is 'drop'.")
+        return self
 
 
 class ThreadOverlapMatch(_StrictModel):

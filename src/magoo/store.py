@@ -145,6 +145,8 @@ class RunFolder:
         self.classification_json = self.path / "classification.json"
         self.findings_json = self.path / "findings.json"
         self.author = self.path / "author.jsonl"
+        self.discussions = self.path / "discussions.jsonl"
+        self.revisions = self.path / "revisions.jsonl"
         self.comments_draft_md = self.path / "comments-draft.md"
         self.posts = self.path / "posts.jsonl"
         self.report_json = self.path / "report.json"

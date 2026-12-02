@@ -50,6 +50,7 @@ from magoo.findings.models import (
     Position,
     ResolvedEvidence,
     RunOutcome,
+    Status,
     TurnRef,
 )
 from magoo.findings.policy import EXIT_GATE_FAILED, EXIT_HARNESS_ERROR, apply_policy, exit_code_for
@@ -72,7 +73,7 @@ from magoo.method.schemas import (
     ReconciliationSection,
     ReviewerOutput,
 )
-from magoo.recipes.models import PRIORITY_ORDER, ReportingPolicy, ResolvedRunConfig
+from magoo.recipes.models import PRIORITY_ORDER, Priority, ReportingPolicy, ResolvedRunConfig
 from magoo.recipes.related import RelatedRepository
 from magoo.report.diff import DiffIndex
 from magoo.report.walk import parse_anchor
@@ -1213,7 +1214,13 @@ def _run_final_challenge(
     related_pairs: list[tuple[str, str]],
     readable_dirs: list[Path],
     files: tuple[list[str], int] | None,
+    worktree: Path | None = None,
+    own_root: Path | None = None,
+    write_final_md: bool = True,
+    final_md_out: list[str] | None = None,
 ) -> RunOutcome | None:
+    active_worktree = worktree or run.worktree
+    active_own_root = own_root or (run.participants / "final-challenge")
     candidates = {
         finding.id: finding for finding in outcome.raw_findings if finding.status == "open"
     }
@@ -1247,14 +1254,14 @@ def _run_final_challenge(
     )
     witnesses = "\n\n".join(
         [
-            *(path.read_text(encoding="utf-8") for path in witness_artifacts),
+            *(path.read_text(encoding="utf-8") for path in witness_artifacts if path.is_file()),
             "Provisional release checks: " + json.dumps(outcome.release_checks, ensure_ascii=False),
             "Dropped candidates: " + json.dumps(outcome.dropped, ensure_ascii=False),
         ]
     )
     prompt = prompts.final_challenge_prompt(
         target_summary=target_summary,
-        worktree_path=str(run.worktree),
+        worktree_path=str(active_worktree),
         reviewed_diff=reviewed_diff,
         candidate_json=candidate_json,
         witnesses=witnesses,
@@ -1293,8 +1300,8 @@ def _run_final_challenge(
             seat=seat,
             phase="final-challenge",
             prompt=prompt,
-            worktree=run.worktree,
-            own_root=run.participants / "final-challenge",
+            worktree=active_worktree,
+            own_root=active_own_root,
             inputs=inputs,
             model_cls=FinalChallengeOutput,
             validate_extra=validate,
@@ -1321,7 +1328,7 @@ def _run_final_challenge(
         parsed.verdicts,
         candidates=candidates,
         diff_text=diff_text,
-        worktree=run.worktree,
+        worktree=active_worktree,
         related_pairs=related_pairs,
     )
     receipt.summary = parsed.summary
@@ -1337,7 +1344,11 @@ def _run_final_challenge(
                 else str(ref.start_line)
             )
             lines.append(f"  - Evidence: `{ref.path}:{span}` — `{ref.excerpt}`")
-    run.final_challenge_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rendered_md = "\n".join(lines) + "\n"
+    if final_md_out is not None:
+        final_md_out.append(rendered_md)
+    if write_final_md:
+        run.final_challenge_md.write_text(rendered_md, encoding="utf-8")
 
     blockers = [
         f"{verdict.id} ({evidence_failures.get(verdict.id, candidates[verdict.id].priority)}): "
@@ -1600,24 +1611,164 @@ def _persist_outcome_artifacts(
     drafts_md = art.render_comments_draft_md(outcome.findings, max_comments=reporting.max_comments)
     if drafts_md:
         run.comments_draft_md.write_text(drafts_md, encoding="utf-8")
+    elif run.comments_draft_md.is_file():
+        run.comments_draft_md.unlink()
 
     from magoo.report import html as html_report
 
     html_report.write_reports(run, plan, receipts, outcome)
 
 
+class RevisionGateError(RuntimeError):
+    """A proposed official finding revision did not pass the final challenge gate."""
+
+
+@dataclass(frozen=True, slots=True)
+class FindingDiscussion:
+    """One read-only challenger follow-up turn tied to a finding and pinned revision."""
+
+    discussion_id: str
+    run_id: int
+    finding_id: str
+    inspected_revision: str
+    question: str
+    turn_id: str
+    seat_id: str
+    tool: str
+    model: str
+    current_priority: Priority
+    current_status: Status
+    output: DigOutput
+    evidence_verified: bool
+    evidence_errors: list[str]
+    at: str
+
+    @property
+    def proposes_official_change(self) -> bool:
+        if self.output.verdict == "drop":
+            return True
+        return (
+            self.output.verdict == "reprioritize"
+            and self.output.priority is not None
+            and self.output.priority != self.current_priority
+        )
+
+    @property
+    def proposed_priority(self) -> Priority | None:
+        if self.output.verdict == "drop":
+            return None
+        return self.output.priority or self.current_priority
+
+    @property
+    def proposed_status(self) -> Status:
+        return "refuted" if self.output.verdict == "drop" else self.current_status
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "discussion_id": self.discussion_id,
+            "run_id": self.run_id,
+            "finding_id": self.finding_id,
+            "inspected_revision": self.inspected_revision,
+            "question": self.question,
+            "turn_id": self.turn_id,
+            "seat_id": self.seat_id,
+            "tool": self.tool,
+            "model": self.model,
+            "current_priority": self.current_priority,
+            "current_status": self.current_status,
+            "proposes_official_change": self.proposes_official_change,
+            "proposed_priority": self.proposed_priority,
+            "proposed_status": self.proposed_status,
+            "evidence_verified": self.evidence_verified,
+            "evidence_errors": list(self.evidence_errors),
+            "at": self.at,
+            "output": self.output.model_dump(mode="json"),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FindingDiscussion:
+        return cls(
+            discussion_id=str(data["discussion_id"]),
+            run_id=int(data["run_id"]),
+            finding_id=str(data["finding_id"]),
+            inspected_revision=str(data["inspected_revision"]),
+            question=str(data.get("question") or ""),
+            turn_id=str(data["turn_id"]),
+            seat_id=str(data["seat_id"]),
+            tool=str(data.get("tool") or ""),
+            model=str(data.get("model") or ""),
+            current_priority=data["current_priority"],
+            current_status=data["current_status"],
+            output=DigOutput.model_validate(data["output"]),
+            evidence_verified=bool(data.get("evidence_verified", False)),
+            evidence_errors=[str(e) for e in (data.get("evidence_errors") or [])],
+            at=str(data.get("at") or ""),
+        )
+
+
+def _inspected_revision(plan: Plan, meta: dict[str, Any]) -> str:
+    pr_meta = meta.get("pull_request") if isinstance(meta, dict) else None
+    if isinstance(pr_meta, dict) and pr_meta.get("reviewed_head_sha"):
+        return str(pr_meta["reviewed_head_sha"])
+    return plan.target.checkout_revision or str(meta.get("checkout_ref") or "")
+
+
+def _append_jsonl(path: Path, entry: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                entries.append(obj)
+        except ValueError:
+            continue
+    return entries
+
+
+def load_discussions(run: store.RunFolder) -> list[FindingDiscussion]:
+    """Read all recorded finding discussions for ``run``."""
+    out: list[FindingDiscussion] = []
+    for entry in _read_jsonl(run.discussions):
+        with contextlib.suppress(KeyError, ValueError):
+            out.append(FindingDiscussion.from_dict(entry))
+    return out
+
+
+def load_revisions(run: store.RunFolder) -> list[dict[str, Any]]:
+    """Read all recorded official finding revision decisions for ``run``."""
+    return _read_jsonl(run.revisions)
+
+
 @store.lock_review
-def run_dig(
+def run_discuss(
     run: store.RunFolder,
     finding_id: str,
     *,
+    question: str = "",
+    current_draft: str | None = None,
     ask: AskFn = api.ask,
-) -> DigOutput:
-    """Run one focused read-only Phase 5 re-investigation turn on a single finding."""
+) -> FindingDiscussion:
+    """Run one focused read-only challenger turn on a finding and record its evidence."""
     plan = Plan.model_validate(store.read_json(run.plan))
     meta = store.read_json(run.target_meta)
     outcome = ev.load_completed_outcome(run)
-    finding = outcome.get(finding_id)
+    try:
+        finding = outcome.get(finding_id)
+    except KeyError as exc:
+        raise ev.FindingError(str(exc)) from None
+    if finding.status != "open":
+        raise ev.FindingError(f"Finding {finding.id} is already {finding.status}.")
+
     repo_root = Path(plan.root)
     seat = plan.seat("challenger")
     inputs = PlanInputs.model_validate(store.read_json(run.inputs))
@@ -1626,6 +1777,7 @@ def run_dig(
     diff_text = run.diff.read_text(encoding="utf-8") if run.diff.is_file() else ""
     verify_target_material(plan, meta, diff_text)
     diff_excerpt = diff_text[:20_000]
+    inspected_rev = _inspected_revision(plan, meta)
     event_log = store.EventLog(run.events, run_id=str(run.id))
     _, max_turn = _restore_committed(run)
     runner = TurnRunner(
@@ -1657,6 +1809,9 @@ def run_dig(
                 diff_excerpt=diff_excerpt,
                 worktree_path=str(wt_path),
                 related_snapshots=related_pairs,
+                question=question.strip() or None,
+                current_draft=current_draft,
+                inspected_revision=inspected_rev,
             )
             turn_out = runner.run_project_turn(
                 seat=seat,
@@ -1668,14 +1823,312 @@ def run_dig(
                 model_cls=DigOutput,
                 readable_dirs=[Path(path) for _, path in related_pairs],
             )
-            if turn_out.parsed is None:
-                raise RuntimeError(turn_out.error or "dig turn failed")
+            if turn_out.parsed is None or turn_out.turn_id is None:
+                raise RuntimeError(turn_out.error or "discussion turn failed")
             parsed: DigOutput = turn_out.parsed
-            return parsed
+
+            diff_index = DiffIndex.parse(diff_text)
+            outside_diff = parsed.depends_on_outside_diff or _location_outside_diff(
+                finding.location, diff_index
+            )
+            is_blocking_change = (
+                finding.rank <= 1 or parsed.priority in {"P0", "P1"}
+            ) and parsed.verdict in {"drop", "reprioritize"}
+            if parsed.code_evidence or (is_blocking_change and outside_diff):
+                related_roots = {snap_id: Path(snap_path) for snap_id, snap_path in related_pairs}
+                evidence_verified, evidence_errors = ev.verify_code_evidence(
+                    parsed.code_evidence,
+                    worktree=wt_path,
+                    related_roots=related_roots,
+                )
+            else:
+                evidence_verified, evidence_errors = True, []
+
+            discussion = FindingDiscussion(
+                discussion_id=turn_out.turn_id,
+                run_id=run.id,
+                finding_id=finding.id,
+                inspected_revision=inspected_rev,
+                question=question.strip(),
+                turn_id=turn_out.turn_id,
+                seat_id=seat.id,
+                tool=turn_out.tool,
+                model=turn_out.model,
+                current_priority=finding.priority,
+                current_status=finding.status,
+                output=parsed,
+                evidence_verified=evidence_verified,
+                evidence_errors=evidence_errors,
+                at=store.now(),
+            )
+            _append_jsonl(run.discussions, discussion.to_dict())
+            return discussion
         finally:
             sandbox.cleanup()
             if snapshots is not None:
                 snapshots.cleanup()
+
+
+def run_dig(
+    run: store.RunFolder,
+    finding_id: str,
+    *,
+    question: str = "",
+    ask: AskFn = api.ask,
+) -> DigOutput:
+    """Run one focused read-only Phase 5 re-investigation turn on a single finding."""
+    return run_discuss(run, finding_id, question=question, ask=ask).output
+
+
+@store.lock_review
+def apply_finding_revision(
+    run: store.RunFolder,
+    finding_id: str,
+    *,
+    discussion_id: str,
+    ask: AskFn = api.ask,
+) -> dict[str, Any]:
+    """Apply an evidence-backed priority or verdict revision after rechecking the final gate."""
+    plan = Plan.model_validate(store.read_json(run.plan))
+    meta = store.read_json(run.target_meta)
+    receipts = rc.RunReceipts.model_validate(store.read_json(run.receipts))
+    live_outcome = ev.load_completed_outcome(run)
+    try:
+        live_finding = live_outcome.get(finding_id)
+    except KeyError as exc:
+        raise ev.FindingError(str(exc)) from None
+    if live_finding.status != "open":
+        raise ev.FindingError(f"Finding {live_finding.id} is already {live_finding.status}.")
+
+    discussion = next(
+        (
+            item
+            for item in reversed(load_discussions(run))
+            if item.discussion_id == discussion_id
+            and item.finding_id.upper() == live_finding.id.upper()
+        ),
+        None,
+    )
+    if discussion is None:
+        raise ev.FindingError(
+            f"Discussion `{discussion_id}` for finding `{live_finding.id}` was not found."
+        )
+    if (
+        discussion.current_priority != live_finding.priority
+        or discussion.current_status != live_finding.status
+    ):
+        raise ev.FindingError(
+            f"Finding {live_finding.id} has changed since discussion `{discussion_id}`."
+        )
+    if not discussion.proposes_official_change:
+        raise ev.FindingError(
+            "This discussion does not propose an official priority or verdict change."
+        )
+    if not discussion.evidence_verified:
+        detail = "; ".join(discussion.evidence_errors) or "unverified code evidence"
+        raise ev.FindingError(
+            f"Cannot apply an official revision without verified snapshot evidence: {detail}"
+        )
+
+    # Load base findings.json without replayed author.jsonl entries so author notes never duplicate.
+    base_outcome = RunOutcome.model_validate(store.read_json(run.findings_json))
+    reporting = ReportingPolicy.model_validate(plan.reporting)
+    diff_text = run.diff.read_text(encoding="utf-8") if run.diff.is_file() else ""
+    verify_target_material(plan, meta, diff_text)
+
+    discussion_ref = TurnRef(run=run.id, turn=discussion.turn_id, participant=discussion.seat_id)
+    summary_line = (
+        f"Discussion {discussion.discussion_id}: {discussion.output.challenge} "
+        f"({discussion.output.rationale})"
+    )
+    updated_raw: list[Finding] = []
+    for item in base_outcome.raw_findings:
+        if item.id.upper() != live_finding.id.upper():
+            updated_raw.append(item)
+            continue
+        updates: dict[str, Any] = {
+            "challenge_summary": (item.challenge_summary + "\n" + summary_line).strip(),
+            "turns": [*item.turns, discussion_ref],
+        }
+        if discussion.output.verdict == "drop":
+            updates["status"] = "refuted"
+            updates["history"] = [
+                *item.history,
+                HistoryEntry(
+                    run=run.id,
+                    status="refuted",
+                    note=(
+                        f"Dropped after discussion {discussion.discussion_id}: "
+                        f"{discussion.output.rationale}"
+                    ),
+                ),
+            ]
+            base_outcome.dropped.append(
+                f"{item.id} — refuted after discussion {discussion.discussion_id}: "
+                f"{discussion.output.rationale}"
+            )
+        else:
+            assert discussion.output.priority is not None
+            updates["priority"] = discussion.output.priority
+            updates["history"] = [
+                *item.history,
+                HistoryEntry(
+                    run=run.id,
+                    status="open",
+                    note=(
+                        f"Reprioritized {item.priority}->{discussion.output.priority} "
+                        f"after discussion {discussion.discussion_id}: "
+                        f"{discussion.output.rationale}"
+                    ),
+                ),
+            ]
+        updated_raw.append(item.model_copy(update=updates))
+
+    base_outcome.raw_findings = updated_raw
+    base_outcome.findings, base_outcome.held_back = apply_policy(updated_raw, reporting)
+    base_outcome.status = (
+        "findings" if any(f.status == "open" for f in base_outcome.findings) else "clean"
+    )
+
+    receipts_copy = rc.RunReceipts.model_validate(receipts.model_dump())
+    final_md_buf: list[str] = []
+    gate_outcome: RunOutcome | None = base_outcome
+    gate_turn_id = ""
+
+    if plan.requires_full_phases:
+        receipts_copy.reconciler.baseline_seal_intact = rc.verify_baseline_seal(
+            run, receipts_copy.baseline.sha256
+        )
+        if not receipts_copy.reconciler.baseline_seal_intact:
+            gate_outcome = None
+        else:
+            repo_root = Path(plan.root)
+            inputs = PlanInputs.model_validate(store.read_json(run.inputs))
+            restore_mcp_definitions(plan, inputs, repo_root)
+            event_log = store.EventLog(run.events, run_id=str(run.id))
+            _, max_turn = _restore_committed(run)
+            runner = TurnRunner(
+                log=event_log,
+                ask_fn=ask,
+                cancel=threading.Event(),
+                turn_timeout=min(plan.turn_timeout, 300.0),
+                initial_turn_counter=max_turn,
+            )
+            final_seat = plan.final_challenge_seat()
+            target_summary = (
+                f"{plan.target.kind} — {plan.target.label} "
+                f"(base `{plan.target.base or 'unspecified'}`, "
+                f"{plan.target.files_changed} file(s))"
+            )
+            with tempfile.TemporaryDirectory(prefix="magoo-revise-") as tmp_dir:
+                wt_path = Path(tmp_dir) / "worktree"
+                checkout_revision = plan.target.checkout_revision or str(meta["checkout_ref"])
+                create_detached_worktree(repo_root, wt_path, checkout_revision)
+                sandbox = Sandbox(path=wt_path, repo_root=repo_root, keep=False)
+                snapshots: related_snapshots.RelatedSnapshots | None = None
+                try:
+                    _materialize_meta(meta, wt_path)
+                    snapshots, related_pairs = _restore_related_snapshots(meta)
+                    related_dirs = [Path(path) for _, path in related_pairs]
+                    diff_dirs: list[Path] = []
+                    diff_path = run.diff
+                    if len(diff_text.encode("utf-8")) > prompts.MAX_INLINE_DIFF_BYTES:
+                        diff_dir = Path(tmp_dir) / "review-material"
+                        diff_dir.mkdir(exist_ok=True)
+                        diff_path = diff_dir / "target.diff"
+                        diff_path.write_text(diff_text, encoding="utf-8")
+                        diff_dirs.append(diff_dir)
+                    files_for_seat = (
+                        store.project_files(wt_path, 300)
+                        if final_seat.tool in CANNOT_SEARCH_TOOLS and not final_seat.search_commands
+                        else None
+                    )
+                    gate_outcome = _run_final_challenge(
+                        run=run,
+                        outcome=base_outcome,
+                        runner=runner,
+                        seat=final_seat,
+                        inputs=inputs,
+                        kept_turns={},
+                        receipts=receipts_copy,
+                        reporting=reporting,
+                        target_summary=target_summary,
+                        diff_text=diff_text,
+                        reviewed_diff=_reviewed_diff(diff_text, diff_path),
+                        related_pairs=related_pairs,
+                        readable_dirs=[*related_dirs, *diff_dirs],
+                        files=files_for_seat,
+                        worktree=wt_path,
+                        own_root=Path(tmp_dir) / "final-challenge",
+                        write_final_md=False,
+                        final_md_out=final_md_buf,
+                    )
+                    receipts_copy.reconciler.baseline_seal_intact = rc.verify_baseline_seal(
+                        run, receipts_copy.baseline.sha256
+                    )
+                finally:
+                    sandbox.cleanup()
+                    if snapshots is not None:
+                        snapshots.cleanup()
+        if receipts_copy.final_challenge is not None:
+            gate_turn_id = receipts_copy.final_challenge.turn_id
+
+    receipts_copy.evaluate(plan=plan)
+    gate_passed = receipts_copy.overall_passed and gate_outcome is not None
+    revision_id = f"rev-{discussion.discussion_id}-{len(load_revisions(run)) + 1}"
+    revision_record: dict[str, Any] = {
+        "revision_id": revision_id,
+        "at": store.now(),
+        "run": run.id,
+        "finding_id": live_finding.id,
+        "discussion_id": discussion.discussion_id,
+        "inspected_revision": discussion.inspected_revision,
+        "question": discussion.question,
+        "previous_priority": discussion.current_priority,
+        "previous_status": discussion.current_status,
+        "proposed_priority": discussion.proposed_priority,
+        "proposed_status": discussion.proposed_status,
+        "evidence": {
+            "challenge": discussion.output.challenge,
+            "rationale": discussion.output.rationale,
+            "code_evidence": [
+                ref.model_dump(mode="json") for ref in discussion.output.code_evidence
+            ],
+        },
+        "gate_passed": gate_passed,
+        "gate_turn_id": gate_turn_id,
+        "gate_reasons": list(receipts_copy.reasons),
+    }
+    _append_jsonl(run.revisions, revision_record)
+
+    if not gate_passed or gate_outcome is None:
+        reasons = "; ".join(receipts_copy.reasons) or "Final challenge gate did not pass."
+        raise RevisionGateError(
+            f"Revised outcome did not pass the final gate; earlier report kept unchanged. "
+            f"Reasons: {reasons}"
+        )
+
+    if final_md_buf:
+        run.final_challenge_md.write_text(final_md_buf[-1], encoding="utf-8")
+    receipts_copy.write(run)
+    _persist_outcome_artifacts(run, plan, receipts_copy, gate_outcome, reporting)
+    new_code = exit_code_for(receipts_passed=True, outcome=gate_outcome)
+    run.update_state(exit_code=new_code)
+    revised_finding = gate_outcome.get(live_finding.id)
+    return {
+        "applied": True,
+        "revision_id": revision_id,
+        "run": run.id,
+        "finding_id": revised_finding.id,
+        "discussion_id": discussion.discussion_id,
+        "inspected_revision": discussion.inspected_revision,
+        "priority": revised_finding.priority,
+        "status": revised_finding.status,
+        "outcome_status": gate_outcome.status,
+        "exit_code": new_code,
+        "gate_passed": True,
+        "gate_turn_id": gate_turn_id,
+    }
 
 
 def _restore_related_snapshots(

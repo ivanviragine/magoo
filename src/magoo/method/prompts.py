@@ -799,8 +799,11 @@ def dig_prompt(
     diff_excerpt: str,
     worktree_path: str,
     related_snapshots: Sequence[tuple[str, str]] = (),
+    question: str | None = None,
+    current_draft: str | None = None,
+    inspected_revision: str | None = None,
 ) -> str:
-    """Focused Phase 5 re-investigation for ``magoo post --walk`` ``[d]dig``."""
+    """Focused Phase 5 re-investigation or user-driven follow-up on one finding."""
     example = {
         "verdict": "confirmed",
         "priority": "P1",
@@ -809,14 +812,44 @@ def dig_prompt(
         "dominance": "Distinct risk or dominated.",
         "specificity": "Introduced/worsened or pre-existing.",
         "rationale": "Concise recommendation: keep as-is, reprioritize, or drop.",
+        "depends_on_outside_diff": True,
+        "code_evidence": [
+            {
+                "path": "src/caller.py",
+                "start_line": 12,
+                "end_line": 15,
+                "excerpt": "Exact line(s) from the pinned checkout supporting the conclusion.",
+            }
+        ],
+        "proposed_draft": "Optional revised Markdown comment draft, or null if unchanged.",
     }
+    rev_line = f"\nInspected revision: `{inspected_revision}`" if inspected_revision else ""
+    question_block = ""
+    if question and question.strip():
+        question_block = (
+            "\n\n### User follow-up question\n"
+            "Investigate this specific technical question against the real code in the "
+            "pinned checkout. Do NOT drop or downgrade a finding merely because the user "
+            "asked — base your conclusion strictly on verifiable code evidence:\n"
+            f"<user-question>\n{question.strip()}\n</user-question>"
+        )
+    draft_block = ""
+    if current_draft and current_draft.strip():
+        draft_block = (
+            "\n\n### Current comment draft\n"
+            "<current-draft>\n"
+            f"{current_draft.strip()}\n"
+            "</current-draft>\n"
+            "If the new evidence refines the explanation or fix without dropping the finding, "
+            "set `proposed_draft` to an improved Markdown comment; otherwise set it to `null`."
+        )
     return f"""\
 Re-investigate ONE review finding in depth by testing the claim against the reviewed code.
 
 {_UNTRUSTED_NOTICE}
 {_READ_ONLY_TOOLS}
 
-Checkout: `{worktree_path}`
+Checkout: `{worktree_path}`{rev_line}
 {_related_snapshot_block(related_snapshots)}
 
 ### Finding {finding_id} ({priority}) — {title}
@@ -824,7 +857,7 @@ Checkout: `{worktree_path}`
 - Evidence: {evidence}
 - Impact: {impact}
 - Action: {action}
-- Prior challenge: {challenge_summary}
+- Prior challenge: {challenge_summary}{question_block}{draft_block}
 
 Diff excerpt:
 <untrusted-diff>
@@ -832,10 +865,18 @@ Diff excerpt:
 </untrusted-diff>
 
 {CHALLENGE_RUBRIC}
+{CLASSIFICATION_RUBRIC}
 {GOTCHAS_TEXT}
 
 Open the surrounding code and callers, test whether this finding is genuinely real,
 attributable, plausible, non-dominated, and appropriately prioritized.
+- Set `verdict` to `"confirmed"` (keep), `"reprioritize"` (must set `priority`), or `"drop"`
+  (must set `priority` to `null`).
+- Set `depends_on_outside_diff` to `true` whenever your conclusion depends on code outside
+  the pinned diff (e.g., an unchanged caller, guard, or config). Populate `code_evidence`
+  with exact `{{"path", "start_line", "end_line", "excerpt"}}` entries verified against the
+  pinned checkout (or `<snapshot-id>/<path>` for a related repo). Magoo verifies these
+  references against the pinned snapshot before allowing an official revision.
 
 {_json_contract(example)}"""
 

@@ -634,15 +634,15 @@ function setPRLink(element, label) {
   element.textContent = label;
 }
 
-async function openComments(id) {
+async function openComments(id, {force = false} = {}) {
   const request = ++navigation;
-  if (commentRun === id && comments) {
+  if (!force && commentRun === id && comments) {
     page("comments");
     return draftRows;
   }
   const result = await api("drafts?run=" + id);
   if (request !== navigation) return;
-  if (commentRun !== undefined) {
+  if (!force && commentRun !== undefined) {
     commentEdits.set(commentRun, {
       reviewBody: reviewBody.value,
       reviewEvent: $("review-event").value,
@@ -656,6 +656,7 @@ async function openComments(id) {
       ])),
     });
   }
+  if (force) commentEdits.delete(id);
   const edits = commentEdits.get(id);
   commentRun = id;
   comments = result;
@@ -739,8 +740,32 @@ async function openComments(id) {
     const overlapBox = document.createElement("div");
     overlapBox.className = "overlap-list";
     overlapBox.hidden = true;
+    const discussPanel = document.createElement("details");
+    discussPanel.className = "discuss-panel";
+    const discussSummary = document.createElement("summary");
+    discussSummary.textContent = "Discuss with challenger";
+    const revNote = document.createElement("p");
+    revNote.className = "muted";
+    revNote.textContent =
+      `Inspected revision: ${comments.head.slice(0, 10)} · If the PR changed, start a fresh review.`;
+    revNote.title = comments.head;
+    const discussControls = document.createElement("div");
+    discussControls.className = "discuss-controls";
+    const questionInput = document.createElement("input");
+    questionInput.type = "text";
+    questionInput.placeholder =
+      "Ask a focused question (e.g., Does the caller already guard this?)";
+    questionInput.setAttribute("aria-label", `Question for ${item.id}`);
+    const askBtn = document.createElement("button");
+    askBtn.type = "button";
+    askBtn.textContent = "Ask challenger";
+    const discussResult = document.createElement("div");
+    discussResult.className = "discuss-result";
+    discussResult.hidden = true;
+    discussControls.append(questionInput, askBtn);
+    discussPanel.append(discussSummary, revNote, discussControls, discussResult);
     disclosure.append(summary, editor, rendered);
-    article.append(disclosure, overlapBox, header);
+    article.append(disclosure, overlapBox, discussPanel, header);
     container.append(article);
     const row = {
       id: item.id,
@@ -752,9 +777,36 @@ async function openComments(id) {
       placement,
       defaultPlacement: item.placement,
       overlapBox,
+      discussPanel,
+      discussResult,
       replyTarget: edited?.replyTarget ?? null,
     };
     syncRowPlacement(row);
+    const savedDiscussions = comments.discussions?.[item.id] || [];
+    if (savedDiscussions.length) {
+      renderRowDiscussion(id, row, savedDiscussions[savedDiscussions.length - 1]);
+    }
+    askBtn.onclick = async () => {
+      askBtn.disabled = true;
+      askBtn.textContent = "Checking snapshot…";
+      commentError();
+      try {
+        const disc = await api("discuss", {
+          run: id,
+          finding_id: item.id,
+          question: questionInput.value.trim(),
+          current_draft: row.editor.value,
+        });
+        if (commentRun !== id) return;
+        renderRowDiscussion(id, row, disc);
+        discussPanel.open = true;
+      } catch (error) {
+        commentError(error.message);
+      } finally {
+        askBtn.disabled = false;
+        askBtn.textContent = "Ask challenger";
+      }
+    };
     post.onclick = () => {
       if (row.replyTarget) {
         const currentEvent = $("review-event").value || "COMMENT";
@@ -775,6 +827,101 @@ async function openComments(id) {
     loadOverlaps(id, request);
   }
   return draftRows;
+}
+
+function renderRowDiscussion(runId, row, disc) {
+  const box = row.discussResult;
+  box.replaceChildren();
+  box.hidden = false;
+  const out = disc.output || {};
+  const heading = document.createElement("p");
+  const verdictStrong = document.createElement("strong");
+  const prioritySuffix = out.priority ? ` (${out.priority})` : "";
+  verdictStrong.textContent = `Verdict: ${out.verdict || "unknown"}${prioritySuffix}`;
+  const revSpan = document.createElement("span");
+  revSpan.className = "muted";
+  const revShort = String(disc.inspected_revision || "").slice(0, 10);
+  revSpan.textContent = ` · inspected ${revShort} · discussion ${disc.discussion_id}`;
+  revSpan.title = disc.inspected_revision || "";
+  heading.append(verdictStrong, revSpan);
+  box.append(heading);
+  if (disc.question) {
+    const qLine = document.createElement("p");
+    qLine.className = "muted";
+    qLine.textContent = `Question: ${disc.question}`;
+    box.append(qLine);
+  }
+  for (const [label, val] of [
+    ["Challenge", out.challenge],
+    ["Plausibility", out.plausibility],
+    ["Dominance", out.dominance],
+    ["Specificity", out.specificity],
+    ["Rationale", out.rationale],
+  ]) {
+    if (!val) continue;
+    const line = document.createElement("p");
+    line.textContent = `${label}: ${val}`;
+    box.append(line);
+  }
+  for (const ref of out.code_evidence || []) {
+    const span = ref.end_line !== ref.start_line
+      ? `${ref.start_line}-${ref.end_line}` : String(ref.start_line);
+    const evLine = document.createElement("p");
+    evLine.className = "muted";
+    evLine.textContent = `Evidence: ${ref.path}:${span} — ${ref.excerpt}`;
+    box.append(evLine);
+  }
+  if (!disc.evidence_verified && disc.evidence_errors?.length) {
+    const warn = document.createElement("p");
+    warn.className = "overlap-note";
+    warn.textContent = `Snapshot evidence check failed: ${disc.evidence_errors.join("; ")}`;
+    box.append(warn);
+  }
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  if (out.proposed_draft) {
+    actions.append(makeButton("Accept proposed draft", () => {
+      row.editor.value = out.proposed_draft;
+      row.disclosure.open = true;
+      updateCommentCount();
+      notify(`Updated draft text for ${row.id}.`);
+    }));
+  }
+  actions.append(makeButton("Skip for this delivery", () => {
+    row.keep.checked = false;
+    row.replyTarget = null;
+    syncRowPlacement(row);
+    if (row.overlaps?.length) renderRowOverlaps(row, row.overlaps);
+    updateCommentCount();
+  }));
+  if (disc.applied) {
+    const appliedNote = document.createElement("span");
+    appliedNote.className = "muted";
+    appliedNote.textContent = "Official revision applied";
+    actions.append(appliedNote);
+  } else if (disc.proposes_official_change && disc.evidence_verified &&
+      disc.current_priority === row.priority) {
+    const applyBtn = makeButton("Apply official revision (recheck gate)", async () => {
+      applyBtn.disabled = true;
+      applyBtn.textContent = "Rechecking final gate…";
+      commentError();
+      try {
+        const rev = await api("apply-revision", {
+          run: runId,
+          finding_id: row.id,
+          discussion_id: disc.discussion_id,
+        });
+        notify(`Applied official revision ${rev.revision_id} (${rev.status} · ${rev.priority}).`);
+        await openComments(runId, {force: true});
+      } catch (error) {
+        commentError(error.message);
+        applyBtn.disabled = false;
+        applyBtn.textContent = "Apply official revision (recheck gate)";
+      }
+    }, true);
+    actions.append(applyBtn);
+  }
+  box.append(actions);
 }
 
 function renderRowOverlaps(row, entries) {
