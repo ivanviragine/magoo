@@ -673,12 +673,13 @@ def execute_post(
                 }
                 chosen = choices[ans]
                 if chosen != review_event:
-                    if (
-                        chosen == "REQUEST_CHANGES"
-                        and not walk_res.kept
-                        and not walk_res.unanchored
-                        and not review_body.strip()
-                    ):
+                    has_content = bool(walk_res.kept or walk_res.unanchored or review_body.strip())
+                    if chosen == "COMMENT" and not has_content:
+                        console.warn(
+                            "Comment reviews require at least one finding or a review comment."
+                        )
+                        continue
+                    if chosen == "REQUEST_CHANGES" and not has_content and not deduped_verdict:
                         console.warn(
                             "Request changes requires at least one finding or a review comment."
                         )
