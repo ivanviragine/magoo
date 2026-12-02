@@ -1065,3 +1065,54 @@ def test_interactive_walk_discuss_accepts_proposed_draft_or_applies_revision(
     assert applied_calls == [("F1", "t10")]
     assert res_drop.kept == []
     assert res_drop.skipped == 1
+
+    # Reconciles already-kept and upcoming items when a revision's gate alters other findings.
+    d1 = DraftComment(path="a.py", line=1, body="One", priority="P1", finding_id="F1")
+    d2 = DraftComment(path="a.py", line=2, body="Two", priority="P1", finding_id="F2")
+    d3 = DraftComment(path="a.py", line=3, body="Three", priority="P1", finding_id="F3")
+    disc_f2 = FindingDiscussion(
+        discussion_id="t11",
+        run_id=1,
+        finding_id="F2",
+        inspected_revision="abc1234567890",
+        question="Drop F2?",
+        turn_id="t11",
+        seat_id="challenger",
+        tool="claude",
+        model="sonnet",
+        current_priority="P1",
+        current_status="open",
+        output=DigOutput(
+            verdict="drop",
+            priority=None,
+            challenge="Guarded.",
+            plausibility="Unreachable.",
+            dominance="N/A",
+            specificity="N/A",
+            rationale="Drop F2.",
+        ),
+        evidence_verified=True,
+        evidence_errors=[],
+        at="2026-01-01T00:00:00Z",
+    )
+    # Keep F1, then discuss F2 + apply revision (gate refutes F1 & F2, reprioritizes F3 -> P2),
+    # then keep F3.
+    seq = iter(["k", "d", "v", "k"])
+    monkeypatch.setattr(walk_mod, "_ask", lambda *a, **k: next(seq))
+    live_state = {
+        "F3": SimpleNamespace(id="F3", priority="P2", status="open"),
+    }
+    res_reconciled = walk_mod.walk_items(
+        [d1, d2, d3],
+        interactive=True,
+        max_comments=5,
+        discuss_fn=lambda fid, q, body: disc_f2,
+        apply_revision_fn=lambda fid, did: {
+            "revision_id": "rev-t11-1",
+            "status": "refuted",
+            "priority": "P1",
+        },
+        live_findings_fn=lambda: live_state,
+    )
+    assert [d.finding_id for d in res_reconciled.kept] == ["F3"]
+    assert res_reconciled.kept[0].priority == "P2"

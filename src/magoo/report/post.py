@@ -766,6 +766,22 @@ def execute_post(
             f"Challenge: {item.challenge_summary or '(none)'}"
         )
 
+    revised_in_walk = False
+
+    def _reload_live_findings() -> dict[str, Finding]:
+        reloaded = load_completed_outcome(run)
+        live = {f.id.upper(): f for f in reloaded.findings if f.status == "open"}
+        findings_by_id.clear()
+        findings_by_id.update({f.id: f for f in live.values()})
+        return live
+
+    def _apply_revision_tracked(fid: str, did: str) -> Any:
+        nonlocal revised_in_walk
+        assert apply_revision_fn is not None
+        rev = apply_revision_fn(fid, did)
+        revised_in_walk = True
+        return rev
+
     remaining_cap = max(0, cap - len(explicit_replies))
     interactive = walk_interactive and sys.stdin.isatty()
     walk_res = (
@@ -776,7 +792,8 @@ def execute_post(
             elaborate_fn=_elaborate,
             dig_fn=dig_fn,
             discuss_fn=discuss_fn,
-            apply_revision_fn=apply_revision_fn,
+            apply_revision_fn=_apply_revision_tracked if apply_revision_fn is not None else None,
+            live_findings_fn=_reload_live_findings if apply_revision_fn is not None else None,
             overlaps=overlaps_by_id,
         )
         if items
@@ -791,6 +808,14 @@ def execute_post(
             "event": review_event,
             "message": "Posting cancelled.",
         }
+    if revised_in_walk:
+        live_after_walk = _reload_live_findings()
+        walk_mod._reconcile_walk_result(walk_res, live_after_walk)
+        explicit_replies = [
+            r
+            for r in explicit_replies
+            if r.finding_id is None or r.finding_id.upper() in live_after_walk
+        ]
     all_replies = [*explicit_replies, *walk_res.replies]
     deduped_all = had_items and not items
     if (

@@ -634,15 +634,13 @@ function setPRLink(element, label) {
   element.textContent = label;
 }
 
-async function openComments(id, {force = false} = {}) {
+async function openComments(id, {force = false, preserveEdits = false} = {}) {
   const request = ++navigation;
   if (!force && commentRun === id && comments) {
     page("comments");
     return draftRows;
   }
-  const result = await api("drafts?run=" + id);
-  if (request !== navigation) return;
-  if (!force && commentRun !== undefined) {
+  if (commentRun !== undefined && (!force || (preserveEdits && commentRun === id))) {
     commentEdits.set(commentRun, {
       reviewBody: reviewBody.value,
       reviewEvent: $("review-event").value,
@@ -650,13 +648,17 @@ async function openComments(id, {force = false} = {}) {
         row.id, {
           keep: row.keep.checked,
           text: row.editor.value,
+          originalBody: row.originalBody,
+          priority: row.priority,
           open: row.disclosure.open,
           replyTarget: row.replyTarget,
         },
       ])),
     });
   }
-  if (force) commentEdits.delete(id);
+  const result = await api("drafts?run=" + id);
+  if (request !== navigation) return;
+  if (force && !preserveEdits) commentEdits.delete(id);
   const edits = commentEdits.get(id);
   commentRun = id;
   comments = result;
@@ -686,7 +688,9 @@ async function openComments(id, {force = false} = {}) {
     const keep = document.createElement("input");
     keep.type = "checkbox";
     const edited = edits?.drafts.get(item.id);
-    keep.checked = edited?.keep ?? Boolean(item.preselected);
+    const priorityChanged = Boolean(edited && edited.priority && edited.priority !== item.priority);
+    const userEditedText = Boolean(edited && edited.text !== edited.originalBody);
+    keep.checked = priorityChanged ? Boolean(item.preselected) : (edited?.keep ?? Boolean(item.preselected));
     keep.addEventListener("change", updateCommentCount);
     const label = document.createElement("label");
     label.className = "keep";
@@ -698,7 +702,7 @@ async function openComments(id, {force = false} = {}) {
     summary.textContent = `${item.priority} ${item.id} · ${item.title}`;
     const editor = document.createElement("textarea");
     editor.setAttribute("aria-label", "Markdown draft " + item.id);
-    editor.value = edited?.text ?? item.body;
+    editor.value = (edited && (!priorityChanged || userEditedText)) ? edited.text : item.body;
     editor.rows = 5;
     editor.spellcheck = false;
     editor.addEventListener("input", updateCommentCount);
@@ -770,6 +774,7 @@ async function openComments(id, {force = false} = {}) {
     const row = {
       id: item.id,
       priority: item.priority,
+      originalBody: item.body,
       keep,
       editor,
       disclosure,
@@ -912,7 +917,7 @@ function renderRowDiscussion(runId, row, disc) {
           discussion_id: disc.discussion_id,
         });
         notify(`Applied official revision ${rev.revision_id} (${rev.status} · ${rev.priority}).`);
-        await openComments(runId, {force: true});
+        await openComments(runId, {force: true, preserveEdits: true});
       } catch (error) {
         commentError(error.message);
         applyBtn.disabled = false;

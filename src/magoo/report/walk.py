@@ -126,6 +126,7 @@ class WalkResult:
     unanchored: list[str] = field(default_factory=list)
     """Drafts with no usable `path:line`. Never silently dropped — they go into
     the review body so the observation still reaches the author."""
+    unanchored_ids: list[str | None] = field(default_factory=list)
     replies: list[ThreadReply] = field(default_factory=list)
     """Drafts explicitly redirected by the user as replies on existing PR threads."""
     cancelled: bool = False
@@ -322,6 +323,7 @@ def walk_items(
     dig_fn: Any = None,
     discuss_fn: Any = None,
     apply_revision_fn: Any = None,
+    live_findings_fn: Any = None,
     overlaps: dict[str, list[ThreadOverlap]] | None = None,
 ) -> WalkResult:
     """Decide which drafts to keep.
@@ -336,23 +338,44 @@ def walk_items(
         result.skipped = len(items) - result.kept_count
         return result
 
-    console.rule(f"{len(items)} drafted review item(s)")
-    for index, item in enumerate(items, start=1):
+    pending = list(items)
+    console.rule(f"{len(pending)} drafted review item(s)")
+    idx = 0
+    while idx < len(pending):
+        item = pending[idx]
+        idx += 1
         if result.kept_count >= max_comments:
             console.warn(f"Comment cap ({max_comments}) reached — skipping the rest.")
-            result.skipped += len(items) - index + 1
+            result.skipped += len(pending) - idx + 1
             break
 
-        outcome, chosen = _walk_one(
+        outcome, chosen, revised = _walk_one(
             item,
-            index=index,
-            total=len(items),
+            index=idx,
+            total=len(pending),
             elaborate_fn=elaborate_fn,
             dig_fn=dig_fn,
             discuss_fn=discuss_fn,
             apply_revision_fn=apply_revision_fn,
             overlaps=overlaps,
         )
+        if revised and live_findings_fn is not None:
+            live = live_findings_fn()
+            _reconcile_walk_result(result, live)
+            reconciled_tail: list[DraftComment | BodyNote] = []
+            for upcoming in pending[idx:]:
+                fid = upcoming.finding_id.upper() if upcoming.finding_id else None
+                if fid is not None and fid not in live:
+                    result.skipped += 1
+                    continue
+                if (
+                    isinstance(upcoming, DraftComment)
+                    and fid is not None
+                    and live[fid].priority != upcoming.priority
+                ):
+                    upcoming = replace(upcoming, priority=live[fid].priority)
+                reconciled_tail.append(upcoming)
+            pending = [*pending[:idx], *reconciled_tail]
         if outcome == "quit":
             return WalkResult(skipped=len(items), cancelled=True)
         if outcome == "skip":
@@ -367,11 +390,57 @@ def walk_items(
     return result
 
 
+def _reconcile_walk_result(result: WalkResult, live: dict[str, Any]) -> None:
+    """Prune or update already-kept items after a Phase 9 revision gate recheck."""
+    kept: list[DraftComment] = []
+    for draft in result.kept:
+        fid = draft.finding_id.upper() if draft.finding_id else None
+        if fid is not None and fid not in live:
+            console.warn(
+                f"Removed previously kept {draft.finding_id} — no longer open after revision."
+            )
+            result.skipped += 1
+            continue
+        if fid is not None and live[fid].priority != draft.priority:
+            draft = replace(draft, priority=live[fid].priority)
+        kept.append(draft)
+    result.kept = kept
+
+    new_unanchored: list[str] = []
+    new_unanchored_ids: list[str | None] = []
+    for note, fid_raw in zip(result.unanchored, result.unanchored_ids, strict=False):
+        fid = fid_raw.upper() if fid_raw else None
+        if fid is not None and fid not in live:
+            console.warn(
+                f"Removed previously kept note for {fid_raw} — no longer open after revision."
+            )
+            result.skipped += 1
+            continue
+        new_unanchored.append(note)
+        new_unanchored_ids.append(fid_raw)
+    result.unanchored = new_unanchored
+    result.unanchored_ids = new_unanchored_ids
+
+    kept_replies: list[ThreadReply] = []
+    for reply in result.replies:
+        fid = reply.finding_id.upper() if reply.finding_id else None
+        if fid is not None and fid not in live:
+            console.warn(
+                f"Removed previously queued reply for {reply.finding_id} — "
+                "no longer open after revision."
+            )
+            result.skipped += 1
+            continue
+        kept_replies.append(reply)
+    result.replies = kept_replies
+
+
 def _keep_walk_item(result: WalkResult, item: DraftComment | BodyNote) -> None:
     if isinstance(item, DraftComment):
         result.kept.append(item)
     else:
         result.unanchored.append(item.body)
+        result.unanchored_ids.append(item.finding_id)
 
 
 def _walk_one(
@@ -384,8 +453,9 @@ def _walk_one(
     discuss_fn: Any = None,
     apply_revision_fn: Any = None,
     overlaps: dict[str, list[ThreadOverlap]] | None = None,
-) -> tuple[str, DraftComment | BodyNote | ThreadReply]:
+) -> tuple[str, DraftComment | BodyNote | ThreadReply, bool]:
     """Show one draft and loop on ``edit``/``elaborate``/``discuss`` until keep/reply/skip/quit."""
+    revised = False
     while True:
         console.empty()
         console.kv("comment", f"{index} of {total}")
@@ -442,6 +512,7 @@ def _walk_one(
                     line=thread.effective_line,
                     body=item.body,
                 ),
+                revised,
             )
         if choice == "l" and finding_id and elaborate_fn is not None:
             console.empty()
@@ -497,16 +568,17 @@ def _walk_one(
                     if follow == "a" and dig_out.proposed_draft:
                         item = replace(item, body=dig_out.proposed_draft.strip())
                     elif follow == "s":
-                        return "skip", item
+                        return "skip", item, revised
                     elif follow == "v" and apply_revision_fn is not None:
                         console.step("Applying official revision and rechecking final gate…")
                         rev = apply_revision_fn(finding_id, disc.discussion_id)
+                        revised = True
                         console.success(
                             f"Revision {rev['revision_id']} passed final gate "
                             f"({rev['status']} · {rev['priority']})."
                         )
                         if rev.get("status") != "open":
-                            return "skip", item
+                            return "skip", item, revised
                         if isinstance(item, DraftComment) and rev.get("priority"):
                             item = replace(item, priority=str(rev["priority"]))
                         if dig_out.proposed_draft:
@@ -530,10 +602,10 @@ def _walk_one(
                 console.warn(f"Dig failed: {exc}")
             continue
         if choice == "q":
-            return "quit", item
+            return "quit", item, revised
         if choice == "s":
-            return "skip", item
-        return "keep", item
+            return "skip", item, revised
+        return "keep", item, revised
 
 
 def _choose_overlap(overlaps: list[ThreadOverlap]) -> ThreadOverlap | None:
