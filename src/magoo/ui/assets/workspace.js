@@ -640,7 +640,7 @@ async function openComments(id, {force = false, preserveEdits = false} = {}) {
     page("comments");
     return draftRows;
   }
-  if (commentRun !== undefined && (!force || (preserveEdits && commentRun === id))) {
+  if (commentRun !== undefined && (commentRun !== id || !force || preserveEdits)) {
     commentEdits.set(commentRun, {
       reviewBody: reviewBody.value,
       reviewEvent: $("review-event").value,
@@ -907,6 +907,7 @@ function renderRowDiscussion(runId, row, disc) {
   } else if (disc.proposes_official_change && disc.evidence_verified &&
       disc.current_priority === row.priority) {
     const applyBtn = makeButton("Apply official revision (recheck gate)", async () => {
+      const requestToken = navigation;
       applyBtn.disabled = true;
       applyBtn.textContent = "Rechecking final gate…";
       commentError();
@@ -917,11 +918,17 @@ function renderRowDiscussion(runId, row, disc) {
           discussion_id: disc.discussion_id,
         });
         notify(`Applied official revision ${rev.revision_id} (${rev.status} · ${rev.priority}).`);
-        await openComments(runId, {force: true, preserveEdits: true});
+        if (requestToken === navigation && commentRun === runId) {
+          await openComments(runId, {force: true, preserveEdits: true});
+        }
       } catch (error) {
-        commentError(error.message);
-        applyBtn.disabled = false;
-        applyBtn.textContent = "Apply official revision (recheck gate)";
+        if (requestToken === navigation && commentRun === runId) {
+          commentError(error.message);
+          applyBtn.disabled = false;
+          applyBtn.textContent = "Apply official revision (recheck gate)";
+        } else {
+          notify(error.message);
+        }
       }
     }, true);
     actions.append(applyBtn);
