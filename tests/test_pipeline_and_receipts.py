@@ -1922,3 +1922,71 @@ def test_ci_evidence_flows_read_only_and_verifies_commit_and_trigger_path_proven
         verify_target_material(
             plan, tampered_meta, (res_confirmed.run_dir / "target.diff").read_text(encoding="utf-8")
         )
+
+    # 6) Phase 5 CI provenance survives into findings.json, classification.json, and report.html
+    #    even when Phase 9 does not repeat the citation (and in the quick recipe).
+    phase5_ci_ref = {
+        "check_name": "CI/typecheck",
+        "status": "failing",
+        "commit_sha": head_sha,
+        "addresses_trigger_path": True,
+        "relevance": "Typecheck failed in Phase 5 check.",
+    }
+    run_p5 = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    def ask_phase5_ci(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "blind baseline code review" in p:
+            return _ok_result(request, _baseline_payload())
+        if "Phases 2-4" in p:
+            return _ok_result(request, _reviewer_payload(list(LENSES)))
+        if "Phase 5 (Adversarial Challenge)" in p:
+            ch = _challenge_payload(["F1"])
+            ch["verdicts"][0]["ci_evidence"] = [phase5_ci_ref]
+            return _ok_result(request, ch)
+        if "Final Challenge (Phase 9)" in p:
+            return _ok_result(request, _final_challenge_payload(p))
+        return _ok_result(request, _reconcile_payload(finding_ids=["F1"]))
+
+    res_p5 = pipeline.execute_run(run_p5, ask=ask_phase5_ci, target=target, config=config)
+    assert res_p5.trustworthy and res_p5.outcome is not None
+    assert [r.check_name for r in res_p5.outcome.get("F1").ci_evidence] == ["CI/typecheck"]
+    assert "CI provenance" in (res_p5.run_dir / "report.html").read_text(encoding="utf-8")
+
+    # Combined quick stage (version-2 plan without Phase 9) preserves verified Phase 5 CI too.
+    q_plan = plan.model_copy(
+        update={
+            "version": 2,
+            "combine_challenge_and_classify": True,
+            "seats": [s for s in plan.seats if s.stage in {"reviewer", "challenger"}],
+        }
+    )
+    q_run = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=q_plan, inputs=inputs
+    )
+
+    def ask_quick_ci(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "Phases 2-4" in p:
+            return _ok_result(request, _reviewer_payload(list(LENSES)))
+        ch = _challenge_payload(["F1"])
+        ch["verdicts"][0]["ci_evidence"] = [phase5_ci_ref]
+        rec = _reconcile_payload(finding_ids=["F1"], baseline_id=None)
+        return _ok_result(
+            request,
+            {
+                "verdicts": ch["verdicts"],
+                "status": "findings",
+                "findings": rec["findings"],
+                "release_checks": [],
+                "dropped": [],
+                "prior_verdicts": [],
+            },
+        )
+
+    q_res = pipeline.execute_run(q_run, ask=ask_quick_ci, target=target, config=config)
+    assert q_res.trustworthy, q_res.receipts.reasons
+    assert q_res.outcome is not None
+    assert [r.check_name for r in q_res.outcome.get("F1").ci_evidence] == ["CI/typecheck"]

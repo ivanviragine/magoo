@@ -63,6 +63,7 @@ from magoo.method.schemas import (
     BaselineOutput,
     ChallengeOutput,
     ChallengeVerdict,
+    CIEvidenceRef,
     ClassifiedFinding,
     DigOutput,
     FinalChallengeOutput,
@@ -625,6 +626,7 @@ def execute_run(
                 prior_block=prior_block,
                 reviewer_turns=reviewer_turns,
                 receipts=receipts,
+                ci_snapshot=ci_snapshot,
                 ci_block=ci_block,
             )
         else:
@@ -655,6 +657,7 @@ def execute_run(
                 prior_block=prior_block,
                 reviewer_turns=reviewer_turns,
                 receipts=receipts,
+                ci_snapshot=ci_snapshot,
                 ci_block=ci_block,
             )
 
@@ -772,6 +775,7 @@ def _run_quick_stage2(
     prior_block: prompts.PriorReview | None,
     reviewer_turns: dict[str, str],
     receipts: rc.RunReceipts,
+    ci_snapshot: CISnapshot | None = None,
     ci_block: str = "",
 ) -> RunOutcome | None:
     """Combined Stage 2 for the fast ``quick`` recipe."""
@@ -887,6 +891,7 @@ def _run_quick_stage2(
         baseline_family=None,
         judge_seat=challenger_seat,
         judge_turn_id=turn_out.turn_id,
+        challenge_ci_by_id=_verified_challenge_ci(parsed.verdicts, ci_snapshot),
     )
 
 
@@ -918,6 +923,7 @@ def _run_full_stages2_and_3(
     prior_block: prompts.PriorReview | None,
     reviewer_turns: dict[str, str],
     receipts: rc.RunReceipts,
+    ci_snapshot: CISnapshot | None = None,
     ci_block: str = "",
 ) -> RunOutcome | None:
     """Full Stage 2 (fresh Challenger) + Stage 3 (Reconciler & Classifier)."""
@@ -946,6 +952,7 @@ def _run_full_stages2_and_3(
     # --- Stage 2: Adversarial Challenge ---
     confirmed: list[ConfirmedDraft] = []
     dropped_in_challenge: list[tuple[IndexedDraft, ChallengeVerdict]] = []
+    challenge_ci_by_id: dict[str, list[CIEvidenceRef]] = {}
 
     challenge_reused = skip_legacy_challenge
     if not skip_legacy_challenge:
@@ -1006,6 +1013,7 @@ def _run_full_stages2_and_3(
             return None
 
         ch_parsed: ChallengeOutput = ch_out.parsed
+        challenge_ci_by_id = _verified_challenge_ci(ch_parsed.verdicts, ci_snapshot)
         verdicts_by_id = {v.id: v for v in ch_parsed.verdicts}
         for d in drafts:
             v = verdicts_by_id[d.id]
@@ -1170,6 +1178,7 @@ def _run_full_stages2_and_3(
         baseline_family=baseline_family,
         judge_seat=synthesizer_seat,
         judge_turn_id=syn_out.turn_id,
+        challenge_ci_by_id=challenge_ci_by_id,
     )
 
 
@@ -1443,7 +1452,9 @@ def _run_final_challenge(
                 "turns": [*finding.turns, turn_ref],
             }
             if decision.ci_evidence:
-                details["ci_evidence"] = [*finding.ci_evidence, *decision.ci_evidence]
+                details["ci_evidence"] = _merge_ci_evidence(
+                    finding.ci_evidence, decision.ci_evidence
+                )
             if decision.verdict == "confirmed":
                 details["priority"] = decision.priority
             else:
@@ -1462,6 +1473,42 @@ def _run_final_challenge(
         "findings" if any(item.status == "open" for item in outcome.findings) else "clean"
     )
     return outcome
+
+
+def _merge_ci_evidence(*groups: list[CIEvidenceRef]) -> list[CIEvidenceRef]:
+    merged: list[CIEvidenceRef] = []
+    seen: set[tuple[str, str, str, bool, str]] = set()
+    for group in groups:
+        for ref in group:
+            key = (
+                ref.check_name.casefold(),
+                ref.status,
+                ref.commit_sha.strip().lower(),
+                ref.addresses_trigger_path,
+                ref.relevance.strip(),
+            )
+            if key not in seen:
+                seen.add(key)
+                merged.append(ref)
+    return merged
+
+
+def _verified_challenge_ci(
+    verdicts: list[ChallengeVerdict],
+    ci_snapshot: CISnapshot | None,
+) -> dict[str, list[CIEvidenceRef]]:
+    out: dict[str, list[CIEvidenceRef]] = {}
+    for verdict in verdicts:
+        if not verdict.ci_evidence:
+            continue
+        kept: list[CIEvidenceRef] = []
+        for ref in verdict.ci_evidence:
+            ok, _ = verify_ci_evidence([ref], ci_snapshot)
+            if ok:
+                kept.append(ref)
+        if kept:
+            out[verdict.id] = kept
+    return out
 
 
 def _assemble_outcome(
@@ -1483,6 +1530,7 @@ def _assemble_outcome(
     baseline_family: str | None,
     judge_seat: PlanSeat,
     judge_turn_id: str,
+    challenge_ci_by_id: dict[str, list[CIEvidenceRef]] | None = None,
 ) -> RunOutcome:
     """Merge provenance, verify --prior verdicts with checked evidence, and apply Python policy."""
     consumed_new_ids: set[str] = set()
@@ -1603,6 +1651,12 @@ def _assemble_outcome(
         if not families and judge_seat.family:
             families.append(judge_seat.family)
 
+        ci_refs = (
+            _merge_ci_evidence(*(challenge_ci_by_id.get(src_id, []) for src_id in item.source_ids))
+            if challenge_ci_by_id
+            else []
+        )
+
         details = item.model_dump(exclude={"id", "source_ids"})
         if earlier_match is not None:
             refreshed[earlier_match.id] = earlier_match.model_copy(
@@ -1614,6 +1668,7 @@ def _assemble_outcome(
                         *earlier_match.turns,
                         *(turn for turn in turns if turn not in earlier_match.turns),
                     ],
+                    "ci_evidence": _merge_ci_evidence(earlier_match.ci_evidence, ci_refs),
                 }
             )
             continue
@@ -1632,6 +1687,7 @@ def _assemble_outcome(
                 raised_by=raised_by,
                 families=families,
                 turns=turns,
+                ci_evidence=ci_refs,
                 history=[HistoryEntry(run=run_id, status="open", note="raised")],
             )
         )
