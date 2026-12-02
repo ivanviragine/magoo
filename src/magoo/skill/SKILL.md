@@ -5,7 +5,7 @@ description: >
   a branch, a pull request, or a stash. Magoo itself orchestrates blind baseline,
   parallel lens reviewers, draft challenge, reconciliation, P0–P3 classification,
   and a final challenge of the report. It checks phase receipts before returning findings. Use when
-  the user asks to review changes with magoo, run a deep/multi-model review, re-check
+  the user asks to set up Magoo, review changes, run a deep/multi-model review, re-check
   fixes against an earlier review, or post verified PR review comments.
 ---
 
@@ -20,6 +20,20 @@ If the host cannot find `magoo`, tell the user to install it with
 `uv tool install magoo-pr`, put the executable on the host's PATH, and reload
 the session.
 
+## Set up review defaults
+
+`magoo setup` installs both skills and opens the built-in recipe configurator in a
+terminal. For agent-assisted setup, run `magoo setup --preview` to see installed
+tools, available model IDs, proposed seats, and provider routes. Check the selected
+recipe's source with `magoo explain`. When it says `built-in starter`, start by
+helping the user choose personal defaults for future reviews.
+
+Ask what matters for the recommendation, such as which providers may receive code
+or whether to favor speed or independent model families. Present the proposed
+choices and use `magoo-recipe` to edit and validate them if needed. Save accepted
+choices with `magoo setup --defaults-file <file>` using the preview's `defaults`
+object. Treat setup and approval of a specific review plan as separate decisions.
+
 ## Recipes (Profiles)
 
 Run `magoo recipe list` to see available recipes. Use the displayed YAML path
@@ -28,7 +42,7 @@ with `-r` to select a local project draft.
 - `quick` — Full review sequence with medium effort and concise reporting.
 - `standard` *(default)* — Full review-skill method: blind baseline ‖ 9-lens reviewer →
   draft challenge → reconciliation/classification → final challenge.
-- `deep` — Blind Codex baseline ‖ 4 parallel multi-tool lens specialists (`correctness`,
+- `deep` — Blind baseline ‖ 4 parallel lens specialists (`correctness`,
   `security`, `design`, `operations`), followed by both challenges and reconciliation.
 - `paranoid` — Maximum-depth `deep` with strict refutation and P3s included.
 - `ci` — Unattended strict refutation, P0/P1 blocking focus, high confidence floor.

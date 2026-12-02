@@ -18,9 +18,10 @@ uv tool install magoo-pr
 magoo setup
 ```
 
-On the first interactive `magoo setup`, review the proposed tool, model, and
-effort for the built-in recipes. Edit any seat or save the proposal. Use
-`magoo setup --review-defaults` to revisit your choices.
+`magoo setup` proposes tools, models, and effort for the built-in recipes and
+lets you edit any seat. The bundled Magoo skills can guide you through those
+choices in your coding agent. Use `magoo setup --review-defaults` to open
+just the recipe editor.
 
 Open or reload the project in your coding agent and ask:
 

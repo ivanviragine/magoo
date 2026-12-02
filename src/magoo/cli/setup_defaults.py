@@ -1,17 +1,19 @@
-"""Interactive setup for the execution settings of the built-in review recipes."""
+"""Interactive and agent-assisted setup for the built-in review recipes."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, TypeAlias
 
 from crossby import api
 from crossby.api import AIToolID, EffortLevel
 from crossby.ui import prompts
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from magoo import store
 from magoo.engine import catalog, routes
@@ -27,6 +29,18 @@ _MODEL_LISTS = {
 }
 _USE_TOOL_MODEL = {"claude", "codex", "antigravity-cli", "antigravity"}
 _EFFORT_LEVELS = tuple(EffortLevel)
+
+Selections: TypeAlias = dict[str, dict[str, BackendChoice | None]]
+
+
+class RecipeProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seats: dict[str, BackendChoice | None]
+    providers: tuple[str, ...] = ()
+
+
+_PROPOSALS = TypeAdapter(dict[str, RecipeProposal])
 
 
 def _available_tools(scratch: Path) -> list[dict[str, Any]]:
@@ -222,55 +236,97 @@ class _Setup:
             return current
         return choice
 
-    def preview(
-        self, recipes: dict[str, dict[str, BackendChoice | None]]
-    ) -> dict[str, StarterDefaults]:
-        approved = {}
-        console.rule("Built-in review defaults")
+    def assess(self, recipes: Selections) -> tuple[dict[str, RecipeProposal], dict[str, str]]:
+        proposed = {}
+        errors = {}
         for name, choices in recipes.items():
             companies: set[str] = set()
-            seats: dict[str, BackendChoice] = {}
-            labels: dict[str, list[str]] = {}
             for seat, choice in choices.items():
                 if choice is None:
-                    console.warn(f"{name} / {seat} needs a compatible AI tool.")
+                    errors[f"{name}/{seat}"] = "Choose a compatible AI tool."
                     continue
                 route, error = self.check(choice, seat == "baseline")
                 if route is None:
-                    console.warn(f"{name} / {seat} · {choice.label()} · {error}")
+                    errors[f"{name}/{seat}"] = error
                     continue
                 companies.update(route.companies)
-                seats[seat] = choice
+            proposed[name] = RecipeProposal(seats=choices, providers=tuple(sorted(companies)))
+        return proposed, errors
+
+
+def _render_proposal(proposals: dict[str, RecipeProposal], errors: dict[str, str]) -> None:
+    console.rule("Built-in review defaults")
+    for name, proposal in proposals.items():
+        providers = ", ".join(routes.display(company) for company in proposal.providers)
+        console.info(f"{name} · providers {providers or 'unresolved'}")
+        labels: dict[str, list[str]] = {}
+        for seat, choice in proposal.seats.items():
+            if error := errors.get(f"{name}/{seat}"):
+                console.warn(f"{seat} · {error}")
+            elif choice is not None:
                 labels.setdefault(choice.label(), []).append(seat)
-            provider_names = ", ".join(routes.display(c) for c in sorted(companies))
-            console.info(f"{name} · providers {provider_names or 'unresolved'}")
-            for label, group in labels.items():
-                console.detail(f"{', '.join(group)} · {label}")
-            if len(choices) == len(seats):
-                approved[name] = StarterDefaults(seats=seats, providers=tuple(sorted(companies)))
-        return approved
+        for label, group in labels.items():
+            console.detail(f"{', '.join(group)} · {label}")
 
 
-def configure() -> Path | None:
+def _read_proposal(path: Path, recipes: dict[str, Recipe]) -> dict[str, RecipeProposal]:
+    provided = _PROPOSALS.validate_python(store.read_json(path))
+    if provided.keys() != recipes.keys():
+        names = ", ".join(recipes)
+        raise ValueError(f"Include all bundled recipes in the defaults file ({names}).")
+    for name, recipe in recipes.items():
+        if provided[name].seats.keys() != starter_defaults.seats_for(recipe).keys():
+            raise ValueError(f"Seats in `{name}` must match the built-in recipe.")
+    return provided
+
+
+def _save(home: Path, proposals: dict[str, RecipeProposal]) -> Path:
+    defaults = {
+        name: StarterDefaults.model_validate(proposal.model_dump()).model_dump(mode="json")
+        for name, proposal in proposals.items()
+    }
+    output = starter_defaults.path(home)
+    store.write_json(output, defaults)
+    return output
+
+
+def configure(
+    *, preview: bool = False, defaults_file: Path | None = None, interactive: bool = True
+) -> Path | None:
     home = loader.magoo_home()
     saved = starter_defaults.read(home)
     user = loader.load_user_config(user_home=home)
     with TemporaryDirectory(prefix="magoo-setup-") as scratch_name:
         scratch = Path(scratch_name)
         tools = _available_tools(scratch)
-        if not tools:
+        if not tools and not preview and defaults_file is None:
             console.warn("Install a supported AI CLI, then run magoo setup --review-defaults.")
             return None
-        console.info("Installed AI tools · " + ", ".join(tool["name"] for tool in tools))
-        console.detail(
-            "Tools without a live model list show catalog suggestions or the tool default."
-        )
         setup = _Setup(scratch, user, tools)
         starters = loader.starters()
-        recommended = {
-            name: setup.recommend(name, loader.parse_recipe(starters[name], name=name))
-            for name in loader.starter_names()
+        recipes = {
+            name: loader.parse_recipe(starters[name], name=name) for name in loader.starter_names()
         }
+        if defaults_file is not None:
+            supplied = _read_proposal(defaults_file, recipes)
+            proposals, errors = setup.assess({name: data.seats for name, data in supplied.items()})
+            if preview:
+                _print_json(tools, proposals, errors, saved)
+                return None
+            if errors:
+                _render_proposal(proposals, errors)
+                raise ValueError("Resolve the incompatible seats before saving review defaults.")
+            if any(
+                set(plan.providers) != set(supplied[name].providers)
+                for name, plan in proposals.items()
+            ):
+                raise ValueError(
+                    "Provider routes differ from the defaults file. Run setup --preview with "
+                    "the file and review the updated providers before saving."
+                )
+            return _save(home, proposals)
+
+        recommended = {name: setup.recommend(name, recipe) for name, recipe in recipes.items()}
         selected = {name: seats.copy() for name, seats in recommended.items()}
         for name, value in saved.items():
             if name in selected:
@@ -278,27 +334,52 @@ def configure() -> Path | None:
                 selected[name].update(
                     {sid: known.seats[sid] for sid in selected[name] if sid in known.seats}
                 )
+        if preview:
+            proposals, errors = setup.assess(selected)
+            _print_json(tools, proposals, errors, saved)
+            return None
+
+        console.info("Installed AI tools · " + ", ".join(tool["name"] for tool in tools))
+        console.detail("Model choices come from the CLI's model list or the Crossby catalog.")
         while True:
-            verified = setup.preview(selected)
+            proposals, errors = setup.assess(selected)
+            _render_proposal(proposals, errors)
+            if not interactive:
+                console.hint("Use magoo setup in a terminal or magoo setup --preview for JSON.")
+                return None
             actions = ["Edit a recipe seat", "Use detected recommendations", "Skip saving"]
-            can_save = len(verified) == len(selected)
-            if can_save:
+            if not errors:
                 actions.insert(0, "Save review defaults")
             action = actions[prompts.select("Configure built-in review recipes", actions)]
             if action == "Save review defaults":
-                output = starter_defaults.path(home)
-                store.write_json(
-                    output,
-                    {name: value.model_dump(mode="json") for name, value in verified.items()},
-                )
-                return output
+                return _save(home, proposals)
             if action == "Skip saving":
                 return None
             if action == "Use detected recommendations":
                 selected = {name: seats.copy() for name, seats in recommended.items()}
                 continue
-            recipes = list(selected)
-            name = recipes[prompts.select("Recipe to edit", recipes)]
+            names = list(selected)
+            name = names[prompts.select("Recipe to edit", names)]
             seats = list(selected[name])
             seat = seats[prompts.select("Seat to edit", seats)]
             selected[name][seat] = setup.edit(name, seat, selected[name][seat])
+
+
+def _print_json(
+    tools: list[dict[str, Any]],
+    proposals: dict[str, RecipeProposal],
+    errors: dict[str, str],
+    saved: dict[str, Any],
+) -> None:
+    result = {
+        "configured_recipes": [name for name in proposals if name in saved],
+        "tools": [
+            {key: tool[key] for key in ("id", "name", "model_ids", "efforts", "discovered")}
+            for tool in tools
+        ],
+        "defaults": {
+            name: proposal.model_dump(mode="json") for name, proposal in proposals.items()
+        },
+        "errors": errors,
+    }
+    console.raw(json.dumps(result, ensure_ascii=False, indent=2))

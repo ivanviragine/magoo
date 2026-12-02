@@ -2,8 +2,8 @@
 name: magoo-recipe
 description: >
   Design, write, customize, or debug Magoo code-review YAML recipes. Use when the user
-  wants to create a custom Magoo recipe, assign specific AI tools/models/efforts to
-  baseline, parallel lens reviewers, draft challenger, synthesizer, or final challenger,
+  wants to configure built-in recipe defaults, create a custom Magoo recipe, or
+  assign tools, models, and effort to the review seats. Use it also to
   restrict provider companies, attach per-seat instructions/skills/MCP servers, or
   troubleshoot recipe validation and preflight refusals.
 ---
@@ -14,7 +14,28 @@ Help the user author clean, valid YAML recipes for `magoo` — matching their in
 CROSSBY CLIs, desired depth/speed trade-off, multi-model diversity, and provider
 privacy boundaries.
 
-## Workflow (follow in order)
+## Configure the built-in recipes
+
+Use this path for recurring tool, model, and effort choices on the built-in
+recipes. Plain `magoo setup` opens the editor in a terminal and
+`magoo setup --review-defaults` opens just the editor.
+
+1. Run `magoo setup --preview`. Read `configured_recipes`, `tools`, `defaults`, and
+   `errors`. Prefer the proposed choices unless the user has a different provider,
+   speed, or depth preference. Use detected model IDs and reuse a working tool
+   across seats when only one is available. A null `model` or `effort` leaves that
+   choice to the tool or model. A catalog suggestion may still require account access.
+2. Write the preview's `defaults` object to a temporary JSON file. Keep the recipe
+   and seat names, and edit the requested `tool`, `model`, or `effort` values. Run
+   `magoo setup --preview --defaults-file <file>` to check the edited assignments
+   and recompute their provider routes. Fix reported `errors` and copy the returned
+   `defaults` object back to the file so it includes the verified providers.
+3. Show the user the proposed changes and which providers would receive code.
+   Once they accept, save with `magoo setup --defaults-file <file>`. These settings
+   are personal and apply to the built-in recipes. For a specific review, still run
+   `magoo check` with the intended target and recipe.
+
+## Author a custom YAML recipe
 
 1. **Inspect what is actually installed first.**
    Run these read-only discovery commands before suggesting models or tools:

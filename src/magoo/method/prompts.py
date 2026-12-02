@@ -17,6 +17,7 @@ from magoo.method.rubric import (
 from magoo.method.schemas import (
     BaselineConcern,
     ChallengeVerdict,
+    PriorVerdictItem,
 )
 
 _UNTRUSTED_NOTICE = (
@@ -60,6 +61,21 @@ class ConfirmedDraft:
 
     draft: IndexedDraft
     verdict: ChallengeVerdict
+
+
+@dataclass(frozen=True, slots=True)
+class PriorReview:
+    context: str
+    example_id: str | None
+
+    def example_verdicts(self) -> list[dict[str, Any]]:
+        if self.example_id is None:
+            return []
+        return [
+            PriorVerdictItem(
+                id=self.example_id, verdict="still_open", comment="Explain what remains open."
+            ).model_dump(mode="json")
+        ]
 
 
 def _tools_guidance(search_commands: bool) -> str:
@@ -360,7 +376,7 @@ def _format_prior_block(
     open_findings: Sequence[dict[str, Any]],
     dismissed_findings: Sequence[dict[str, Any]],
     material_diff: str,
-) -> str:
+) -> PriorReview:
     open_lines = []
     for item in open_findings:
         notes = "".join(f"\n    author's note: {n['text']}" for n in item.get("notes", []))
@@ -372,18 +388,10 @@ def _format_prior_block(
     for item in dismissed_findings:
         note = (item.get("dismissal") or {}).get("note", "")
         dismissed_lines.append(f"- {item['id']}: {item['title']} (dismissed by author: {note})")
-    return f"""\
+    context = f"""\
 ## Earlier review to check against (Run {prior_run})
 
-Author's notes are claims, NEVER proof. For every open earlier finding below, emit a
-`prior_verdicts` entry:
-- `"resolved"` ONLY with exact, word-for-word evidence verified against this run's code:
-  `evidence_kind: "quote"` (exact new text in the revised diff/files that wasn't there before)
-  OR `evidence_kind: "deletion"` (exact text from the prior run that is now gone).
-- Otherwise `"still_open"` (leave `evidence_kind` and `evidence_text` null).
-- For `still_open` only, use `same_as_new` for IDs from this run's `findings` that
-  are already represented by the earlier finding.
-- Dismissed findings STAY dismissed; you may record an `objection` string if you disagree.
+Author's notes are claims, NEVER proof.
 
 ### Open findings from Run {prior_run}
 {chr(10).join(open_lines) or "(none)"}
@@ -395,6 +403,31 @@ Author's notes are claims, NEVER proof. For every open earlier finding below, em
 ```diff
 {material_diff}
 ```
+"""
+    return PriorReview(
+        context=context, example_id=open_findings[0]["id"] if open_findings else None
+    )
+
+
+_PRIOR_VERDICT_RULES = """\
+## Output rules for earlier findings
+
+In `prior_verdicts`, use IDs from the earlier review. A current draft can share the same
+ID, but its Phase 5 disposition does not decide the status of the earlier finding.
+For each open earlier finding, return one item with these fields:
+- `id`: the earlier finding ID.
+- `verdict`: `"resolved"` or `"still_open"` only.
+- `evidence_kind`, `evidence_text`: For `"resolved"`, use `"quote"` with exact new code
+  text absent from the earlier snapshot, or `"deletion"` with exact earlier code text
+  absent from the current snapshot. If you cannot verify that evidence, use `"still_open"`
+  and set both evidence fields to null.
+- `comment`: an explanation. Use this key for the explanation; `reason` belongs to
+  current-run accounting entries and is invalid inside `prior_verdicts`.
+- `same_as_new`: for `"still_open"` only, list IDs from this run's `findings` that
+  describe the same issue. Use `[]` when there is no match or the earlier issue is resolved.
+- `objection`: null for open findings. For a dismissed finding, omit the entry unless you
+  have an objection. To record an objection, use `"still_open"`, put the objection here,
+  and leave both evidence fields null and `same_as_new` empty. The finding stays dismissed.
 """
 
 
@@ -412,7 +445,7 @@ def reconcile_classify_prompt(
     max_findings: int,
     verbosity: str,
     instructions: Sequence[str],
-    prior_block: str = "",
+    prior_block: PriorReview | None = None,
     reviewed_diff: str = "",
     related_snapshots: Sequence[tuple[str, str]] = (),
     search_commands: bool = False,
@@ -509,7 +542,7 @@ def reconcile_classify_prompt(
         "release_checks": [],
         "dropped": [{"id": "B2", "reason": "Caller already guards None at src/api.py:18."}],
         "disagreements": [],
-        "prior_verdicts": [],
+        "prior_verdicts": prior_block.example_verdicts() if prior_block else [],
     }
     return f"""\
 You are the **Reconciler & Classifier** executing **Phases 7-8 (Reconciliation & Classification)**.
@@ -536,10 +569,10 @@ You are the **Reconciler & Classifier** executing **Phases 7-8 (Reconciliation &
 ## Confirmed method findings (Phase 6) — MUST account for EVERY ID: {f_ids}
 {confirmed_text}
 
-## Eliminated in Phase 5 challenge (context only — do not re-report unless promoted)
+## Current drafts dropped or unconfirmed in Phase 5 (context only)
 {killed_text}
 
-{prior_block}
+{prior_block.context if prior_block else ""}
 
 ## Accounting rules (STRICTLY ENFORCED BY PYTHON RECEIPT CHECK)
 1. Every baseline ID ({b_ids}) MUST appear in `reconciliation.in_both` OR
@@ -556,6 +589,7 @@ You are the **Reconciler & Classifier** executing **Phases 7-8 (Reconciliation &
    `"RIGHT"` for added/context lines.
 5. If no findings survive, set `"status": "clean"` and `"findings": []`.
 
+{_PRIOR_VERDICT_RULES if prior_block else ""}
 {_json_contract(example)}"""
 
 
@@ -570,7 +604,7 @@ def quick_challenge_classify_prompt(
     max_findings: int,
     verbosity: str,
     instructions: Sequence[str],
-    prior_block: str = "",
+    prior_block: PriorReview | None = None,
     reviewed_diff: str = "",
     related_snapshots: Sequence[tuple[str, str]] = (),
     search_commands: bool = False,
@@ -621,7 +655,7 @@ def quick_challenge_classify_prompt(
         ],
         "release_checks": [],
         "dropped": [],
-        "prior_verdicts": [],
+        "prior_verdicts": prior_block.example_verdicts() if prior_block else [],
     }
     return f"""\
 You are the **fresh Adversarial Challenger & Classifier** executing a fast 2-stage review.
@@ -646,7 +680,7 @@ classify ONLY the `confirmed` survivors.
 ## Candidate findings to challenge & classify (MANDATORY: emit ONE verdict for EVERY ID: {ids})
 {_format_drafts(drafts)}
 
-{prior_block}
+{prior_block.context if prior_block else ""}
 
 ## Rules
 - Every ID ({ids}) MUST appear in `verdicts`.
@@ -654,6 +688,7 @@ classify ONLY the `confirmed` survivors.
 - Never report an `unconfirmed` or `dropped` candidate in `findings`.
 - If nothing is confirmed, set `"status": "clean"` and `"findings": []`.
 
+{_PRIOR_VERDICT_RULES if prior_block else ""}
 {_json_contract(example)}"""
 
 
