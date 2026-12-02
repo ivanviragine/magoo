@@ -1304,3 +1304,134 @@ def test_post_detects_semantic_and_historical_thread_overlaps_and_confirms_threa
     assert any("ANTHROPIC_BASE_URL" in w for w in fallback_preview["warnings"])
     assert "F1" in fallback_preview["overlaps"]
     assert fallback_preview["overlaps"]["F1"][0]["source"] == "heuristic"
+
+
+def test_cli_discuss_runs_focused_followup_and_applies_revision(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from magoo.engine import pipeline
+    from magoo.method.schemas import DigOutput
+
+    folder = _seed_pr_run(repo_with_branch, tmp_path, priority="P1")
+    fake_disc = pipeline.FindingDiscussion(
+        discussion_id="t42",
+        run_id=folder.id,
+        finding_id="F1",
+        inspected_revision="head-sha-1",
+        question="Does caller guard?",
+        turn_id="t42",
+        seat_id="challenger",
+        tool="claude",
+        model="sonnet",
+        current_priority="P1",
+        current_status="open",
+        output=DigOutput(
+            verdict="reprioritize",
+            priority="P2",
+            challenge="Primary caller guards b == 0.",
+            plausibility="Low.",
+            dominance="Standalone.",
+            specificity="Introduced.",
+            rationale="Downgrade to P2.",
+        ),
+        evidence_verified=True,
+        evidence_errors=[],
+        at="2026-01-01T00:00:00Z",
+    )
+    monkeypatch.setattr(pipeline, "run_discuss", lambda *_a, **_kw: fake_disc)
+    monkeypatch.setattr(
+        pipeline,
+        "apply_finding_revision",
+        lambda _run, fid, *, discussion_id: {
+            "applied": True,
+            "revision_id": f"rev-{discussion_id}-1",
+            "finding_id": fid,
+            "discussion_id": discussion_id,
+            "inspected_revision": "head-sha-1",
+            "priority": "P2",
+            "status": "open",
+            "gate_passed": True,
+        },
+    )
+
+    runner = CliRunner()
+    disc_res = runner.invoke(
+        app,
+        [
+            "discuss",
+            "F1",
+            "--run",
+            str(folder.id),
+            "--question",
+            "Does caller guard?",
+            "-C",
+            str(repo_with_branch),
+            "--json",
+        ],
+    )
+    assert disc_res.exit_code == 0, disc_res.output
+    disc_data = json.loads(disc_res.stdout)
+    assert disc_data["inspected_revision"] == "head-sha-1"
+    assert disc_data["discussion_id"] == "t42"
+    assert disc_data["proposes_official_change"] is True
+
+    apply_res = runner.invoke(
+        app,
+        [
+            "discuss",
+            "F1",
+            "--run",
+            str(folder.id),
+            "--discussion-id",
+            "t42",
+            "--apply-revision",
+            "-C",
+            str(repo_with_branch),
+            "--json",
+        ],
+    )
+    assert apply_res.exit_code == 0, apply_res.output
+    apply_data = json.loads(apply_res.stdout)
+    assert apply_data["applied"] is True
+    assert apply_data["priority"] == "P2"
+    assert apply_data["gate_passed"] is True
+
+    # Review --post walk propagates revised exit code from apply_finding_revision.
+    from types import SimpleNamespace
+
+    from magoo.cli.review import _handle_delivery
+    from magoo.report import post as post_mod
+
+    monkeypatch.setattr(
+        pipeline,
+        "apply_finding_revision",
+        lambda _run, fid, *, discussion_id: {
+            "applied": True,
+            "revision_id": f"rev-{discussion_id}-1",
+            "finding_id": fid,
+            "priority": "P2",
+            "status": "refuted",
+            "exit_code": 0,
+            "gate_passed": True,
+        },
+    )
+
+    def fake_execute_post(_run: object, **kw: object) -> dict[str, str]:
+        apply_fn = kw["apply_revision_fn"]
+        assert callable(apply_fn)
+        apply_fn("F1", "t42")
+        return {"status": "no_comments", "message": "No comments kept."}
+
+    monkeypatch.setattr(post_mod, "execute_post", fake_execute_post)
+    fake_result = SimpleNamespace(
+        run_id=folder.id,
+        trustworthy=True,
+        exit_code=1,
+        outcome=SimpleNamespace(findings=[SimpleNamespace(id="F1", status="open", priority="P1")]),
+    )
+    assert (
+        _handle_delivery(
+            fake_result, repo_root=repo_with_branch, post_mode="walk", post_mod=post_mod
+        )
+        == 0
+    )

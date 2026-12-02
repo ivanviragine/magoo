@@ -974,3 +974,145 @@ def test_post_thread_replies_submits_graphql_and_guards_partial_failure(
     assert "--input" in cmd1 and "-F" not in cmd1
     assert body1 is not None
     assert json.loads(body1)["variables"]["body"] == "@alice fix"
+
+
+def test_interactive_walk_discuss_accepts_proposed_draft_or_applies_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from magoo.engine.pipeline import FindingDiscussion
+    from magoo.method.schemas import DigOutput
+
+    draft = DraftComment(path="app.py", line=6, body="Old draft.", priority="P1", finding_id="F1")
+    disc_edit = FindingDiscussion(
+        discussion_id="t9",
+        run_id=1,
+        finding_id="F1",
+        inspected_revision="abc1234567890",
+        question="Does caller guard?",
+        turn_id="t9",
+        seat_id="challenger",
+        tool="claude",
+        model="sonnet",
+        current_priority="P1",
+        current_status="open",
+        output=DigOutput(
+            verdict="confirmed",
+            priority="P1",
+            challenge="Still reachable.",
+            plausibility="Yes.",
+            dominance="Standalone.",
+            specificity="Introduced.",
+            rationale="Clarify trigger.",
+            proposed_draft="Revised clearer draft.",
+        ),
+        evidence_verified=True,
+        evidence_errors=[],
+        at="2026-01-01T00:00:00Z",
+    )
+    answers = iter(["d", "a", "k"])
+    monkeypatch.setattr(walk_mod, "_ask", lambda *a, **k: next(answers))
+    monkeypatch.setattr(walk_mod, "_ask_line", lambda _p: "Does caller guard?")
+
+    res_edit = walk_mod.walk_items(
+        [draft],
+        interactive=True,
+        max_comments=5,
+        discuss_fn=lambda fid, q, body: disc_edit,
+    )
+    assert len(res_edit.kept) == 1
+    assert res_edit.kept[0].body == "Revised clearer draft."
+
+    # Applying an official drop revision skips the finding from delivery.
+    disc_drop = FindingDiscussion(
+        discussion_id="t10",
+        run_id=1,
+        finding_id="F1",
+        inspected_revision="abc1234567890",
+        question="Guarded?",
+        turn_id="t10",
+        seat_id="challenger",
+        tool="claude",
+        model="sonnet",
+        current_priority="P1",
+        current_status="open",
+        output=DigOutput(
+            verdict="drop",
+            priority=None,
+            challenge="Guarded upstream.",
+            plausibility="Unreachable.",
+            dominance="N/A",
+            specificity="N/A",
+            rationale="Drop finding.",
+        ),
+        evidence_verified=True,
+        evidence_errors=[],
+        at="2026-01-01T00:00:00Z",
+    )
+    applied_calls: list[tuple[str, str]] = []
+    answers2 = iter(["d", "v"])
+    monkeypatch.setattr(walk_mod, "_ask", lambda *a, **k: next(answers2))
+
+    res_drop = walk_mod.walk_items(
+        [draft],
+        interactive=True,
+        max_comments=5,
+        discuss_fn=lambda fid, q, body: disc_drop,
+        apply_revision_fn=lambda fid, did: (
+            applied_calls.append((fid, did))
+            or {"revision_id": "rev-t10-1", "status": "refuted", "priority": "P1"}
+        ),
+    )
+    assert applied_calls == [("F1", "t10")]
+    assert res_drop.kept == []
+    assert res_drop.skipped == 1
+
+    # Reconciles already-kept and upcoming items when a revision's gate alters other findings.
+    d1 = DraftComment(path="a.py", line=1, body="One", priority="P1", finding_id="F1")
+    d2 = DraftComment(path="a.py", line=2, body="Two", priority="P1", finding_id="F2")
+    d3 = DraftComment(path="a.py", line=3, body="Three", priority="P1", finding_id="F3")
+    disc_f2 = FindingDiscussion(
+        discussion_id="t11",
+        run_id=1,
+        finding_id="F2",
+        inspected_revision="abc1234567890",
+        question="Drop F2?",
+        turn_id="t11",
+        seat_id="challenger",
+        tool="claude",
+        model="sonnet",
+        current_priority="P1",
+        current_status="open",
+        output=DigOutput(
+            verdict="drop",
+            priority=None,
+            challenge="Guarded.",
+            plausibility="Unreachable.",
+            dominance="N/A",
+            specificity="N/A",
+            rationale="Drop F2.",
+        ),
+        evidence_verified=True,
+        evidence_errors=[],
+        at="2026-01-01T00:00:00Z",
+    )
+    # Keep F1, then discuss F2 + apply revision (gate refutes F1 & F2, reprioritizes F3 -> P2),
+    # then keep F3.
+    seq = iter(["k", "d", "v", "k"])
+    monkeypatch.setattr(walk_mod, "_ask", lambda *a, **k: next(seq))
+    live_state = {
+        "F3": SimpleNamespace(id="F3", priority="P2", status="open"),
+    }
+    res_reconciled = walk_mod.walk_items(
+        [d1, d2, d3],
+        interactive=True,
+        max_comments=5,
+        discuss_fn=lambda fid, q, body: disc_f2,
+        apply_revision_fn=lambda fid, did: {
+            "revision_id": "rev-t11-1",
+            "status": "refuted",
+            "priority": "P1",
+        },
+        live_findings_fn=lambda: live_state,
+    )
+    assert [d.finding_id for d in res_reconciled.kept] == ["F3"]
+    assert res_reconciled.kept[0].priority == "P2"

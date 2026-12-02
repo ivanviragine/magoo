@@ -8,6 +8,7 @@ from magoo import __version__
 from magoo.cli.check import check_app
 from magoo.cli.explain import explain
 from magoo.cli.manage import (
+    cmd_discuss,
     cmd_dismiss,
     cmd_note,
     cmd_post,
@@ -44,6 +45,7 @@ app.command("report")(cmd_report)
 app.command("runs")(cmd_runs)
 app.command("note")(cmd_note)
 app.command("dismiss")(cmd_dismiss)
+app.command("discuss")(cmd_discuss)
 app.command("post")(cmd_post)
 app.command("setup")(cmd_setup)
 app.command("tools")(cmd_tools)

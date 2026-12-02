@@ -8,7 +8,7 @@ import shlex
 import webbrowser
 from importlib import resources
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -251,6 +251,120 @@ def cmd_dismiss(
     console.success(f"Dismissed {updated.id} (run #{folder.id}): {note}")
 
 
+def cmd_discuss(
+    finding_id: Annotated[str, typer.Argument(help="Finding ID to discuss (e.g. F1).")],
+    run_ref: Annotated[str, typer.Option("--run", "-r", help="Run number or `last`.")] = "last",
+    question: Annotated[
+        str,
+        typer.Option(
+            "--question",
+            "-q",
+            help="Focused question for the read-only challenger against the reviewed snapshot.",
+        ),
+    ] = "",
+    discussion_id: Annotated[
+        str | None,
+        typer.Option(
+            "--discussion-id",
+            help="Apply an existing recorded discussion ID when combined with --apply-revision.",
+        ),
+    ] = None,
+    apply_revision: Annotated[
+        bool,
+        typer.Option(
+            "--apply-revision",
+            help="Apply a proposed official priority/verdict revision after rechecking the gate.",
+        ),
+    ] = False,
+    repo: opt.RepoOpt = Path("."),
+    as_json: opt.Json = False,
+) -> None:
+    """Ask a focused follow-up on a finding and optionally apply an evidence-backed revision."""
+    from magoo import store
+    from magoo.engine import pipeline
+    from magoo.findings.evidence import FindingError
+
+    root = _repo_root(repo)
+    with console.json_mode(as_json):
+        try:
+            folder = store.find_run(root, run_ref)
+            if discussion_id is not None:
+                if not apply_revision:
+                    raise FindingError("Pass `--apply-revision` with `--discussion-id`.")
+                rev = pipeline.apply_finding_revision(
+                    folder, finding_id, discussion_id=discussion_id
+                )
+                if as_json:
+                    console.raw(json.dumps(rev, indent=2, ensure_ascii=False))
+                    return
+                console.success(
+                    f"Applied revision {rev['revision_id']} to {rev['finding_id']} "
+                    f"(status={rev['status']}, priority={rev['priority']}, "
+                    f"inspected rev={str(rev['inspected_revision'])[:10]})."
+                )
+                return
+
+            disc = pipeline.run_discuss(folder, finding_id, question=question)
+            payload: dict[str, Any] = disc.to_dict()
+            if apply_revision:
+                rev = pipeline.apply_finding_revision(
+                    folder, finding_id, discussion_id=disc.discussion_id
+                )
+                payload["revision"] = rev
+        except (
+            store.StoreError,
+            FindingError,
+            pipeline.RevisionGateError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            console.error(str(exc))
+            if as_json:
+                console.raw(json.dumps({"error": str(exc)}, indent=2))
+            raise typer.Exit(1) from exc
+
+        if as_json:
+            console.raw(json.dumps(payload, indent=2, ensure_ascii=False))
+            return
+
+        out = disc.output
+        console.kv("finding", f"{disc.finding_id} ({disc.current_priority})")
+        console.kv("inspected revision", disc.inspected_revision)
+        console.kv("discussion", disc.discussion_id)
+        console.kv("verdict", out.verdict + (f" ({out.priority})" if out.priority else ""))
+        lines = [
+            f"Challenge: {out.challenge}",
+            f"Plausibility: {out.plausibility}",
+            f"Dominance: {out.dominance}",
+            f"Specificity: {out.specificity}",
+            f"Rationale: {out.rationale}",
+        ]
+        for ref in out.code_evidence:
+            span = (
+                f"{ref.start_line}-{ref.end_line}"
+                if ref.end_line != ref.start_line
+                else str(ref.start_line)
+            )
+            lines.append(f"Evidence: {ref.path}:{span} — {ref.excerpt}")
+        if out.proposed_draft:
+            lines.append(f"\nProposed draft:\n{out.proposed_draft}")
+        console.untrusted("\n".join(lines))
+        if not disc.evidence_verified and disc.evidence_errors:
+            console.warn("Snapshot evidence check failed: " + "; ".join(disc.evidence_errors))
+        if "revision" in payload:
+            rev_info = payload["revision"]
+            console.success(
+                f"Applied official revision {rev_info['revision_id']} "
+                f"(status={rev_info['status']}, priority={rev_info['priority']})."
+            )
+        elif disc.proposes_official_change and disc.evidence_verified:
+            console.hint(
+                f"To apply this official revision (rechecking the final gate): "
+                f"magoo discuss {disc.finding_id} --run {folder.id} "
+                f"--discussion-id {disc.discussion_id} --apply-revision"
+            )
+
+
 def cmd_post(
     run_ref: Annotated[str, typer.Argument(help="Run number or `last`.")] = "last",
     finding: Annotated[
@@ -305,7 +419,7 @@ def cmd_post(
 ) -> None:
     """Preview, walk, or post a completed run's findings on its pull request."""
     from magoo import store
-    from magoo.engine.pipeline import run_dig
+    from magoo.engine.pipeline import apply_finding_revision, run_dig, run_discuss
     from magoo.report import post as post_mod
 
     root = _repo_root(repo)
@@ -335,6 +449,12 @@ def cmd_post(
                 auto=auto,
                 max_comments=max_comments,
                 dig_fn=lambda fid: run_dig(folder, fid),
+                discuss_fn=lambda fid, q, draft: run_discuss(
+                    folder, fid, question=q, current_draft=draft
+                ),
+                apply_revision_fn=lambda fid, did: apply_finding_revision(
+                    folder, fid, discussion_id=did
+                ),
             )
         except (store.StoreError, post_mod.PostServiceError) as exc:
             console.error(str(exc))

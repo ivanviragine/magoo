@@ -1435,3 +1435,249 @@ def test_phase9_verifies_outside_diff_evidence_for_blocking_findings(
     assert res_upgrade.exit_code == EXIT_GATE_FAILED
     assert res_upgrade.receipts.final_challenge is not None
     assert "F1 (P1)" in (res_upgrade.receipts.final_challenge.error or "")
+
+
+def test_discuss_and_apply_official_revision_verifies_evidence_and_rechecks_final_gate(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    import subprocess
+
+    from magoo.findings.evidence import FindingError, add_note, load_completed_outcome
+
+    def _git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args], cwd=repo_with_branch, check=True, capture_output=True, text=True
+        )
+
+    _git("checkout", "main")
+    (repo_with_branch / "caller.py").write_text(
+        "from app import div\n\ndef safe_run(x, y):\n"
+        "    if y == 0:\n        return 0\n    return div(x, y)\n",
+        encoding="utf-8",
+    )
+    _git("add", "caller.py")
+    _git("commit", "-m", "add guarded caller")
+    _git("checkout", "feature")
+    _git("rebase", "main")
+
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    run_folder = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    def initial_ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "blind baseline code review" in p:
+            return _ok_result(request, _baseline_payload())
+        if "Phases 2-4" in p:
+            return _ok_result(request, _reviewer_payload(list(LENSES)))
+        if "Phase 5 (Adversarial Challenge)" in p:
+            return _ok_result(request, _challenge_payload(["F1"]))
+        if "Final Challenge (Phase 9)" in p:
+            return _ok_result(request, _final_challenge_payload(p))
+        return _ok_result(request, _reconcile_payload(finding_ids=["F1"]))
+
+    res = pipeline.execute_run(run_folder, ask=initial_ask, target=target, config=config)
+    assert res.trustworthy, res.receipts.reasons
+    # Add an author note to ensure applying an official revision never duplicates author notes.
+    add_note(run_folder, "F1", "Check safe_run caller")
+
+    # 1) Outside-diff drop proposal with unverified code_evidence cannot be applied.
+    def unverified_discuss(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert "Does caller.py already guard y == 0?" in request.prompt
+        return _ok_result(
+            request,
+            {
+                "verdict": "drop",
+                "priority": None,
+                "challenge": "Checked caller.py.",
+                "plausibility": "Unreachable.",
+                "dominance": "None.",
+                "specificity": "Not reachable.",
+                "rationale": "Caller guards zero.",
+                "depends_on_outside_diff": True,
+                "code_evidence": [],
+                "proposed_draft": None,
+            },
+        )
+
+    bad_disc = pipeline.run_discuss(
+        run_folder,
+        "F1",
+        question="Does caller.py already guard y == 0?",
+        ask=unverified_discuss,
+    )
+    assert bad_disc.inspected_revision == target.checkout_ref
+    assert bad_disc.proposes_official_change is True
+    assert bad_disc.evidence_verified is False
+    with pytest.raises(FindingError, match="without verified snapshot evidence"):
+        pipeline.apply_finding_revision(
+            run_folder, "F1", discussion_id=bad_disc.discussion_id, ask=initial_ask
+        )
+
+    # 2) Verified reprioritization P1 -> P2 preserves author notes without duplication.
+    def reprioritize_discuss(request: AskRequest, **_kwargs: object) -> AskResult:
+        return _ok_result(
+            request,
+            {
+                "verdict": "reprioritize",
+                "priority": "P2",
+                "challenge": "safe_run guards y == 0 at caller.py:4-5, though div() is public.",
+                "plausibility": "Only direct callers can pass 0.",
+                "dominance": "Distinct defensive guard.",
+                "specificity": "Introduced by branch.",
+                "rationale": "Downgrade to P2 since primary caller already guards y == 0.",
+                "depends_on_outside_diff": True,
+                "code_evidence": [
+                    {
+                        "path": "caller.py",
+                        "start_line": 4,
+                        "end_line": 5,
+                        "excerpt": "if y == 0: return 0",
+                    }
+                ],
+                "proposed_draft": "Consider guarding `b == 0` in `div()` defensively.",
+            },
+        )
+
+    rep_disc = pipeline.run_discuss(
+        run_folder,
+        "F1",
+        question="Does caller.py already guard y == 0?",
+        ask=reprioritize_discuss,
+    )
+    assert rep_disc.evidence_verified is True
+    assert rep_disc.proposes_official_change is True
+    assert rep_disc.proposed_priority == "P2"
+
+    # 3) If final gate recheck fails (review_complete=False), earlier report stays intact.
+    def failing_gate_ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert "Final Challenge (Phase 9)" in request.prompt
+        return _ok_result(
+            request,
+            {
+                "verdicts": [
+                    {
+                        "id": "F1",
+                        "verdict": "confirmed",
+                        "priority": "P2",
+                        "evidence": "Downgraded.",
+                        "depends_on_outside_diff": False,
+                        "code_evidence": [],
+                    }
+                ],
+                "review_complete": False,
+                "summary": "Gate rejected incomplete revision.",
+            },
+        )
+
+    with pytest.raises(pipeline.RevisionGateError, match="earlier report kept unchanged"):
+        pipeline.apply_finding_revision(
+            run_folder, "F1", discussion_id=rep_disc.discussion_id, ask=failing_gate_ask
+        )
+    assert load_completed_outcome(run_folder).get("F1").priority == "P1"
+    assert pipeline.load_revisions(run_folder)[-1]["gate_passed"] is False
+
+    # 4) When final gate recheck passes, official finding, report, and exit code update cleanly.
+    def passing_reprioritize_gate(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert "Final Challenge (Phase 9)" in request.prompt
+        return _ok_result(
+            request,
+            {
+                "verdicts": [
+                    {
+                        "id": "F1",
+                        "verdict": "confirmed",
+                        "priority": "P2",
+                        "evidence": "Verified downgrade to P2.",
+                        "depends_on_outside_diff": False,
+                        "code_evidence": [],
+                    }
+                ],
+                "review_complete": True,
+                "summary": "Revised report verified.",
+            },
+        )
+
+    applied = pipeline.apply_finding_revision(
+        run_folder, "F1", discussion_id=rep_disc.discussion_id, ask=passing_reprioritize_gate
+    )
+    assert applied["applied"] is True
+    assert applied["priority"] == "P2"
+    assert applied["status"] == "open"
+    assert applied["gate_passed"] is True
+    updated_outcome = load_completed_outcome(run_folder)
+    assert updated_outcome.get("F1").priority == "P2"
+    assert len(updated_outcome.get("F1").notes) == 1
+    assert "Official finding revisions" in run_folder.report_html.read_text(encoding="utf-8")
+    assert not run_folder.comments_draft_md.exists()
+
+    # Double-applying the same discussion is refused because F1 already changed.
+    with pytest.raises(FindingError, match="has changed since discussion"):
+        pipeline.apply_finding_revision(
+            run_folder, "F1", discussion_id=rep_disc.discussion_id, ask=passing_reprioritize_gate
+        )
+
+    # 5) Dropping F1 completely after verified discussion + clean Phase 9 gate makes outcome clean.
+    def drop_discuss(request: AskRequest, **_kwargs: object) -> AskResult:
+        return _ok_result(
+            request,
+            {
+                "verdict": "drop",
+                "priority": None,
+                "challenge": "All callers guard y == 0.",
+                "plausibility": "Unreachable.",
+                "dominance": "N/A",
+                "specificity": "N/A",
+                "rationale": "Refuted by caller guard.",
+                "depends_on_outside_diff": True,
+                "code_evidence": [
+                    {
+                        "path": "caller.py",
+                        "start_line": 4,
+                        "end_line": 5,
+                        "excerpt": "if y == 0: return 0",
+                    }
+                ],
+                "proposed_draft": None,
+            },
+        )
+
+    drop_disc = pipeline.run_discuss(
+        run_folder, "F1", question="Is it reachable?", ask=drop_discuss
+    )
+    assert drop_disc.evidence_verified is True
+
+    def passing_clean_gate(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert "Final Challenge (Phase 9)" in request.prompt
+        return _ok_result(
+            request,
+            {
+                "verdicts": [],
+                "review_complete": True,
+                "summary": "No open findings remain; drop verified.",
+            },
+        )
+
+    dropped = pipeline.apply_finding_revision(
+        run_folder, "F1", discussion_id=drop_disc.discussion_id, ask=passing_clean_gate
+    )
+    assert dropped["status"] == "refuted"
+    assert dropped["outcome_status"] == "clean"
+    assert dropped["exit_code"] == 0
+    assert run_folder.read_state()["exit_code"] == 0
+    assert load_completed_outcome(run_folder).is_clean

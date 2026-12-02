@@ -332,6 +332,26 @@ def _review_evidence(
                 f"<details><summary>Disagreement · {_esc(item.topic)}</summary>"
                 f"{positions}</details>"
             )
+    if run.revisions.is_file():
+        rev_items: list[str] = []
+        for raw_line in run.revisions.read_text(encoding="utf-8").splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            gate_label = "gate passed" if rec.get("gate_passed") else "gate blocked"
+            prev_p = rec.get("previous_priority") or ""
+            next_p = rec.get("proposed_priority") or rec.get("proposed_status") or ""
+            rev_sha = str(rec.get("inspected_revision") or "")[:10]
+            rev_items.append(
+                f"{rec.get('revision_id')} · {rec.get('finding_id')} ({prev_p} → {next_p}) · "
+                f"{gate_label} · discussion {rec.get('discussion_id')} · rev {rev_sha}"
+            )
+        parts.append(_list("Official finding revisions", rev_items))
     parts.append("<h3>Phase artifacts</h3>")
     for path in (
         run.baseline_md,

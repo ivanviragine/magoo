@@ -221,10 +221,19 @@ def _handle_delivery(result: Any, *, repo_root: Path, post_mode: str, post_mod: 
             )
         return None
     from magoo import store
-    from magoo.engine.pipeline import run_dig
+    from magoo.engine.pipeline import apply_finding_revision, run_dig, run_discuss
     from magoo.findings.policy import EXIT_DELIVERY_FAILED
 
     run_folder = store.RunFolder(repo_root, result.run_id)
+    revised_exit_code: int | None = None
+
+    def _apply_revision(fid: str, did: str) -> dict[str, Any]:
+        nonlocal revised_exit_code
+        rev = apply_finding_revision(run_folder, fid, discussion_id=did)
+        if isinstance(rev.get("exit_code"), int) and not isinstance(rev.get("exit_code"), bool):
+            revised_exit_code = rev["exit_code"]
+        return rev
+
     try:
         res = post_mod.execute_post(
             run_folder,
@@ -232,6 +241,10 @@ def _handle_delivery(result: Any, *, repo_root: Path, post_mode: str, post_mod: 
             walk_interactive=(post_mode == "walk"),
             auto=(post_mode == "auto"),
             dig_fn=lambda fid: run_dig(run_folder, fid),
+            discuss_fn=lambda fid, q, draft: run_discuss(
+                run_folder, fid, question=q, current_draft=draft
+            ),
+            apply_revision_fn=_apply_revision,
         )
     except post_mod.PostServiceError as exc:
         res = {"status": exc.status, "error": str(exc)}
@@ -262,7 +275,7 @@ def _handle_delivery(result: Any, *, repo_root: Path, post_mode: str, post_mod: 
         console.warn(f"Non-interactive post refused; run: {res['confirm_command']}")
     elif res.get("message"):
         console.info(str(res["message"]))
-    return None
+    return revised_exit_code
 
 
 def _as_json(result: Any) -> str:

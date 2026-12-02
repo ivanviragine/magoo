@@ -395,6 +395,16 @@ class Workspace:
                     "body": item.body,
                 }
             )
+        applied_ids = {
+            str(rec.get("discussion_id"))
+            for rec in pipeline.load_revisions(run)
+            if rec.get("gate_passed")
+        }
+        discussions_by_id: dict[str, list[dict[str, Any]]] = {}
+        for disc in pipeline.load_discussions(run):
+            entry = disc.to_dict()
+            entry["applied"] = disc.discussion_id in applied_ids
+            discussions_by_id.setdefault(disc.finding_id, []).append(entry)
         return {
             "cap": cap,
             "destination": f"{identity.base_nwo}#{identity.number}",
@@ -406,11 +416,36 @@ class Workspace:
             if recorded.get("status") == "posted"
             else last_post.get("at"),
             "comments": serialized_comments,
+            "discussions": discussions_by_id,
         }
 
     def overlaps(self, run_id: int) -> dict[str, Any]:
         run = self._run(run_id)
         return post.load_thread_overlaps(run, repo_root=self.root)
+
+    def discuss(
+        self,
+        run_id: int,
+        finding_id: str,
+        *,
+        question: str = "",
+        current_draft: str = "",
+    ) -> dict[str, Any]:
+        run = self._run(run_id)
+        disc = pipeline.run_discuss(
+            run,
+            finding_id,
+            question=question,
+            current_draft=current_draft or None,
+        )
+        return disc.to_dict()
+
+    def apply_revision(self, run_id: int, finding_id: str, discussion_id: str) -> dict[str, Any]:
+        run = self._run(run_id)
+        result = pipeline.apply_finding_revision(run, finding_id, discussion_id=discussion_id)
+        with self.delivery_lock:
+            self.pending.pop(run_id, None)
+        return result
 
     def preview_post(
         self,

@@ -650,3 +650,115 @@ def test_browser_thread_overlaps_and_explicit_thread_reply_confirmation(
     assert len(replies_sent) == 1
     assert replies_sent[0][0].thread_id == "PRRT_ui_1"
     assert replies_sent[0][0].body == "Still reproduces on this head."
+
+
+def test_browser_discuss_and_apply_official_revision_rechecks_gate_and_invalidates_preview(
+    server: ReviewServer,
+    services: tuple[dict[str, str], list[dict[str, object]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current, _posted = services
+    assert _request(server, "/api/preview", {"tab": 1, "target": "123", "tool": "claude"})[0] == 202
+    _wait_for_worker(server, 1)
+    job = server.workspace.review_tabs()[0]
+    assert _request(server, "/api/start", {"tab": 1, "preview": job["preview"]})[0] == 202
+    _wait_for_worker(server, 1)
+    run_id = server.workspace.review_tabs()[0]["run"]
+
+    # Create a pending post preview before revising the finding.
+    status, drafts_before = _request(server, f"/api/drafts?run={run_id}")
+    assert status == 200 and drafts_before["comments"][0]["priority"] == "P1"
+    status, preview_before = _request(
+        server,
+        "/api/preview-post",
+        {"run": run_id, "bodies": {"F1": drafts_before["comments"][0]["body"]}},
+    )
+    assert status == 200 and preview_before["approval"]
+
+    def fake_discuss_and_gate(request: AskRequest, **_kwargs: object) -> AskResult:
+        if "Final Challenge (Phase 9)" in request.prompt:
+            return _ok_result(
+                request,
+                {
+                    "verdicts": [
+                        {
+                            "id": "F1",
+                            "verdict": "confirmed",
+                            "priority": "P2",
+                            "evidence": "Verified downgrade to P2.",
+                            "depends_on_outside_diff": False,
+                            "code_evidence": [],
+                        }
+                    ],
+                    "review_complete": True,
+                    "summary": "Gate passed after downgrade.",
+                },
+            )
+        assert "Is b guaranteed non-zero?" in request.prompt
+        return _ok_result(
+            request,
+            {
+                "verdict": "reprioritize",
+                "priority": "P2",
+                "challenge": "Low impact because helper is internal.",
+                "plausibility": "Possible.",
+                "dominance": "Standalone.",
+                "specificity": "Introduced.",
+                "rationale": "Downgrade to P2.",
+                "depends_on_outside_diff": False,
+                "code_evidence": [],
+                "proposed_draft": "Optional guard for `b == 0`.",
+            },
+        )
+
+    orig_discuss = pipeline.run_discuss
+    orig_apply = pipeline.apply_finding_revision
+    monkeypatch.setattr(
+        pipeline,
+        "run_discuss",
+        lambda run, fid, **kw: orig_discuss(run, fid, **{**kw, "ask": fake_discuss_and_gate}),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "apply_finding_revision",
+        lambda run, fid, **kw: orig_apply(run, fid, **{**kw, "ask": fake_discuss_and_gate}),
+    )
+
+    status, disc = _request(
+        server,
+        "/api/discuss",
+        {
+            "run": run_id,
+            "finding_id": "F1",
+            "question": "Is b guaranteed non-zero?",
+            "current_draft": drafts_before["comments"][0]["body"],
+        },
+    )
+    assert status == 200, disc
+    assert disc["inspected_revision"] == current["head"]
+    assert disc["proposes_official_change"] is True
+    assert disc["evidence_verified"] is True
+    assert disc["output"]["proposed_draft"] == "Optional guard for `b == 0`."
+
+    status, rev = _request(
+        server,
+        "/api/apply-revision",
+        {"run": run_id, "finding_id": "F1", "discussion_id": disc["discussion_id"]},
+    )
+    assert status == 200, rev
+    assert rev["applied"] is True
+    assert rev["priority"] == "P2"
+    assert rev["gate_passed"] is True
+
+    # Earlier post preview approval token was invalidated when the official finding changed.
+    stale_post_status, _ = _request(
+        server, "/api/post", {"run": run_id, "approval": preview_before["approval"]}
+    )
+    assert stale_post_status == 400
+
+    # Reloaded drafts show updated P2 priority (not preselected) and applied discussion badge.
+    status, drafts_after = _request(server, f"/api/drafts?run={run_id}")
+    assert status == 200
+    assert drafts_after["comments"][0]["priority"] == "P2"
+    assert drafts_after["comments"][0]["preselected"] is False
+    assert drafts_after["discussions"]["F1"][-1]["applied"] is True
