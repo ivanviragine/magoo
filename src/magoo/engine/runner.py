@@ -364,9 +364,19 @@ class TurnRunner:
             try:
                 payload = extract_json_object(text)
                 parsed = model_cls.model_validate(payload)
-            except (JsonParseError, ValidationError) as exc:
+            except JsonParseError as exc:
                 last_error = f"invalid JSON output: {exc}"
                 sent = prompt + repair_prompt([last_error], previous_output=text)
+                continue
+            except ValidationError as exc:
+                errors = []
+                for error in exc.errors(
+                    include_url=False, include_context=False, include_input=False
+                ):
+                    path = ".".join(str(part) for part in error["loc"]) or "output"
+                    errors.append(f"{path}: {error['msg']}")
+                last_error = "invalid JSON output: " + "\n".join(errors)
+                sent = prompt + repair_prompt(errors, previous_output=text)
                 continue
 
             extra_errors = validate_extra(parsed) if validate_extra is not None else []

@@ -552,7 +552,7 @@ def execute_run(
         receipts.write(run)
 
         # Give the classifier the earlier findings and context for its proposed verdicts.
-        prior_block = ""
+        prior_block = None
         if plan.prior is not None:
             prior_block = prompts._format_prior_block(
                 prior_run=plan.prior,
@@ -733,7 +733,7 @@ def _run_quick_stage2(
     earlier_findings: list[Finding],
     prior_files: dict[str, str | None],
     current_files: dict[str, str | None],
-    prior_block: str,
+    prior_block: prompts.PriorReview | None,
     reviewer_turns: dict[str, str],
     receipts: rc.RunReceipts,
 ) -> RunOutcome | None:
@@ -877,7 +877,7 @@ def _run_full_stages2_and_3(
     earlier_findings: list[Finding],
     prior_files: dict[str, str | None],
     current_files: dict[str, str | None],
-    prior_block: str,
+    prior_block: prompts.PriorReview | None,
     reviewer_turns: dict[str, str],
     receipts: rc.RunReceipts,
 ) -> RunOutcome | None:

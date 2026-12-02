@@ -602,12 +602,13 @@ def test_repair_retry_catches_missing_challenge_id(
     assert result.trustworthy
 
 
-@pytest.mark.parametrize("scenario", ["resolved", "distinct", "relocated"])
+@pytest.mark.parametrize("scenario", ["resolved", "distinct", "relocated", "cursor_retry"])
 def test_prior_rerun_verifies_resolution_and_preserves_new_findings(
     repo: Path, magoo_home: Path, tmp_path: Path, scenario: str
 ) -> None:
     relocated = scenario == "relocated"
-    with_new_finding = scenario != "resolved"
+    with_new_finding = scenario in {"distinct", "relocated"}
+    cursor_retry = scenario == "cursor_retry"
     filename = "Makefile" if scenario == "distinct" else "app.py"
     # Run 1: uncommitted change introduces div() without zero guard.
     original = "def add(a, b):\n    return a + b\n\n\ndef div(a, b):\n    return a / b\n"
@@ -657,11 +658,14 @@ def test_prior_rerun_verifies_resolution_and_preserves_new_findings(
         revised += "\n\ndef invert(n):\n    return 1 / n\n"
     (repo / filename).write_text(revised, encoding="utf-8")
     t2 = local_target.resolve(repo)
+    overrides = {"tool": "claude"}
+    if cursor_retry:
+        overrides.update(synthesizer_tool="cursor", synthesizer_model="composer-2.5")
     cfg2 = resolve_run_config(
         repo_root=repo,
         trusted_source=t2.trusted_source,
         recipe_ref="standard",
-        overrides={"tool": "claude"},
+        overrides=overrides,
     )
     p2, i2 = build_plan(
         repo_root=repo,
@@ -674,15 +678,22 @@ def test_prior_rerun_verifies_resolution_and_preserves_new_findings(
     )
     assert p2.prior == 1
     r2_folder = pipeline.prepare_run(repo_root=repo, target=t2, config=cfg2, plan=p2, inputs=i2)
+    fail_reconcile = cursor_retry
+    synthesis_attempts = 0
+    stages_called: list[str] = []
 
     def ask_run2(request: AskRequest, **_kwargs: object) -> AskResult:
+        nonlocal synthesis_attempts
         p = request.prompt
         if "Final Challenge (Phase 9)" in p:
+            stages_called.append("final challenge")
             return _ok_result(request, _final_challenge_payload(p))
         if "blind baseline code review" in p:
+            stages_called.append("baseline")
             return _ok_result(request, {"concerns": [], "no_concerns_reason": "Looks safe now."})
         if "Phases 2-4" in p:
-            payload = _reviewer_payload(list(LENSES), with_finding=with_new_finding)
+            stages_called.append("reviewer")
+            payload = _reviewer_payload(list(LENSES), with_finding=with_new_finding or cursor_retry)
             if with_new_finding:
                 payload["findings"][0].update(
                     title="Division by zero in invert()",
@@ -700,8 +711,16 @@ def test_prior_rerun_verifies_resolution_and_preserves_new_findings(
                     )
             return _ok_result(request, payload)
         if "Phase 5 (Adversarial Challenge)" in p:
-            return _ok_result(request, _challenge_payload(["F1"] if with_new_finding else []))
+            stages_called.append("challenger")
+            challenge = _challenge_payload(["F1"] if with_new_finding or cursor_retry else [])
+            if cursor_retry:
+                challenge["verdicts"][0].update(
+                    verdict="dropped", challenge="Denominator is guarded."
+                )
+            return _ok_result(request, challenge)
         assert f"<untrusted-diff>\n{t2.diff}\n</untrusted-diff>" in p
+        stages_called.append("reconciler")
+        synthesis_attempts += 1
         payload = _reconcile_payload(
             finding_ids=["F1"] if with_new_finding else [],
             baseline_id=None,
@@ -741,9 +760,38 @@ def test_prior_rerun_verifies_resolution_and_preserves_new_findings(
                         "    if not b:\n        raise ZeroDivisionError('empty denominator')"
                     ),
                 )
+        if cursor_retry:
+            assert request.backend.tool is api.AIToolID.CURSOR
+            assert request.response_schema is None
+            assert "F1 (dropped)" in p and "Open findings from Run 1" in p
+            example = p.split("## Output format (strict JSON)", 1)[1].split("```json\n", 1)[1]
+            verdict_example = json.loads(example.split("\n```", 1)[0])["prior_verdicts"][0]
+            assert set(verdict_example) == set(payload["prior_verdicts"][0])
+            assert verdict_example["id"] == "F1" and verdict_example["verdict"] == "still_open"
+            if fail_reconcile:
+                if synthesis_attempts == 2:
+                    correction = p.split("## CORRECTION REQUIRED", 1)[1]
+                    assert (
+                        "prior_verdicts.0.verdict: Input should be 'resolved' or 'still_open'"
+                        in correction
+                    )
+                    assert "prior_verdicts.0.reason: Extra inputs are not permitted" in correction
+                payload["prior_verdicts"] = [
+                    {"id": "F1", "verdict": "eliminated", "reason": "Phase 5 rejected the draft."}
+                ]
+            return _ok_result(request, payload, as_json_output=False)
         return _ok_result(request, payload)
 
     res2 = pipeline.execute_run(r2_folder, ask=ask_run2, target=t2, config=cfg2)
+    if cursor_retry:
+        assert not res2.trustworthy and res2.exit_code == EXIT_GATE_FAILED
+        assert synthesis_attempts == 2
+        assert "final challenge" not in stages_called
+        assert "prior_verdicts.0.verdict" in (res2.receipts.reconciler.error or "")
+        fail_reconcile = False
+        stages_called.clear()
+        res2 = pipeline.execute_run(r2_folder, ask=ask_run2, resume=True)
+        assert stages_called == ["reconciler", "final challenge"]
     assert res2.trustworthy
     assert res2.exit_code == (EXIT_P1 if with_new_finding else EXIT_CLEAN)
     loaded2 = load_outcome(r2_folder)
