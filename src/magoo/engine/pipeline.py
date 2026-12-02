@@ -80,6 +80,7 @@ from magoo.report.walk import parse_anchor
 from magoo.sandbox import related as related_snapshots
 from magoo.sandbox.worktree import Sandbox, create_detached_worktree, write_untracked_snapshot
 from magoo.targets.base import ReviewTarget, UntrackedSnapshot
+from magoo.targets.ci import CISnapshot, verify_ci_evidence
 
 log = structlog.get_logger(__name__)
 
@@ -158,6 +159,16 @@ def prepare_run(
         pid=None,
     )
     return run
+
+
+def _load_ci_snapshot(meta: dict[str, Any]) -> CISnapshot | None:
+    raw = meta.get("ci_snapshot")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return CISnapshot.model_validate(raw)
+    except ValueError:
+        return None
 
 
 @store.lock_review
@@ -239,6 +250,19 @@ def execute_run(
             )
         restore_mcp_definitions(plan, inputs, repo_root)
         verify_target_material(plan, meta, diff_text)
+
+        ci_snapshot = _load_ci_snapshot(meta)
+        ci_block = ci_snapshot.render_context_block() if ci_snapshot is not None else ""
+        if ci_snapshot is not None:
+            receipts.ci_status = ci_snapshot.status
+            receipts.ci_commit_sha = ci_snapshot.reviewed_commit_sha
+            receipts.ci_counts = {str(k): v for k, v in ci_snapshot.counts().items()}
+        else:
+            receipts.ci_status = "missing"
+            receipts.ci_commit_sha = plan.target.checkout_revision or str(
+                meta.get("checkout_ref") or ""
+            )
+            receipts.ci_counts = {"passing": 0, "failing": 0, "stale": 0, "missing": 0}
 
         snapshots, related_pairs = _restore_related_snapshots(meta)
         related_dirs = [Path(path) for _, path in related_pairs]
@@ -374,6 +398,7 @@ def execute_run(
                     release_context=inputs.release_context,
                     search_commands=seat.search_commands,
                     files=_files_for(seat),
+                    ci_block=ci_block,
                 )
 
                 out = runner.run_turn(
@@ -600,6 +625,7 @@ def execute_run(
                 prior_block=prior_block,
                 reviewer_turns=reviewer_turns,
                 receipts=receipts,
+                ci_block=ci_block,
             )
         else:
             outcome = _run_full_stages2_and_3(
@@ -629,6 +655,7 @@ def execute_run(
                 prior_block=prior_block,
                 reviewer_turns=reviewer_turns,
                 receipts=receipts,
+                ci_block=ci_block,
             )
 
         if (
@@ -652,6 +679,8 @@ def execute_run(
                 related_pairs=related_pairs,
                 readable_dirs=[*related_dirs, *diff_dirs],
                 files=_files_for(final_challenge_seat),
+                ci_snapshot=ci_snapshot,
+                ci_block=ci_block,
             )
             receipts.reconciler.baseline_seal_intact = rc.verify_baseline_seal(
                 run, receipts.baseline.sha256
@@ -743,6 +772,7 @@ def _run_quick_stage2(
     prior_block: prompts.PriorReview | None,
     reviewer_turns: dict[str, str],
     receipts: rc.RunReceipts,
+    ci_block: str = "",
 ) -> RunOutcome | None:
     """Combined Stage 2 for the fast ``quick`` recipe."""
     if not drafts and not earlier_findings:
@@ -784,6 +814,7 @@ def _run_quick_stage2(
             related_snapshots=related_pairs,
             search_commands=challenger_seat.search_commands,
             files=files_for(challenger_seat),
+            ci_block=ci_block,
         )
         turn_out = runner.run_project_turn(
             seat=challenger_seat,
@@ -887,6 +918,7 @@ def _run_full_stages2_and_3(
     prior_block: prompts.PriorReview | None,
     reviewer_turns: dict[str, str],
     receipts: rc.RunReceipts,
+    ci_block: str = "",
 ) -> RunOutcome | None:
     """Full Stage 2 (fresh Challenger) + Stage 3 (Reconciler & Classifier)."""
     draft_ids = [d.id for d in drafts]
@@ -941,6 +973,7 @@ def _run_full_stages2_and_3(
                 reviewed_diff=_reviewed_diff(diff_text, diff_path),
                 search_commands=challenger_seat.search_commands,
                 files=files_for(challenger_seat),
+                ci_block=ci_block,
             )
             ch_out = runner.run_project_turn(
                 seat=challenger_seat,
@@ -1161,8 +1194,9 @@ def _verify_final_verdicts(
     diff_text: str,
     worktree: Path,
     related_pairs: list[tuple[str, str]],
+    ci_snapshot: CISnapshot | None = None,
 ) -> tuple[list[FinalChallengeVerdict], dict[str, str]]:
-    """Verify structured snapshot evidence for blocking Phase 9 decisions."""
+    """Verify structured snapshot code and CI evidence for blocking Phase 9 decisions."""
     diff_index = DiffIndex.parse(diff_text)
     related_roots = {snap_id: Path(snap_path) for snap_id, snap_path in related_pairs}
     verified: list[FinalChallengeVerdict] = []
@@ -1171,29 +1205,48 @@ def _verify_final_verdicts(
         finding = candidates[verdict.id]
         is_blocking = finding.rank <= 1 or verdict.priority in {"P0", "P1"}
         if is_blocking and verdict.verdict in {"confirmed", "refuted"}:
+            errors: list[str] = []
             outside_diff = verdict.depends_on_outside_diff or _location_outside_diff(
                 finding.location, diff_index
             )
-            if outside_diff or verdict.code_evidence:
-                ok, errors = ev.verify_code_evidence(
+            ci_only_refute = (
+                verdict.verdict == "refuted"
+                and bool(verdict.ci_evidence)
+                and not verdict.code_evidence
+            )
+            if verdict.ci_evidence:
+                ci_ok, ci_errs = verify_ci_evidence(
+                    verdict.ci_evidence,
+                    ci_snapshot,
+                    require_trigger_path_for_refute=ci_only_refute,
+                )
+                if not ci_ok:
+                    errors.extend(ci_errs)
+            need_code_check = bool(verdict.code_evidence) or (
+                outside_diff and not (ci_only_refute and not errors)
+            )
+            if need_code_check:
+                code_ok, code_errs = ev.verify_code_evidence(
                     verdict.code_evidence,
                     worktree=worktree,
                     related_roots=related_roots,
                 )
-                if not ok:
-                    reason = "; ".join(errors)
-                    evidence_failures[verdict.id] = (
-                        verdict.priority if verdict.priority in {"P0", "P1"} else finding.priority
-                    )
-                    verdict = verdict.model_copy(
-                        update={
-                            "verdict": "unconfirmed",
-                            "priority": None,
-                            "evidence": (
-                                f"{verdict.evidence} [Evidence verification failed: {reason}]"
-                            ).strip(),
-                        }
-                    )
+                if not code_ok:
+                    errors.extend(code_errs)
+            if errors:
+                reason = "; ".join(errors)
+                evidence_failures[verdict.id] = (
+                    verdict.priority if verdict.priority in {"P0", "P1"} else finding.priority
+                )
+                verdict = verdict.model_copy(
+                    update={
+                        "verdict": "unconfirmed",
+                        "priority": None,
+                        "evidence": (
+                            f"{verdict.evidence} [Evidence verification failed: {reason}]"
+                        ).strip(),
+                    }
+                )
         verified.append(verdict)
     return verified, evidence_failures
 
@@ -1214,6 +1267,8 @@ def _run_final_challenge(
     related_pairs: list[tuple[str, str]],
     readable_dirs: list[Path],
     files: tuple[list[str], int] | None,
+    ci_snapshot: CISnapshot | None = None,
+    ci_block: str = "",
     worktree: Path | None = None,
     own_root: Path | None = None,
     write_final_md: bool = True,
@@ -1269,6 +1324,7 @@ def _run_final_challenge(
         instructions=inputs.user_instructions,
         search_commands=seat.search_commands,
         files=files,
+        ci_block=ci_block,
     )
     # The related snapshot directory is newly provisioned on resume. Hash the material
     # that informs the decision, with the upstream turn IDs tying it to this execution.
@@ -1330,6 +1386,7 @@ def _run_final_challenge(
         diff_text=diff_text,
         worktree=active_worktree,
         related_pairs=related_pairs,
+        ci_snapshot=ci_snapshot,
     )
     receipt.summary = parsed.summary
     receipt.verdicts = verified_verdicts
@@ -1344,6 +1401,12 @@ def _run_final_challenge(
                 else str(ref.start_line)
             )
             lines.append(f"  - Evidence: `{ref.path}:{span}` — `{ref.excerpt}`")
+        for ci_ref in verdict.ci_evidence:
+            covers = "yes" if ci_ref.addresses_trigger_path else "no"
+            lines.append(
+                f"  - CI evidence: `{ci_ref.check_name}` [{ci_ref.status} @ "
+                f"`{ci_ref.commit_sha[:10]}`, covers trigger path: {covers}] — {ci_ref.relevance}"
+            )
     rendered_md = "\n".join(lines) + "\n"
     if final_md_out is not None:
         final_md_out.append(rendered_md)
@@ -1379,6 +1442,8 @@ def _run_final_challenge(
                 ).strip(),
                 "turns": [*finding.turns, turn_ref],
             }
+            if decision.ci_evidence:
+                details["ci_evidence"] = [*finding.ci_evidence, *decision.ci_evidence]
             if decision.verdict == "confirmed":
                 details["priority"] = decision.priority
             else:
@@ -2043,6 +2108,8 @@ def apply_finding_revision(
                         if final_seat.tool in CANNOT_SEARCH_TOOLS and not final_seat.search_commands
                         else None
                     )
+                    ci_snapshot = _load_ci_snapshot(meta)
+                    ci_block = ci_snapshot.render_context_block() if ci_snapshot is not None else ""
                     gate_outcome = _run_final_challenge(
                         run=run,
                         outcome=base_outcome,
@@ -2058,6 +2125,8 @@ def apply_finding_revision(
                         related_pairs=related_pairs,
                         readable_dirs=[*related_dirs, *diff_dirs],
                         files=files_for_seat,
+                        ci_snapshot=ci_snapshot,
+                        ci_block=ci_block,
                         worktree=wt_path,
                         own_root=Path(tmp_dir) / "final-challenge",
                         write_final_md=False,

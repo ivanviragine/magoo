@@ -349,3 +349,132 @@ def test_fetches_missing_pr_objects_from_non_origin_base_repository(
     assert target.trusted_source.revision == base
     assert target.files == ["feature.py"]
     assert git("branch", "--show-current", cwd=repo).strip() == "main"
+
+
+def test_fetch_ci_snapshot_distinguishes_passing_failing_stale_and_missing(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from magoo.targets import ci as ci_mod
+
+    sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    other_sha = "0000000000000000000000000000000000000001"
+    check_runs_pages = [
+        {
+            "total_count": 4,
+            "check_runs": [
+                {
+                    "name": "CI/test (3.13)",
+                    "head_sha": sha,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": "https://github.com/acme/demo/runs/1",
+                    "output": {"title": "301 passed", "summary": "All unit tests passed."},
+                    "completed_at": "2026-12-02T10:00:00Z",
+                },
+                {
+                    "name": "CI/typecheck",
+                    "head_sha": sha,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "html_url": "https://github.com/acme/demo/runs/2",
+                    "output": {"title": "mypy failed", "summary": "app.py:6 incompatible types"},
+                    "completed_at": "2026-12-02T10:00:05Z",
+                },
+            ],
+        },
+        {
+            "total_count": 4,
+            "check_runs": [
+                {
+                    "name": "CI/lint",
+                    "head_sha": sha,
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "html_url": "https://github.com/acme/demo/runs/3",
+                    "completed_at": "",
+                },
+                {
+                    "name": "CI/old-run",
+                    "head_sha": other_sha,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": "https://github.com/acme/demo/runs/4",
+                    "completed_at": "2026-12-01T10:00:00Z",
+                },
+            ],
+        },
+    ]
+    commit_status = {
+        "sha": sha,
+        "statuses": [
+            {
+                "context": "buildkite/e2e",
+                "state": "success",
+                "target_url": "javascript:alert(1)",
+                "description": "E2E passed",
+                "updated_at": "2026-12-02T10:01:00Z",
+            },
+            {
+                "context": "deploy/preview",
+                "state": "pending",
+                "target_url": "https://ci.example.test/1",
+                "description": "Deploying",
+                "updated_at": "2026-12-02T10:01:05Z",
+            },
+        ],
+    }
+
+    responses = iter(
+        [
+            SimpleNamespace(returncode=0, stdout=json.dumps(check_runs_pages), stderr=""),
+            SimpleNamespace(returncode=0, stdout=json.dumps(commit_status), stderr=""),
+        ]
+    )
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> SimpleNamespace:
+        seen_cmds.append(cmd)
+        return next(responses)
+
+    monkeypatch.setattr(ci_mod.subprocess, "run", fake_run)
+    snap = ci_mod.fetch_ci_snapshot("gh", repo, base_nwo="acme/demo", commit_sha=sha)
+    assert snap.reviewed_commit_sha == sha
+    assert snap.status == "failing"
+    assert snap.counts() == {"passing": 2, "failing": 1, "stale": 3, "missing": 0}
+    assert f"repos/acme/demo/commits/{sha}/check-runs?per_page=100" in seen_cmds[0]
+    assert f"repos/acme/demo/commits/{sha}/status" in seen_cmds[1]
+    e2e = snap.find_check("buildkite/e2e")
+    assert e2e is not None and e2e.status == "passing" and e2e.url == ""
+    old_run = snap.find_check("CI/old-run")
+    assert old_run is not None and old_run.status == "stale"
+
+    # When gh api fails completely, snapshot stays read-only with status="missing".
+    monkeypatch.setattr(
+        ci_mod.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="HTTP 403"),
+    )
+    missing = ci_mod.fetch_ci_snapshot("gh", repo, base_nwo="acme/demo", commit_sha=sha)
+    assert missing.status == "missing"
+    assert missing.checks == []
+    assert "403" in (missing.source_error or "")
+
+    # fetch_metadata attaches commit-pinned CI snapshot when headRefOid is a hex SHA.
+    monkeypatch.setattr(pr_target, "require_gh", lambda: "gh")
+    monkeypatch.setattr(
+        pr_target,
+        "_gh_json",
+        lambda *_a, **_kw: {
+            "number": 7,
+            "title": "With CI",
+            "url": "https://github.com/acme/demo/pull/7",
+            "headRefOid": sha,
+            "baseRefOid": other_sha,
+        },
+    )
+    monkeypatch.setattr(pr_target, "fetch_ci_snapshot", lambda *_a, **_kw: snap)
+    meta = pr_target.fetch_metadata(repo, 7)
+    assert meta.ci_snapshot is snap

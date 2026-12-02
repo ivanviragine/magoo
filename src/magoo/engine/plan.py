@@ -28,13 +28,14 @@ from magoo.git.trusted import TrustedTree, TrustedTreeError, normalize_tree_path
 from magoo.method.prompts import MAX_INLINE_DIFF_BYTES
 from magoo.recipes.models import PostMode, ResolvedRunConfig, Rigor, Seat
 from magoo.targets.base import ReviewTarget, TrustedSource
+from magoo.targets.ci import CIStatus
 
 FULL_PHASES_VERSION = 3
 PLAN_VERSION = FULL_PHASES_VERSION
 ATTEMPTS_PER_TURN = 2
 READ_ONLY = frozenset({RestrictionChannel.FILE_EDITS, RestrictionChannel.SHELL_WRITES})
 MCP_FILE = ".mcp.json"
-_MATERIAL_FIELDS = ("intent", "patch", "files", "omissions", "untracked")
+_MATERIAL_FIELDS = ("intent", "patch", "files", "omissions", "untracked", "ci_snapshot")
 
 PreflightFn = Callable[..., api.PreflightReport]
 
@@ -75,6 +76,7 @@ class PlanTargetSummary(_Model):
     base_revision: str | None = None
     material_digest: str = ""
     omissions: int = 0
+    ci_status: CIStatus = "missing"
     pull_request: dict[str, Any] | None = None
 
 
@@ -184,6 +186,9 @@ def capture_target_material(target: ReviewTarget) -> dict[str, Any]:
             }
             for snap in target.untracked
         ],
+        "ci_snapshot": (
+            target.ci_snapshot.model_dump(mode="json") if target.ci_snapshot is not None else None
+        ),
     }
 
 
@@ -191,11 +196,16 @@ def verify_target_material(plan: Plan, metadata: dict[str, Any], diff: str) -> N
     """Refuse a changed or incomplete snapshot before giving it to an agent."""
     if not plan.target.material_digest:
         return  # Saved runs written before target material was bound to the plan.
-    actual = _digest({field: metadata.get(field) for field in _MATERIAL_FIELDS})
-    if (
-        actual != plan.target.material_digest
-        or store.sha256(diff.encode()) != plan.target.diff_sha256
-    ):
+    actual_fields = {field: metadata.get(field) for field in _MATERIAL_FIELDS}
+    actual = _digest(actual_fields)
+    legacy_match = (
+        actual_fields.get("ci_snapshot") is None
+        and _digest({k: v for k, v in actual_fields.items() if k != "ci_snapshot"})
+        == plan.target.material_digest
+    )
+    if (actual != plan.target.material_digest and not legacy_match) or store.sha256(
+        diff.encode()
+    ) != plan.target.diff_sha256:
         raise PlanError("Saved review material differs from the approved plan. Start a new review.")
 
 
@@ -553,6 +563,7 @@ def build_plan(
         base_revision=target.trusted_source.revision,
         material_digest=_digest(capture_target_material(target)),
         omissions=len(target.omissions),
+        ci_status=target.ci_snapshot.status if target.ci_snapshot is not None else "missing",
         pull_request=pr_dict,
     )
     related_meta = [
@@ -648,6 +659,8 @@ def render_plan(plan: Plan) -> str:
         lines.append(
             f"Checkout {plan.target.checkout_revision[:12]} · base {plan.target.base_revision[:12]}"
         )
+    if plan.target.ci_status != "missing":
+        lines.append(f"Existing CI evidence: {plan.target.ci_status}")
     if plan.prior is not None:
         lines.append(f"Checking against earlier run: #{plan.prior}")
     if plan.scoped_lenses:

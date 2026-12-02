@@ -1681,3 +1681,244 @@ def test_discuss_and_apply_official_revision_verifies_evidence_and_rechecks_fina
     assert dropped["exit_code"] == 0
     assert run_folder.read_state()["exit_code"] == 0
     assert load_completed_outcome(run_folder).is_clean
+
+
+def test_ci_evidence_flows_read_only_and_verifies_commit_and_trigger_path_provenance(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    from magoo.engine.plan import PlanError, verify_target_material
+    from magoo.targets.ci import CICheckRecord, CISnapshot
+
+    target = branch_target.resolve(repo_with_branch, "feature")
+    head_sha = target.checkout_ref
+    target.ci_snapshot = CISnapshot(
+        reviewed_commit_sha=head_sha,
+        status="failing",
+        fetched_at="2026-12-02T10:00:00Z",
+        checks=[
+            CICheckRecord(
+                name="CI/test (3.13)",
+                source="check_run",
+                commit_sha=head_sha,
+                status="passing",
+                raw_status="completed",
+                conclusion="success",
+                summary="301 unit tests passed",
+            ),
+            CICheckRecord(
+                name="CI/typecheck",
+                source="check_run",
+                commit_sha=head_sha,
+                status="failing",
+                raw_status="completed",
+                conclusion="failure",
+                summary="app.py:6 division error",
+            ),
+            CICheckRecord(
+                name="CI/old-smoke",
+                source="check_run",
+                commit_sha="0000000000000000000000000000000000000001",
+                status="stale",
+                raw_status="completed",
+                conclusion="success",
+                summary="Passed on an earlier commit",
+            ),
+        ],
+    )
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert plan.target.ci_status == "failing"
+
+    def _run_with_phase9(
+        final_payload: dict[str, Any],
+    ) -> tuple[pipeline.SessionResult, dict[str, str]]:
+        run_folder = pipeline.prepare_run(
+            repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+        )
+        prompts_seen: dict[str, str] = {}
+
+        def fake_ask(request: AskRequest, **_kwargs: object) -> AskResult:
+            p = request.prompt
+            if "blind baseline code review" in p:
+                prompts_seen["baseline"] = p
+                return _ok_result(request, _baseline_payload())
+            if "Phases 2-4" in p:
+                prompts_seen["reviewer"] = p
+                return _ok_result(request, _reviewer_payload(list(LENSES)))
+            if "Phase 5 (Adversarial Challenge)" in p:
+                prompts_seen["challenger"] = p
+                return _ok_result(request, _challenge_payload(["F1"]))
+            if "Final Challenge (Phase 9)" in p:
+                prompts_seen["final"] = p
+                return _ok_result(request, final_payload)
+            return _ok_result(request, _reconcile_payload(finding_ids=["F1"]))
+
+        return (
+            pipeline.execute_run(run_folder, ask=fake_ask, target=target, config=config),
+            prompts_seen,
+        )
+
+    # 1) Refuting a blocking P1 on a general passing CI check that does NOT cover the trigger path
+    #    is rejected and downgraded to unconfirmed.
+    res_general_refute, prompts_seen = _run_with_phase9(
+        {
+            "verdicts": [
+                {
+                    "id": "F1",
+                    "verdict": "refuted",
+                    "priority": None,
+                    "evidence": "Tests passed in CI.",
+                    "depends_on_outside_diff": False,
+                    "code_evidence": [],
+                    "ci_evidence": [
+                        {
+                            "check_name": "CI/test (3.13)",
+                            "status": "passing",
+                            "commit_sha": head_sha,
+                            "addresses_trigger_path": False,
+                            "relevance": "General unit suite passed.",
+                        }
+                    ],
+                }
+            ],
+            "review_complete": True,
+            "summary": "Refuted via general passing CI.",
+        }
+    )
+    assert "<untrusted-ci-results>" not in prompts_seen["baseline"]
+    assert "<untrusted-ci-results>" in prompts_seen["reviewer"]
+    assert "<untrusted-ci-results>" in prompts_seen["challenger"]
+    assert "<untrusted-ci-results>" in prompts_seen["final"]
+    assert not res_general_refute.trustworthy
+    assert res_general_refute.exit_code == EXIT_GATE_FAILED
+    assert "exercises the triggering path" in (
+        res_general_refute.receipts.final_challenge.error or ""
+        if res_general_refute.receipts.final_challenge
+        else ""
+    )
+
+    # 2) Refuting on a stale CI check (different commit SHA) is also rejected.
+    res_stale, _ = _run_with_phase9(
+        {
+            "verdicts": [
+                {
+                    "id": "F1",
+                    "verdict": "refuted",
+                    "priority": None,
+                    "evidence": "Smoke test passed.",
+                    "depends_on_outside_diff": False,
+                    "code_evidence": [],
+                    "ci_evidence": [
+                        {
+                            "check_name": "CI/old-smoke",
+                            "status": "stale",
+                            "commit_sha": "0000000000000000000000000000000000000001",
+                            "addresses_trigger_path": True,
+                            "relevance": "Old smoke passed on previous commit.",
+                        }
+                    ],
+                }
+            ],
+            "review_complete": True,
+            "summary": "Refuted via stale CI.",
+        }
+    )
+    assert not res_stale.trustworthy
+    assert res_stale.exit_code == EXIT_GATE_FAILED
+
+    # 3) Confirming with verified CI provenance records provenance in findings, receipts, and HTML.
+    res_confirmed, _ = _run_with_phase9(
+        {
+            "verdicts": [
+                {
+                    "id": "F1",
+                    "verdict": "confirmed",
+                    "priority": "P1",
+                    "evidence": "app.py:6 divides by b without guard; CI/typecheck failed.",
+                    "depends_on_outside_diff": False,
+                    "code_evidence": [],
+                    "ci_evidence": [
+                        {
+                            "check_name": "CI/typecheck",
+                            "status": "failing",
+                            "commit_sha": head_sha[:10],
+                            "addresses_trigger_path": True,
+                            "relevance": "Typecheck failed directly at app.py:6.",
+                        },
+                        {
+                            "check_name": "CI/test (3.13)",
+                            "status": "passing",
+                            "commit_sha": head_sha,
+                            "addresses_trigger_path": False,
+                            "relevance": "Unit suite passed but lacks a zero-denominator test.",
+                        },
+                    ],
+                }
+            ],
+            "review_complete": True,
+            "summary": "Confirmed with commit-pinned CI provenance.",
+        }
+    )
+    assert res_confirmed.trustworthy, res_confirmed.receipts.reasons
+    assert res_confirmed.receipts.ci_status == "failing"
+    assert res_confirmed.receipts.ci_commit_sha == head_sha
+    assert res_confirmed.receipts.ci_counts["failing"] == 1
+    assert res_confirmed.outcome is not None
+    f1 = res_confirmed.outcome.get("F1")
+    assert len(f1.ci_evidence) == 2
+    assert f1.ci_evidence[0].check_name == "CI/typecheck"
+    final_md = (res_confirmed.run_dir / "final-challenge.md").read_text(encoding="utf-8")
+    assert "CI evidence: `CI/typecheck` [failing @" in final_md
+    report_html = (res_confirmed.run_dir / "report.html").read_text(encoding="utf-8")
+    assert "Existing CI evidence · failing" in report_html
+    assert "CI provenance" in report_html
+
+    # 4) Refuting with a verified passing CI check on the exact reviewed commit covering the
+    #    triggering path passes cleanly.
+    res_refuted_ok, _ = _run_with_phase9(
+        {
+            "verdicts": [
+                {
+                    "id": "F1",
+                    "verdict": "refuted",
+                    "priority": None,
+                    "evidence": "CI/test (3.13) explicitly tests div(1, 0) on this commit.",
+                    "depends_on_outside_diff": False,
+                    "code_evidence": [],
+                    "ci_evidence": [
+                        {
+                            "check_name": "CI/test (3.13)",
+                            "status": "passing",
+                            "commit_sha": head_sha,
+                            "addresses_trigger_path": True,
+                            "relevance": "Dedicated test exercises zero-denominator handling.",
+                        }
+                    ],
+                }
+            ],
+            "review_complete": True,
+            "summary": "Refuted with trigger-path CI coverage.",
+        }
+    )
+    assert res_refuted_ok.trustworthy, res_refuted_ok.receipts.reasons
+    assert res_refuted_ok.outcome is not None and res_refuted_ok.outcome.is_clean
+
+    # 5) Tampering with saved target-meta.json CI snapshot fails material verification.
+    tampered_meta = store.read_json(res_confirmed.run_dir / "target-meta.json")
+    tampered_meta["ci_snapshot"]["status"] = "passing"
+    with pytest.raises(PlanError, match="differs from the approved plan"):
+        verify_target_material(
+            plan, tampered_meta, (res_confirmed.run_dir / "target.diff").read_text(encoding="utf-8")
+        )

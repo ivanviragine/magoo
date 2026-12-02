@@ -112,6 +112,16 @@ class CodeEvidenceRef(_StrictModel):
         return self
 
 
+class CIEvidenceRef(_StrictModel):
+    """One verifiable CI check provenance reference bound to the reviewed commit."""
+
+    check_name: NonEmpty
+    status: Literal["passing", "failing", "missing", "stale"]
+    commit_sha: NonEmpty
+    addresses_trigger_path: bool
+    relevance: NonEmpty
+
+
 class ChallengeVerdict(_StrictModel):
     id: NonEmpty
     verdict: Literal["confirmed", "unconfirmed", "dropped"]
@@ -121,6 +131,7 @@ class ChallengeVerdict(_StrictModel):
     specificity: NonEmpty
     evidence: NonEmpty
     code_evidence: list[CodeEvidenceRef] = Field(default_factory=list)
+    ci_evidence: list[CIEvidenceRef] = Field(default_factory=list)
 
 
 class ChallengeOutput(_StrictModel):
@@ -260,6 +271,7 @@ class FinalChallengeVerdict(_StrictModel):
     priority: Priority | None
     depends_on_outside_diff: bool = False
     code_evidence: list[CodeEvidenceRef] = Field(default_factory=list)
+    ci_evidence: list[CIEvidenceRef] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _priority_for_confirmed_only(self) -> FinalChallengeVerdict:

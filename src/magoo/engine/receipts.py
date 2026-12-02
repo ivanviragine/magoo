@@ -29,6 +29,7 @@ from magoo.method.schemas import (
     ReconcileClassifyOutput,
     ReviewerOutput,
 )
+from magoo.targets.ci import CIStatus
 
 if TYPE_CHECKING:
     from magoo.engine.plan import Plan
@@ -130,6 +131,9 @@ class RunReceipts(_Model):
     require_baseline_isolation: bool = False
     scoped_lenses: list[str] = Field(default_factory=list)
     context_sha256: str = ""
+    ci_status: CIStatus = "missing"
+    ci_commit_sha: str = ""
+    ci_counts: dict[str, int] = Field(default_factory=dict)
     baseline: BaselineReceipt = Field(default_factory=BaselineReceipt)
     reviewers: list[ReviewerReceipt] = Field(default_factory=list)
     challenger: ChallengerReceipt = Field(default_factory=ChallengerReceipt)
