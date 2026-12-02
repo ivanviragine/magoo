@@ -789,8 +789,10 @@ def _run_quick_stage2(
     draft_ids = [d.id for d in drafts]
 
     def validate_quick(out: QuickChallengeClassifyOutput) -> list[str]:
-        return rc.validate_challenge_output(out, draft_ids) + rc.validate_prior_verdicts(
-            out.prior_verdicts, out.findings, earlier_findings
+        return (
+            rc.validate_challenge_output(out, draft_ids)
+            + rc.validate_prior_verdicts(out.prior_verdicts, out.findings, earlier_findings)
+            + _validate_challenge_ci(out.verdicts, ci_snapshot)
         )
 
     reused = _try_reuse(
@@ -962,7 +964,9 @@ def _run_full_stages2_and_3(
         )
 
         def validate_challenge(out: ChallengeOutput) -> list[str]:
-            return rc.validate_challenge_output(out, draft_ids)
+            return rc.validate_challenge_output(out, draft_ids) + _validate_challenge_ci(
+                out.verdicts, ci_snapshot
+            )
 
         reused_ch = _try_reuse(
             kept_turns, "challenger", challenger_seat.id, ChallengeOutput, validate_challenge
@@ -1491,6 +1495,28 @@ def _merge_ci_evidence(*groups: list[CIEvidenceRef]) -> list[CIEvidenceRef]:
                 seen.add(key)
                 merged.append(ref)
     return merged
+
+
+def _validate_challenge_ci(
+    verdicts: list[ChallengeVerdict],
+    ci_snapshot: CISnapshot | None,
+) -> list[str]:
+    errors: list[str] = []
+    for verdict in verdicts:
+        if not verdict.ci_evidence:
+            continue
+        ci_only_drop = verdict.verdict == "dropped" and not verdict.code_evidence
+        ok, errs = verify_ci_evidence(
+            verdict.ci_evidence,
+            ci_snapshot,
+            require_trigger_path_for_refute=ci_only_drop,
+        )
+        if not ok:
+            errors.append(
+                f"{verdict.id}: invalid CI evidence for `{verdict.verdict}` verdict — "
+                + "; ".join(errs)
+            )
+    return errors
 
 
 def _verified_challenge_ci(

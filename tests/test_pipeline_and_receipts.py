@@ -1990,3 +1990,36 @@ def test_ci_evidence_flows_read_only_and_verifies_commit_and_trigger_path_proven
     assert q_res.trustworthy, q_res.receipts.reasons
     assert q_res.outcome is not None
     assert [r.check_name for r in q_res.outcome.get("F1").ci_evidence] == ["CI/typecheck"]
+
+    # 7) Phase 5 cannot silently drop a candidate based solely on general passing or stale CI.
+    run_bad_drop = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+    )
+
+    def ask_bad_phase5_drop(request: AskRequest, **_kwargs: object) -> AskResult:
+        p = request.prompt
+        if "blind baseline code review" in p:
+            return _ok_result(request, _baseline_payload())
+        if "Phases 2-4" in p:
+            return _ok_result(request, _reviewer_payload(list(LENSES)))
+        if "Phase 5 (Adversarial Challenge)" in p:
+            ch = _challenge_payload(["F1"])
+            ch["verdicts"][0]["verdict"] = "dropped"
+            ch["verdicts"][0]["ci_evidence"] = [
+                {
+                    "check_name": "CI/test (3.13)",
+                    "status": "passing",
+                    "commit_sha": head_sha,
+                    "addresses_trigger_path": False,
+                    "relevance": "General unit suite passed.",
+                }
+            ]
+            return _ok_result(request, ch)
+        raise AssertionError(f"Should not reach downstream stage after rejected Phase 5 drop: {p}")
+
+    res_bad_drop = pipeline.execute_run(
+        run_bad_drop, ask=ask_bad_phase5_drop, target=target, config=config
+    )
+    assert not res_bad_drop.trustworthy
+    assert res_bad_drop.receipts.challenger.status == "failed"
+    assert "exercises the triggering path" in (res_bad_drop.receipts.challenger.error or "")
