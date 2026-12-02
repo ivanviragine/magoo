@@ -1395,3 +1395,43 @@ def test_cli_discuss_runs_focused_followup_and_applies_revision(
     assert apply_data["applied"] is True
     assert apply_data["priority"] == "P2"
     assert apply_data["gate_passed"] is True
+
+    # Review --post walk propagates revised exit code from apply_finding_revision.
+    from types import SimpleNamespace
+
+    from magoo.cli.review import _handle_delivery
+    from magoo.report import post as post_mod
+
+    monkeypatch.setattr(
+        pipeline,
+        "apply_finding_revision",
+        lambda _run, fid, *, discussion_id: {
+            "applied": True,
+            "revision_id": f"rev-{discussion_id}-1",
+            "finding_id": fid,
+            "priority": "P2",
+            "status": "refuted",
+            "exit_code": 0,
+            "gate_passed": True,
+        },
+    )
+
+    def fake_execute_post(_run: object, **kw: object) -> dict[str, str]:
+        apply_fn = kw["apply_revision_fn"]
+        assert callable(apply_fn)
+        apply_fn("F1", "t42")
+        return {"status": "no_comments", "message": "No comments kept."}
+
+    monkeypatch.setattr(post_mod, "execute_post", fake_execute_post)
+    fake_result = SimpleNamespace(
+        run_id=folder.id,
+        trustworthy=True,
+        exit_code=1,
+        outcome=SimpleNamespace(findings=[SimpleNamespace(id="F1", status="open", priority="P1")]),
+    )
+    assert (
+        _handle_delivery(
+            fake_result, repo_root=repo_with_branch, post_mode="walk", post_mod=post_mod
+        )
+        == 0
+    )
