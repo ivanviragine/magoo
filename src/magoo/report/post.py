@@ -15,7 +15,12 @@ from magoo import store
 from magoo.engine.plan import Plan
 from magoo.findings.evidence import FindingError, load_completed_outcome
 from magoo.findings.models import Finding, RunOutcome
-from magoo.method.artifacts import render_comments_draft_md
+from magoo.method.artifacts import (
+    DEFAULT_DRAFT_PRIORITIES as DEFAULT_DRAFT_PRIORITIES,
+)
+from magoo.method.artifacts import (
+    render_comments_draft_md,
+)
 from magoo.report import walk as walk_mod
 from magoo.report.diff import DiffIndex
 from magoo.report.markdown import render_markdown
@@ -109,10 +114,20 @@ def pr_identity_from_run(run: store.RunFolder) -> PullRequestIdentity | None:
     )
 
 
-def _select_findings(outcome: RunOutcome, wanted: list[str] | None) -> list[Finding]:
+_ALL_PRIORITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
+_WITH_P2_PRIORITIES: tuple[str, ...] = ("P0", "P1", "P2")
+
+
+def _select_findings(
+    outcome: RunOutcome,
+    wanted: list[str] | None,
+    *,
+    include_p2: bool = False,
+) -> list[Finding]:
     eligible = {f.id.upper(): f for f in outcome.findings if f.status == "open"}
     if not wanted:
-        return list(eligible.values())
+        allowed = _WITH_P2_PRIORITIES if include_p2 else DEFAULT_DRAFT_PRIORITIES
+        return [item for item in eligible.values() if item.priority in allowed]
     selected: list[Finding] = []
     seen: set[str] = set()
     for fid in wanted:
@@ -198,14 +213,14 @@ def prepared_drafts(
     draft_text = (
         run.comments_draft_md.read_text(encoding="utf-8")
         if has_saved_drafts
-        else render_comments_draft_md(findings, max_comments=cap)
+        else render_comments_draft_md(findings, max_comments=cap, priorities=_ALL_PRIORITIES)
     )
     raw_drafts, _ = walk_mod.parse_drafts(draft_text)
     if has_saved_drafts and (supplement_unsaved or cap > saved_cap):
         saved_ids = walk_mod.draft_finding_ids(draft_text)
         additional = [f for f in findings if f.id.upper() not in saved_ids]
         extra_drafts, _ = walk_mod.parse_drafts(
-            render_comments_draft_md(additional, max_comments=cap)
+            render_comments_draft_md(additional, max_comments=cap, priorities=_ALL_PRIORITIES)
         )
         raw_drafts.extend(extra_drafts)
     diff = run.diff.read_text(encoding="utf-8") if run.diff.is_file() else ""
@@ -232,7 +247,7 @@ def load_draft_review(
     outcome = load_completed_outcome(run)
     _check_browser_destination(plan, pr_identity_from_run(run))
     cap = int(plan.reporting.get("max_comments") or 10)
-    findings = _select_findings(outcome, None)
+    findings = [f for f in outcome.findings if f.status == "open"]
     drafts = prepared_drafts(
         run,
         findings,
@@ -250,6 +265,7 @@ def execute_post(
     *,
     repo_root: Path,
     finding_ids: list[str] | None = None,
+    include_p2: bool = False,
     walk_interactive: bool = False,
     markdown_only: bool = False,
     confirm_digest: str | None = None,
@@ -267,16 +283,27 @@ def execute_post(
     except FindingError as exc:
         raise PostServiceError(str(exc)) from None
 
-    selected = _select_findings(outcome, finding_ids)
+    selected = _select_findings(outcome, finding_ids, include_p2=include_p2)
     saved_cap = int(plan.reporting.get("max_comments") or 10)
     cap = max_comments or saved_cap
     if not selected:
+        has_optional_p2 = (
+            not finding_ids
+            and not include_p2
+            and any(f.status == "open" and f.priority == "P2" for f in outcome.findings)
+        )
+        message = (
+            "No open P0/P1 findings to post. Pass --include-p2 or --finding <ID> to include "
+            "P2 findings."
+            if has_optional_p2
+            else "No open findings to post."
+        )
         return {
             "run": run.id,
             "posted": False,
             "status": "no_findings",
             "items": 0,
-            "message": "No open findings to post.",
+            "message": message,
         }
 
     findings_by_id = {f.id: f for f in selected}
@@ -286,7 +313,7 @@ def execute_post(
         cap=cap,
         saved_cap=saved_cap,
         use_saved=not finding_ids or edited_bodies is not None,
-        supplement_unsaved=edited_bodies is not None,
+        supplement_unsaved=include_p2 or edited_bodies is not None,
         expected_diff_sha256=plan.target.diff_sha256 if edited_bodies is not None else None,
     )
     if edited_bodies is not None:
@@ -461,6 +488,8 @@ def execute_post(
             confirmation["html"] = "".join(render_markdown(part) for part in preview_parts)
         else:
             command = ["magoo", "post", str(run.id), "-C", str(repo_root)]
+            if include_p2 and not finding_ids:
+                command.append("--include-p2")
             for fid in finding_ids or []:
                 command.extend(("--finding", fid))
             if max_comments is not None:

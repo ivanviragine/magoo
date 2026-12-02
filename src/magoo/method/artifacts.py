@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING
 
 from magoo.method.lenses import lens_heading, normalize_lens
@@ -231,9 +231,18 @@ def render_classification_md(outcome: RunOutcome) -> str:
     return "\n".join(parts).rstrip() + "\n"
 
 
-def render_comments_draft_md(findings: Sequence[Finding], *, max_comments: int = 10) -> str:
+DEFAULT_DRAFT_PRIORITIES: tuple[str, ...] = ("P0", "P1")
+
+
+def render_comments_draft_md(
+    findings: Sequence[Finding],
+    *,
+    max_comments: int = 10,
+    priorities: Collection[str] = DEFAULT_DRAFT_PRIORITIES,
+) -> str:
     """Phase 10 artifact — draft inline comments consumable by ``report/walk.py``."""
-    qualifying = [f for f in findings if f.status == "open" and f.priority in ("P0", "P1", "P2")][
+    allowed = set(priorities)
+    qualifying = [f for f in findings if f.status == "open" and f.priority in allowed][
         :max_comments
     ]
     if not qualifying:

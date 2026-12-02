@@ -475,14 +475,16 @@ def test_post_cap_keeps_blocking_fallback_ahead_of_lower_priority_findings(
     assert "Lower priority cleanup" not in preview.stdout
 
     # Even when the lower-priority finding has a valid inline draft, keep the blocker.
-    folder.comments_draft_md.write_text(render_comments_draft_md(findings, max_comments=2))
+    folder.comments_draft_md.write_text(
+        render_comments_draft_md(findings, max_comments=2, priorities=("P0", "P1", "P2"))
+    )
     posted: list[dict[str, object]] = []
     snapshot = walk_mod.DeliverySnapshot("head-sha-1", "base-sha-1", [])
     monkeypatch.setattr(walk_mod, "fetch_delivery_snapshot", lambda *_: snapshot)
     monkeypatch.setattr(
         walk_mod, "post_review", lambda _repo, _identity, payload: posted.append(payload)
     )
-    result = CliRunner().invoke(app, [*args, "--auto"])
+    result = CliRunner().invoke(app, [*args, "--include-p2", "--auto"])
 
     assert result.exit_code == 0
     assert posted[0]["comments"] == []
@@ -751,3 +753,123 @@ def test_review_cli_preserves_severity_and_records_delivery_outcomes(
         assert not folder.posts.exists()
         assert reads == (1 if case == "live_duplicate" else 2)
     assert len(posts) == int(case in {"posted", "audit_failed", "duplicate"})
+
+
+def test_post_defaults_to_p0_and_p1_across_inline_body_notes_and_unattended_delivery(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1) Run with only P2 findings (one inline-anchorable, one out-of-hunk body-note fallback).
+    folder = _seed_pr_run(repo_with_branch, tmp_path, priority="P1")
+    outcome = store.read_json(folder.findings_json)
+    p2_inline = {
+        **outcome["findings"][0],
+        "id": "F1",
+        "priority": "P2",
+        "title": "Minor inline follow-up",
+        "location": "app.py:6",
+    }
+    p2_body = {
+        **outcome["findings"][0],
+        "id": "F2",
+        "priority": "P2",
+        "title": "Minor out-of-hunk follow-up",
+        "location": "app.py:200",
+    }
+    outcome["findings"] = outcome["raw_findings"] = [p2_inline, p2_body]
+    store.write_json(folder.findings_json, outcome)
+    folder.comments_draft_md.unlink(missing_ok=True)
+    drafts_md = render_comments_draft_md(
+        [Finding.model_validate(item) for item in (p2_inline, p2_body)]
+    )
+    assert drafts_md == ""
+
+    posted: list[dict[str, object]] = []
+    snapshot = walk_mod.DeliverySnapshot("head-sha-1", "base-sha-1", [])
+    monkeypatch.setattr(walk_mod, "fetch_delivery_snapshot", lambda *_: snapshot)
+    monkeypatch.setattr(
+        walk_mod, "post_review", lambda _repo, _identity, payload: posted.append(payload)
+    )
+
+    runner = CliRunner()
+    base_args = ["post", str(folder.id), "-C", str(repo_with_branch)]
+
+    # Default delivery skips P2s across markdown, preview, and --auto (including body notes).
+    default_md = runner.invoke(app, [*base_args, "--markdown"])
+    assert default_md.exit_code == 0
+    assert "No open P0/P1 findings" in default_md.output
+
+    default_json = runner.invoke(app, [*base_args, "--json"])
+    assert default_json.exit_code == 0
+    assert json.loads(default_json.stdout)["status"] == "no_findings"
+
+    default_auto = runner.invoke(app, [*base_args, "--auto", "--json"])
+    assert default_auto.exit_code == 0
+    assert json.loads(default_auto.stdout)["status"] == "no_findings"
+    assert posted == []
+
+    # Explicit --include-p2 adds --include-p2 to confirm_command and posts inline + body.
+    preview_p2 = runner.invoke(app, [*base_args, "--include-p2", "--json"])
+    assert preview_p2.exit_code == 0, preview_p2.output
+    preview_data = json.loads(preview_p2.stdout)
+    assert preview_data["status"] == "needs_confirmation"
+    assert preview_data["items"] == 2
+    assert "--include-p2" in preview_data["confirm_command"]
+    assert "Minor inline follow-up" in preview_data["markdown"]
+    assert "Minor out-of-hunk follow-up" in preview_data["markdown"]
+
+    confirm_p2 = runner.invoke(
+        app, [*base_args, "--include-p2", "--confirm", preview_data["digest"], "--json"]
+    )
+    assert confirm_p2.exit_code == 0, confirm_p2.output
+    assert json.loads(confirm_p2.stdout)["posted"] is True
+    assert len(posted) == 1
+    assert len(posted[0]["comments"]) == 1  # type: ignore[arg-type]
+    assert "Minor out-of-hunk follow-up" in str(posted[0]["body"])
+
+    # Explicit --finding selects a specific P2 directly as an inline draft.
+    posted.clear()
+    folder.posts.unlink(missing_ok=True)
+    specific = runner.invoke(app, [*base_args, "--finding", "F1", "--auto", "--json"])
+    assert specific.exit_code == 0, specific.output
+    assert json.loads(specific.stdout)["posted"] is True
+    assert len(posted) == 1
+    assert len(posted[0]["comments"]) == 1  # type: ignore[arg-type]
+
+    # 2) Mixed batch: P1 (inline) + P2 (inline) + P2 (body-note fallback).
+    posted.clear()
+    folder.posts.unlink(missing_ok=True)
+    p1 = {
+        **outcome["findings"][0],
+        "id": "F1",
+        "priority": "P1",
+        "title": "Blocking regression",
+        "location": "app.py:6",
+    }
+    p2_in = {**p2_inline, "id": "F2", "location": "util.py:2"}
+    p2_out = {**p2_body, "id": "F3", "location": "app.py:250"}
+    outcome["findings"] = outcome["raw_findings"] = [p1, p2_in, p2_out]
+    store.write_json(folder.findings_json, outcome)
+    folder.comments_draft_md.write_text(
+        render_comments_draft_md([Finding.model_validate(x) for x in (p1, p2_in, p2_out)]),
+        encoding="utf-8",
+    )
+    assert "Blocking regression" in folder.comments_draft_md.read_text(encoding="utf-8")
+    assert "Minor inline follow-up" not in folder.comments_draft_md.read_text(encoding="utf-8")
+
+    mixed_auto = runner.invoke(app, [*base_args, "--auto", "--json"])
+    assert mixed_auto.exit_code == 0, mixed_auto.output
+    assert json.loads(mixed_auto.stdout)["items"] == 1
+    assert len(posted) == 1
+    assert len(posted[0]["comments"]) == 1  # type: ignore[arg-type]
+    assert "Minor out-of-hunk follow-up" not in str(posted[0]["body"])
+    assert "Minor inline follow-up" not in str(posted[0]["comments"])
+
+    # Including P2 on the mixed batch delivers all three (two inline + one body note).
+    posted.clear()
+    folder.posts.unlink(missing_ok=True)
+    mixed_p2 = runner.invoke(app, [*base_args, "--include-p2", "--auto", "--json"])
+    assert mixed_p2.exit_code == 0, mixed_p2.output
+    assert json.loads(mixed_p2.stdout)["items"] == 3
+    assert len(posted) == 1
+    assert len(posted[0]["comments"]) == 2  # type: ignore[arg-type]
+    assert "Minor out-of-hunk follow-up" in str(posted[0]["body"])

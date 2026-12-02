@@ -388,7 +388,13 @@ def _draft_section(
         selected = [f for f in findings if f.id.upper() in saved_ids]
         items = list(zip(selected, post.review_items(raw, selected, index), strict=True))
     if not items:
-        parts.append("<p>No drafts for current open findings.</p>")
+        if any(f.priority == "P2" for f in findings):
+            parts.append(
+                "<p>No P0/P1 drafts by default. Include P2 findings with "
+                "<code>--include-p2</code> or <code>--finding</code>.</p>"
+            )
+        else:
+            parts.append("<p>No drafts for current open findings.</p>")
     for finding, item in items:
         if isinstance(item, walk.DraftComment):
             placement = f"Inline candidate · {item.path}:{item.line}"

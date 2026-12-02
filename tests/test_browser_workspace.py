@@ -433,3 +433,60 @@ def test_review_tabs_run_concurrently_with_separate_cancellation_and_previews(
     assert _request(server, "/api/cancel-post", approvals[0])[0] == 200
     assert _request(server, "/api/post", approvals[0])[0] == 400
     assert _request(server, "/api/post", approvals[1])[1]["posted"]
+
+
+def test_browser_preselects_only_p0_and_p1_while_allowing_explicit_p2_delivery(
+    server: ReviewServer,
+    services: tuple[dict[str, str], list[dict[str, object]]],
+) -> None:
+    _, posted = services
+    assert (
+        _request(
+            server,
+            "/api/preview",
+            {"tab": 1, "target": "123", "recipe": "standard", "tool": "claude"},
+        )[0]
+        == 202
+    )
+    _wait_for_worker(server)
+    job = _request(server, "/api/status")[1]["tabs"][0]
+    assert _request(server, "/api/start", {"tab": 1, "preview": job["preview"]})[0] == 202
+    _wait_for_worker(server)
+    run_id = _request(server, "/api/status")[1]["tabs"][0]["run"]
+
+    run = store.find_run(server.workspace.root, run_id)
+    outcome = store.read_json(run.findings_json)
+    p1 = outcome["findings"][0]
+    p2_inline = {**p1, "id": "F2", "priority": "P2", "title": "P2 cleanup", "location": "util.py:2"}
+    p2_body = {
+        **p1,
+        "id": "F3",
+        "priority": "P2",
+        "title": "P2 body note",
+        "location": "app.py:200",
+    }
+    outcome["findings"] = outcome["raw_findings"] = [p1, p2_inline, p2_body]
+    store.write_json(run.findings_json, outcome)
+
+    status, drafts = _request(server, f"/api/drafts?run={run_id}")
+    assert status == 200, drafts
+    by_id = {item["id"]: item for item in drafts["comments"]}
+    assert by_id["F1"]["preselected"] is True
+    assert by_id["F2"]["preselected"] is False
+    assert by_id["F2"]["placement"] == "util.py:2"
+    assert by_id["F3"]["preselected"] is False
+    assert by_id["F3"]["placement"] == "Review body note"
+
+    # Explicitly selecting a P2 posts it cleanly.
+    status, preview = _request(
+        server, "/api/preview-post", {"run": run_id, "bodies": {"F2": by_id["F2"]["body"]}}
+    )
+    assert status == 200, preview
+    status, delivered = _request(
+        server, "/api/post", {"run": run_id, "approval": preview["approval"]}
+    )
+    assert status == 200 and delivered["posted"] is True
+    assert len(posted) == 1
+    assert posted[0]["comments"] == [
+        {"path": "util.py", "line": 2, "side": "RIGHT", "body": by_id["F2"]["body"]}
+    ]

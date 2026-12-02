@@ -373,6 +373,26 @@ class Workspace:
             if isinstance(delivery, dict) and delivery.get("status") == "unconfirmed"
             else ""
         )
+        preselected_count = 0
+        serialized_comments: list[dict[str, Any]] = []
+        for finding, item in items:
+            default_selected = (
+                finding.priority in post.DEFAULT_DRAFT_PRIORITIES and preselected_count < cap
+            )
+            if default_selected:
+                preselected_count += 1
+            serialized_comments.append(
+                {
+                    "id": finding.id,
+                    "title": finding.title,
+                    "priority": finding.priority,
+                    "preselected": default_selected,
+                    "placement": f"{item.path}:{item.line}"
+                    if isinstance(item, walk.DraftComment)
+                    else "Review body note",
+                    "body": item.body,
+                }
+            )
         return {
             "cap": cap,
             "destination": f"{identity.base_nwo}#{identity.number}",
@@ -383,18 +403,7 @@ class Workspace:
             "posted_at": recorded.get("at")
             if recorded.get("status") == "posted"
             else last_post.get("at"),
-            "comments": [
-                {
-                    "id": finding.id,
-                    "title": finding.title,
-                    "priority": finding.priority,
-                    "placement": f"{item.path}:{item.line}"
-                    if isinstance(item, walk.DraftComment)
-                    else "Review body note",
-                    "body": item.body,
-                }
-                for finding, item in items
-            ],
+            "comments": serialized_comments,
         }
 
     def preview_post(self, run_id: int, bodies: dict[str, str], review_body: str) -> dict[str, Any]:

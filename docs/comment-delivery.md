@@ -1,10 +1,13 @@
 # GitHub comment delivery
 
 `magoo pr <number>` uses `--post draft` by default. Completed PR reviews prepare
-local findings and draft comments. Use `--post never` for a review with no
-delivery step, or `--json` to return structured results and suppress delivery.
-Use `--post walk` to review the comments interactively, or explicitly pass
-`--post auto` for unattended delivery.
+local findings and draft comments for open P0 and P1 findings. P2 findings stay
+visible in the report and require explicit opt-in (`--include-p2`, `--finding`,
+or selecting them in the browser) before they enter a GitHub review batch or
+body-note fallback. Use `--post never` for a review with no delivery step, or
+`--json` to return structured results and suppress delivery. Use `--post walk`
+to review the comments interactively, or explicitly pass `--post auto` for
+unattended delivery.
 
 ## Preview and post a completed review
 
@@ -31,9 +34,9 @@ magoo post last --walk
 payload from a script, run `magoo post last` in a non-interactive shell. It
 checks the current PR and prints the preview and confirmation command. Run that
 command with `--confirm <digest>` to submit the matching payload. The live
-preview can omit comments already on the PR. Keep the same `--finding` and
-`--max-comments` values for preview and confirmation. `magoo post last --auto`
-skips confirmation and still runs the delivery checks.
+preview can omit comments already on the PR. Keep the same `--finding`,
+`--include-p2`, and `--max-comments` values for preview and confirmation.
+`magoo post last --auto` skips confirmation and still runs the delivery checks.
 
 `--walk` lets you keep or skip each draft, edit its body in `$EDITOR`, see the
 finding evidence, or ask a focused read-only follow-up. You see the final
