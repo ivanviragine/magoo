@@ -80,6 +80,10 @@ def _build_run_command(
         parts.append("--no-auto-context")
     if overrides.get("keep_worktree"):
         parts.append("--keep-worktree")
+    if overrides.get("require_baseline_isolation") is True:
+        parts.append("--require-baseline-isolation")
+    elif overrides.get("require_baseline_isolation") is False:
+        parts.append("--no-require-baseline-isolation")
     for key, flag in _LIST_FLAGS:
         values = overrides.get(key)
         if values:
@@ -181,6 +185,7 @@ def check_local(
     seat: opt.ReviewerSeatOpt = None,
     seat_options: opt.SeatOptions = None,
     providers: opt.ProvidersOpt = None,
+    require_baseline_isolation: opt.RequireBaselineIsolation = None,
     rigor: opt.Rigor = None,
     lens: opt.Lens = None,
     weight: opt.Weight = None,
@@ -229,6 +234,7 @@ def check_local(
             seat=seat,
             seat_options=seat_options,
             providers=providers,
+            require_baseline_isolation=require_baseline_isolation,
             rigor=rigor,
             lens=lens,
             weight=weight,
@@ -276,6 +282,7 @@ def check_pr(
     seat: opt.ReviewerSeatOpt = None,
     seat_options: opt.SeatOptions = None,
     providers: opt.ProvidersOpt = None,
+    require_baseline_isolation: opt.RequireBaselineIsolation = None,
     rigor: opt.Rigor = None,
     lens: opt.Lens = None,
     weight: opt.Weight = None,
@@ -324,6 +331,7 @@ def check_pr(
             seat=seat,
             seat_options=seat_options,
             providers=providers,
+            require_baseline_isolation=require_baseline_isolation,
             rigor=rigor,
             lens=lens,
             weight=weight,
@@ -371,6 +379,7 @@ def check_branch(
     seat: opt.ReviewerSeatOpt = None,
     seat_options: opt.SeatOptions = None,
     providers: opt.ProvidersOpt = None,
+    require_baseline_isolation: opt.RequireBaselineIsolation = None,
     rigor: opt.Rigor = None,
     lens: opt.Lens = None,
     weight: opt.Weight = None,
@@ -419,6 +428,7 @@ def check_branch(
             seat=seat,
             seat_options=seat_options,
             providers=providers,
+            require_baseline_isolation=require_baseline_isolation,
             rigor=rigor,
             lens=lens,
             weight=weight,
@@ -465,6 +475,7 @@ def check_stash(
     seat: opt.ReviewerSeatOpt = None,
     seat_options: opt.SeatOptions = None,
     providers: opt.ProvidersOpt = None,
+    require_baseline_isolation: opt.RequireBaselineIsolation = None,
     rigor: opt.Rigor = None,
     lens: opt.Lens = None,
     weight: opt.Weight = None,
@@ -512,6 +523,7 @@ def check_stash(
             seat=seat,
             seat_options=seat_options,
             providers=providers,
+            require_baseline_isolation=require_baseline_isolation,
             rigor=rigor,
             lens=lens,
             weight=weight,

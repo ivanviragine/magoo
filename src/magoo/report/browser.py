@@ -240,7 +240,14 @@ def _review_evidence(
     if receipts is None:
         parts.append("<p>Stage receipts unavailable.</p>")
     else:
-        parts.append(f"<p>Baseline isolation · {_esc(receipts.firewall_status)}</p>")
+        seal_label = "intact" if receipts.reconciler.baseline_seal_intact else "broken"
+        isolation_label = "verified" if receipts.baseline.isolated else "unverified"
+        policy_suffix = " (required by policy)" if receipts.require_baseline_isolation else ""
+        parts.append(
+            f"<p>Baseline isolation · {_esc(receipts.firewall_status)} "
+            f"(seal: {_esc(seal_label)} · read isolation: {_esc(isolation_label)}"
+            f"{_esc(policy_suffix)})</p>"
+        )
         parts.append(_list("Gate reasons", receipts.reasons))
         parts.append(_list("Warnings", receipts.warnings))
         baseline = receipts.baseline

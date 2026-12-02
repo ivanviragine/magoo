@@ -90,6 +90,7 @@ class Plan(_Model):
     seats: list[PlanSeat]
     companies: list[str]
     providers: list[str] | None = None
+    require_baseline_isolation: bool = False
     turn_timeout: float
     max_sessions: int
     prior: int | None = None
@@ -287,8 +288,13 @@ def _resolve_prior(root: Path, reference: str | None) -> int | None:
     return folder.id
 
 
-def review_restrictions(tool: AIToolID, *, baseline: bool) -> frozenset[RestrictionChannel]:
-    if baseline and tool is AIToolID.CLAUDE:
+def review_restrictions(
+    tool: AIToolID,
+    *,
+    baseline: bool,
+    require_baseline_isolation: bool = False,
+) -> frozenset[RestrictionChannel]:
+    if baseline and (require_baseline_isolation or tool is AIToolID.CLAUDE):
         return READ_ONLY | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
     return READ_ONLY
 
@@ -306,6 +312,7 @@ def _preflight_seat(
     home: Path | None,
     refusals: list[str],
     has_extra_repos: bool,
+    require_baseline_isolation: bool = False,
 ) -> PlanSeat:
     tool_str = seat.tool or "claude"
     try:
@@ -349,7 +356,11 @@ def _preflight_seat(
                 prompt="preflight",
                 workspace=api.ProjectWorkspace(path=Path(scratch)),
                 timeout_seconds=timeout,
-                require_blocked=review_restrictions(tool_id, baseline=stage == "baseline"),
+                require_blocked=review_restrictions(
+                    tool_id,
+                    baseline=stage == "baseline",
+                    require_baseline_isolation=require_baseline_isolation,
+                ),
                 readable_dirs=(root.resolve(),)
                 if (has_extra_repos and stage != "baseline")
                 else (),
@@ -360,9 +371,27 @@ def _preflight_seat(
         restrictions = {item.channel.value: item.state.value for item in report.restrictions}
         for item in report.unmet:
             detail = f": {item.mechanism}" if item.mechanism else ""
+            if item.channel is RestrictionChannel.READS_OUTSIDE_WORKSPACE:
+                refusals.append(
+                    f"{seat_id}: {tool_id.value} cannot verify outside-workspace read isolation "
+                    f"(`{item.channel.value}` not blocked){detail}."
+                )
+            else:
+                refusals.append(
+                    f"{seat_id}: {tool_id.value} cannot run read-only "
+                    f"(`{item.channel.value}` not blocked){detail}."
+                )
+        if (
+            stage == "baseline"
+            and require_baseline_isolation
+            and restrictions.get(RestrictionChannel.READS_OUTSIDE_WORKSPACE.value) != "enforced"
+            and not any(
+                item.channel is RestrictionChannel.READS_OUTSIDE_WORKSPACE for item in report.unmet
+            )
+        ):
             refusals.append(
-                f"{seat_id}: {tool_id.value} cannot run read-only "
-                f"(`{item.channel.value}` not blocked){detail}."
+                f"{seat_id}: {tool_id.value} did not report verified outside-workspace read "
+                "isolation (required by baseline isolation policy)."
             )
     except (api.AskError, ValueError) as exc:
         refusals.append(f"{seat_id}: {tool_id.value} cannot run this seat: {exc}")
@@ -484,6 +513,7 @@ def build_plan(
                 refusals=refusals,
                 has_extra_repos=bool(config.extra_repos or seat.skills or seat.mcp)
                 or len(target.diff.encode("utf-8")) > MAX_INLINE_DIFF_BYTES,
+                require_baseline_isolation=config.require_baseline_isolation,
             )
         )
 
@@ -545,6 +575,7 @@ def build_plan(
         seats=seats,
         companies=companies,
         providers=list(recipe.providers) if recipe.providers is not None else None,
+        require_baseline_isolation=config.require_baseline_isolation,
         turn_timeout=recipe.turn_timeout,
         max_sessions=len(seats) * ATTEMPTS_PER_TURN,
         prior=prior_run,
@@ -625,6 +656,8 @@ def render_plan(plan: Plan) -> str:
         lines.append(f"Challenger rigor: {plan.challenger_rigor}")
     companies = ", ".join(routes.display(c) for c in plan.companies) or "none"
     lines.append(f"Companies on route: {companies}")
+    if plan.require_baseline_isolation:
+        lines.append("Baseline read isolation: required (reads outside workspace must be enforced)")
     lines.append(f"Max sessions: {plan.max_sessions} (turn timeout {int(plan.turn_timeout)}s)")
     max_comments = plan.reporting.get("max_comments")
     cap = f" (up to {max_comments} comments)" if max_comments and plan.post != "never" else ""
@@ -642,6 +675,11 @@ def render_plan(plan: Plan) -> str:
         lines.append(f"  - {seat.id} [{stage}]: {seat.tool} / {model}{effort}{ver}{lens_info}")
         details = [routes.display(company) for company in seat.companies]
         details.extend(f"{name}: {state}" for name, state in seat.restrictions.items())
+        if (
+            seat.stage == "baseline"
+            and RestrictionChannel.READS_OUTSIDE_WORKSPACE.value not in seat.restrictions
+        ):
+            details.append("reads_outside_workspace: unverified")
         if seat.skills:
             details.append(f"skills: {', '.join(seat.skills)}")
         if seat.mcp:

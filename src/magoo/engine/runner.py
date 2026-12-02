@@ -215,14 +215,19 @@ class TurnRunner:
         model_cls: type[T],
         validate_extra: Callable[[T], list[str]] | None = None,
         readable_dirs: Sequence[Path] = (),
+        require_baseline_isolation: bool = False,
     ) -> TurnOutcome:
         """Execute one seat turn with up to 2 attempts (repairing schema/receipt errors)."""
         tool_id = AIToolID(seat.tool)
         effort = EffortLevel(seat.effort) if seat.effort else None
         schema = strict_json_schema(model_cls) if supports_response_schema(seat.tool) else None
-        isolated = seat.stage == "baseline" and tool_id is AIToolID.CLAUDE
+        require_outside_reads = seat.stage == "baseline" and (
+            require_baseline_isolation or tool_id is AIToolID.CLAUDE
+        )
         required = (
-            READ_ONLY | {RestrictionChannel.READS_OUTSIDE_WORKSPACE} if isolated else READ_ONLY
+            READ_ONLY | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
+            if require_outside_reads
+            else READ_ONLY
         )
 
         sent = prompt
@@ -386,11 +391,33 @@ class TurnRunner:
                 continue
 
             canonical_text = parsed.model_dump_json(indent=2)
-            outside_reads_blocked = isolated and any(
+            outside_reads_blocked = seat.stage == "baseline" and any(
                 r.channel is RestrictionChannel.READS_OUTSIDE_WORKSPACE
                 and r.state.value == "enforced"
                 for r in result.restrictions
             )
+            if (
+                seat.stage == "baseline"
+                and require_baseline_isolation
+                and not outside_reads_blocked
+            ):
+                reason = (
+                    "baseline backend did not verify outside-workspace read isolation "
+                    "(required by policy)"
+                )
+                self.emit_progress(f"[{phase}] {seat.id} failed ({total_duration:.1f}s): {reason}")
+                return TurnOutcome(
+                    turn_id=None,
+                    parsed=None,
+                    raw_text=None,
+                    error=reason,
+                    tool=seat.tool,
+                    model=last_model,
+                    version=last_version,
+                    duration_s=total_duration,
+                    tool_steps=last_tool_steps,
+                    isolated=False,
+                )
             self.log.emit(
                 EventType.MESSAGE_COMMITTED,
                 turn=turn_id,

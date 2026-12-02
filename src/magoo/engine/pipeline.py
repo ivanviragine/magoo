@@ -206,10 +206,12 @@ def execute_run(
     receipts = rc.RunReceipts(
         recipe=plan.recipe,
         scoped_lenses=list(plan.scoped_lenses),
+        require_baseline_isolation=plan.require_baseline_isolation,
     )
     if resume and run.receipts.is_file():
         with contextlib.suppress(Exception):
             receipts = rc.RunReceipts.model_validate(store.read_json(run.receipts))
+            receipts.require_baseline_isolation = plan.require_baseline_isolation
 
     if plan.requires_full_phases and plan.combine_challenge_and_classify:
         raise ValueError("The saved plan combines stages that must run separately.")
@@ -305,7 +307,7 @@ def execute_run(
             if baseline_seat is None:
                 return None, None
             reused = _try_reuse(kept_turns, "baseline", "baseline", BaselineOutput)
-            if reused is not None:
+            if reused is not None and (not plan.require_baseline_isolation or reused.isolated):
                 return reused.parsed, reused
             with tempfile.TemporaryDirectory(prefix="magoo-baseline-") as empty_dir:
                 empty_path = Path(empty_dir)
@@ -327,6 +329,7 @@ def execute_run(
                     workspace=api.ProjectWorkspace(path=empty_path),
                     model_cls=BaselineOutput,
                     readable_dirs=(),
+                    require_baseline_isolation=plan.require_baseline_isolation,
                 )
                 return out.parsed, out
 

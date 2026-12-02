@@ -67,7 +67,7 @@ material, provider preflight, and the reproducible review command.
 | Reviewers and seat resources | `--seat` (alias `--reviewer`), `--seat-options` |
 | Scope and context | `--lens`, `-w` / `--weight`, `-i` / `--instruction`, `--context`, `--no-auto-context`, `--repo`, `--release-context` |
 | Reporting and PR delivery | `--min-priority`, `--confidence`, `--max-findings`, `--verbosity`, `--post`, `--max-comments`, `--json` |
-| Execution and follow-up | `--providers`, `--timeout` (seconds, up to 21600), `--keep-worktree`, `--prior`, `--plan` (review only) |
+| Execution and follow-up | `--providers`, `--require-baseline-isolation`, `--timeout` (seconds, up to 21600), `--keep-worktree`, `--prior`, `--plan` (review only) |
 
 - Repeat `--seat LENSES:TOOL[:MODEL[:EFFORT]]` to replace the recipe's reviewer
   seats. `--seat security:claude::high` uses Claude's default model with high
