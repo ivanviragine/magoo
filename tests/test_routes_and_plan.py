@@ -485,6 +485,105 @@ def test_check_and_review_share_the_canonical_pr_link(
     assert seen == [canonical_url, canonical_url]
 
 
+def test_check_pr_and_pr_plan_ignore_ci_fetched_at_but_reject_ci_changes(
+    repo_with_branch: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from magoo.targets.ci import CICheckRecord, CISnapshot
+
+    root = repo_with_branch
+    head_sha = git("rev-parse", "feature", cwd=root).strip()
+    base_sha = git("rev-parse", "main", cwd=root).strip()
+    snapshots = iter(
+        [
+            CISnapshot(
+                reviewed_commit_sha=head_sha,
+                status="passing",
+                fetched_at="2026-12-02T10:00:00Z",
+                checks=[
+                    CICheckRecord(
+                        name="CI/test",
+                        source="check_run",
+                        commit_sha=head_sha,
+                        status="passing",
+                        raw_status="completed",
+                        conclusion="success",
+                    )
+                ],
+            ),
+            CISnapshot(
+                reviewed_commit_sha=head_sha,
+                status="passing",
+                fetched_at="2026-12-02T10:05:30Z",
+                checks=[
+                    CICheckRecord(
+                        name="CI/test",
+                        source="check_run",
+                        commit_sha=head_sha,
+                        status="passing",
+                        raw_status="completed",
+                        conclusion="success",
+                    )
+                ],
+            ),
+            CISnapshot(
+                reviewed_commit_sha=head_sha,
+                status="failing",
+                fetched_at="2026-12-02T10:06:00Z",
+                checks=[
+                    CICheckRecord(
+                        name="CI/test",
+                        source="check_run",
+                        commit_sha=head_sha,
+                        status="failing",
+                        raw_status="completed",
+                        conclusion="failure",
+                    )
+                ],
+            ),
+        ]
+    )
+
+    def fetch_metadata(repo_root: Path, number: str | int) -> pr_target.PullRequest:
+        assert repo_root == root
+        return pr_target.PullRequest(
+            number=42,
+            title="Add div",
+            body="",
+            base_ref="main",
+            head_ref="feature",
+            head_sha=head_sha,
+            base_sha=base_sha,
+            base_nwo="acme/demo",
+            ci_snapshot=next(snapshots),
+        )
+
+    monkeypatch.setattr(api, "preflight", fake_preflight)
+    monkeypatch.setattr(pr_target, "fetch_metadata", fetch_metadata)
+    runner = CliRunner()
+    preview = runner.invoke(
+        app,
+        ["check", "pr", "42", "-C", str(root), "--tool", "claude", "--json"],
+    )
+    assert preview.exit_code == 0, preview.output
+    planned = json.loads(preview.stdout)
+    command = shlex.split(planned["run_command"])[1:]
+
+    def stop_before_model(*, plan: plan_mod.Plan, target: object, **_kwargs: object) -> None:
+        assert plan.plan_id == planned["plan_id"]
+        material = plan_mod.capture_target_material(target)  # type: ignore[arg-type]
+        assert material["ci_snapshot"]["fetched_at"] == "2026-12-02T10:05:30Z"
+        raise plan_mod.PlanError("Approved PR reached execution despite newer fetched_at.")
+
+    monkeypatch.setattr(pipeline, "prepare_run", stop_before_model)
+    run_same_ci = runner.invoke(app, command)
+    assert run_same_ci.exit_code == 3, run_same_ci.output
+    assert "Approved PR reached execution despite newer fetched_at." in run_same_ci.output
+
+    run_changed_ci = runner.invoke(app, command)
+    assert run_changed_ci.exit_code == 2, run_changed_ci.output
+    assert "Plan changed since `magoo check`" in run_changed_ci.output
+
+
 @pytest.mark.parametrize("target", ["branch", "local", "pr", "stash"])
 def test_check_and_review_accept_the_same_options(target: str) -> None:
     group = get_command(app)

@@ -179,6 +179,7 @@ def reviewer_prompt(
     release_context: str | None,
     search_commands: bool = False,
     files: tuple[Sequence[str], int] | None = None,
+    ci_block: str = "",
 ) -> str:
     """Phases 2-4 — comprehension pass, deep review through assigned lenses, draft candidates."""
     location_note = (
@@ -225,6 +226,8 @@ def reviewer_prompt(
             "## Omitted inputs\nThese untracked files were omitted; do not claim you reviewed "
             "them:\n" + rows
         )
+    if ci_block.strip():
+        extra_sections.append(ci_block.strip())
 
     diff_block = (
         f"The unified diff is saved at `{diff_file_path}` (read it if needed) and included below:\n"
@@ -320,6 +323,7 @@ def challenger_prompt(
     reviewed_diff: str = "",
     search_commands: bool = False,
     files: tuple[Sequence[str], int] | None = None,
+    ci_block: str = "",
 ) -> str:
     """Phases 5-6 — fresh adversarial challenge of every drafted finding."""
     strict_block = (
@@ -354,6 +358,7 @@ def challenger_prompt(
                         "excerpt": "Exact line(s) inspected in the pinned checkout.",
                     }
                 ],
+                "ci_evidence": [],
             }
         ]
     }
@@ -368,6 +373,7 @@ Treat each candidate finding as a claim to test against the reviewed code.
 - **Checkout:** `{worktree_path}` (open real files and verify every candidate against actual code)
 {reviewed_diff}
 {_related_snapshot_block(related_snapshots)}{instr_note}{_file_list_block(files)}
+{ci_block}
 {CHALLENGE_RUBRIC}
 {strict_block}
 {GOTCHAS_TEXT}
@@ -618,6 +624,7 @@ def quick_challenge_classify_prompt(
     related_snapshots: Sequence[tuple[str, str]] = (),
     search_commands: bool = False,
     files: tuple[Sequence[str], int] | None = None,
+    ci_block: str = "",
 ) -> str:
     """Combined Stage 2 for the fast ``quick`` recipe (Adversarial Challenge + Classification)."""
     ids = ", ".join(d.id for d in drafts) or "(none)"
@@ -681,6 +688,7 @@ supports or refutes it, then classify ONLY the `confirmed` survivors.
   min_priority={min_priority}, confidence>={confidence_floor},
   max_findings={max_findings or "uncapped"}, verbosity={verbosity}.
 {instr_note}{_file_list_block(files)}
+{ci_block}
 {CHALLENGE_RUBRIC}
 {strict_block}
 {CLASSIFICATION_RUBRIC}
@@ -712,6 +720,7 @@ def final_challenge_prompt(
     instructions: Sequence[str],
     search_commands: bool,
     files: tuple[Sequence[str], int] | None,
+    ci_block: str = "",
 ) -> str:
     """Phase 9 — independently challenge the whole proposed report."""
     example = {
@@ -728,6 +737,15 @@ def final_challenge_prompt(
                         "start_line": 12,
                         "end_line": 15,
                         "excerpt": "Exact line(s) from the pinned checkout supporting the verdict.",
+                    }
+                ],
+                "ci_evidence": [
+                    {
+                        "check_name": "CI/test (3.13)",
+                        "status": "passing",
+                        "commit_sha": "abc1234567",
+                        "addresses_trigger_path": False,
+                        "relevance": "Unit suite passed; does not exercise zero denominator.",
                     }
                 ],
             }
@@ -747,6 +765,7 @@ You are the independent **Final Challenge (Phase 9)**. The report is provisional
 {reviewed_diff}
 {_related_snapshot_block(related_snapshots)}
 {_file_list_block(files)}
+{ci_block}
 {instruction_text}
 
 {CHALLENGE_RUBRIC}

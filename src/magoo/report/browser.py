@@ -204,6 +204,15 @@ def _finding(
         else ""
     )
     earlier = f"<h4>Earlier challenge notes</h4>{render_markdown(evidence)}" if evidence else ""
+    ci_prov = _list(
+        "CI provenance",
+        [
+            f"{ref.check_name} · {ref.status} · commit {ref.commit_sha[:10]} · "
+            f"trigger path: {'covered' if ref.addresses_trigger_path else 'not established'} · "
+            f"{ref.relevance}"
+            for ref in finding.ci_evidence
+        ],
+    )
     return (
         f"<article class='finding' id='finding-{_esc(fid)}' "
         f"data-status='{finding.status}' data-priority='{finding.priority}' "
@@ -219,6 +228,7 @@ def _finding(
         f"{_excerpt(index, finding)}{_copy('Copy location', location, fid) if location else ''}"
         f"<h4>Suggested action</h4>{render_markdown(finding.action)}{suggestion}"
         f"<div class='verdict'><h4>Final challenge <span>{verdict_label}</span></h4>{final_text}"
+        f"{ci_prov}"
         f"<details><summary>Show evidence</summary>{earlier}{artifact_link}"
         f"<p class='muted'>Confidence {finding.confidence}% · {_esc(finding.introduced)}"
         f"{' · Raised by ' + _esc(', '.join(finding.raised_by)) if finding.raised_by else ''}</p>"
@@ -248,6 +258,27 @@ def _review_evidence(
             f"(seal: {_esc(seal_label)} · read isolation: {_esc(isolation_label)}"
             f"{_esc(policy_suffix)})</p>"
         )
+        ci_counts = receipts.ci_counts or {}
+        ci_sha = receipts.ci_commit_sha[:10] if receipts.ci_commit_sha else "unspecified"
+        parts.append(
+            f"<p>Existing CI evidence · {_esc(receipts.ci_status)} "
+            f"(commit {_esc(ci_sha)} · passing {int(ci_counts.get('passing', 0))} · "
+            f"failing {int(ci_counts.get('failing', 0))} · "
+            f"stale {int(ci_counts.get('stale', 0))})</p>"
+        )
+        if run.target_meta.is_file():
+            with contextlib.suppress(store.StoreError, ValueError):
+                meta = store.read_json(run.target_meta)
+                ci_raw = meta.get("ci_snapshot") if isinstance(meta, dict) else None
+                if isinstance(ci_raw, dict) and isinstance(ci_raw.get("checks"), list):
+                    check_rows = [
+                        f"{c.get('name', '')} · {c.get('status', 'missing')} · "
+                        f"commit {str(c.get('commit_sha', ''))[:10]}"
+                        + (f" · {c.get('conclusion')}" if c.get("conclusion") else "")
+                        for c in ci_raw["checks"]
+                        if isinstance(c, dict)
+                    ]
+                    parts.append(_list("Recorded CI checks", check_rows))
         parts.append(_list("Gate reasons", receipts.reasons))
         parts.append(_list("Warnings", receipts.warnings))
         baseline = receipts.baseline

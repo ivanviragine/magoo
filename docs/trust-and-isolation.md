@@ -10,7 +10,12 @@ Model turns run through Crossby with file edits and shell writes required to be
 blocked. Magoo checks the backend before the run and requires those protections
 for the actual turn. Search access is opt-in per seat and requires a backend
 that can keep shell writes blocked. Magoo's review method does not run the
-repository's test suite.
+repository's test suite. For GitHub PRs, Magoo can consume existing read-only CI
+check runs and commit statuses pinned to the exact reviewed commit SHA as
+untrusted review evidence alongside static inspection, distinguishing `passing`,
+`failing`, `missing`, and `stale` results and recording CI provenance whenever a
+verdict cites a check. A general passing check alone does not refute a blocking
+finding unless it exercises the finding's triggering path on the reviewed commit.
 
 ## Trusted configuration boundary
 

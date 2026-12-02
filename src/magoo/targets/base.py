@@ -17,6 +17,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from magoo.targets.ci import CISnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +125,9 @@ class ReviewTarget:
 
     pull_request: PullRequestIdentity | None = None
     """Typed delivery identity for PR targets. Other target kinds leave it unset."""
+
+    ci_snapshot: CISnapshot | None = None
+    """Commit-pinned existing CI results captured read-only for the reviewed revision."""
 
     metadata: dict[str, str] = field(default_factory=dict)
     """Non-delivery target details used for diagnostics and tests."""

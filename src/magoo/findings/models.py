@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from magoo.method.schemas import CIEvidenceRef
 from magoo.recipes.models import PRIORITY_ORDER, Priority
 
 Status = Literal["open", "resolved", "dismissed", "refuted", "unconfirmed"]
@@ -83,6 +84,7 @@ class Finding(_Model):
     remarks: list[str] = Field(default_factory=list)
     history: list[HistoryEntry] = Field(default_factory=list)
     objections: list[Objection] = Field(default_factory=list)
+    ci_evidence: list[CIEvidenceRef] = Field(default_factory=list)
 
     @property
     def rank(self) -> int:

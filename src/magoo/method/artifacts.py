@@ -135,6 +135,13 @@ def render_challenge_md(verdicts: Sequence[ChallengeVerdict]) -> str:
                 for ref in v.code_evidence
             )
             parts.append(f"Code evidence: {refs}")
+        if v.ci_evidence:
+            ci_refs = "; ".join(
+                f"`{ref.check_name}` [{ref.status} @ `{ref.commit_sha[:10]}`, "
+                f"trigger_path={'yes' if ref.addresses_trigger_path else 'no'}]: {ref.relevance}"
+                for ref in v.ci_evidence
+            )
+            parts.append(f"CI evidence: {ci_refs}")
         parts.append("")
     return "\n".join(parts).rstrip() + "\n"
 

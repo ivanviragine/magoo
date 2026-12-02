@@ -27,8 +27,11 @@ import structlog
 
 from magoo.git import repo as git
 from magoo.targets.base import PullRequestIdentity, ReviewTarget, TrustedSource
+from magoo.targets.ci import CISnapshot, fetch_ci_snapshot
 
 log = structlog.get_logger(__name__)
+
+_HEX_OID = re.compile(r"[0-9a-fA-F]{7,40}")
 
 _PR_LINK_PATH = re.compile(
     r"/(?P<repository>[A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/(?P<number>[1-9][0-9]*)"
@@ -55,6 +58,7 @@ class PullRequest:
     base_sha: str = ""
     is_draft: bool = False
     labels: list[str] | None = None
+    ci_snapshot: CISnapshot | None = None
 
 
 def require_gh() -> str:
@@ -135,6 +139,22 @@ def fetch_metadata(repo_root: Path, number: int | str) -> PullRequest:
 
     pr_number = int(data["number"])
     hostname, base_nwo = _base_identity_from_url(data.get("url", ""), pr_number)
+    head_sha = str(data.get("headRefOid") or "")
+    ci_snapshot: CISnapshot | None = None
+    if _HEX_OID.fullmatch(head_sha):
+        try:
+            ci_snapshot = fetch_ci_snapshot(
+                binary,
+                repo_root,
+                base_nwo=base_nwo,
+                commit_sha=head_sha,
+                hostname=hostname,
+            )
+        except Exception as exc:
+            log.warning("pr.ci_snapshot_failed", error=str(exc))
+            ci_snapshot = CISnapshot(
+                reviewed_commit_sha=head_sha, status="missing", source_error=str(exc)
+            )
     return PullRequest(
         number=pr_number,
         title=data.get("title", ""),
@@ -142,11 +162,12 @@ def fetch_metadata(repo_root: Path, number: int | str) -> PullRequest:
         base_ref=data.get("baseRefName", ""),
         base_sha=data.get("baseRefOid", ""),
         head_ref=data.get("headRefName", ""),
-        head_sha=data.get("headRefOid", ""),
+        head_sha=head_sha,
         base_nwo=base_nwo,
         hostname=hostname,
         is_draft=bool(data.get("isDraft")),
         labels=[label.get("name", "") for label in (data.get("labels") or [])],
+        ci_snapshot=ci_snapshot,
     )
 
 
@@ -238,6 +259,7 @@ def resolve(repo_root: Path, number: int | str, base: str | None = None) -> Revi
             hostname=meta.hostname,
             comparison_base_sha=resolved_ref if base and resolved_ref != meta.base_sha else None,
         ),
+        ci_snapshot=meta.ci_snapshot,
         metadata={
             "base_ref": meta.base_ref,
             "base_sha": meta.base_sha,
