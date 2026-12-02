@@ -734,7 +734,7 @@ $("review-event").addEventListener("change", () => {
   if (comments) updateCommentCount();
 });
 
-async function previewPost(bodies, eventChoice = "COMMENT") {
+async function previewPost(bodies, eventChoice = $("review-event").value || "COMMENT") {
   if (preparingPreview || !comments.posting_available ||
       Object.values(bodies).some(body => !body.trim())) return;
   const seq = ++previewSeq;
@@ -803,9 +803,11 @@ $("confirm-event").addEventListener("change", async () => {
   const previous = approval;
   const context = previous || previewContext;
   if (!context || previous?.event === nextEvent) return;
+  const seq = ++previewSeq;
   approval = undefined;
   $("send-review").disabled = true;
   $("confirm-event").disabled = true;
+  $("review-event").disabled = true;
   $("confirm-error").textContent = "";
   $("review-event").value = nextEvent;
   if (previous) {
@@ -814,6 +816,13 @@ $("confirm-event").addEventListener("change", async () => {
     } catch (error) {
       notify(error.message);
     }
+  }
+  if (seq !== previewSeq || !$("confirm-post").open || !previewContext) {
+    if (seq === previewSeq) {
+      $("confirm-event").disabled = false;
+      $("review-event").disabled = false;
+    }
+    return;
   }
   await previewPost(context.bodies, nextEvent);
 });
