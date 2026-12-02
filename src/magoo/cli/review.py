@@ -206,10 +206,19 @@ def _run(
 def _handle_delivery(result: Any, *, repo_root: Path, post_mode: str, post_mod: Any) -> int | None:
     if post_mode == "never" or not result.trustworthy:
         return None
-    if result.outcome is None or not [f for f in result.outcome.findings if f.status == "open"]:
+    if result.outcome is None:
+        return None
+    open_findings = [f for f in result.outcome.findings if f.status == "open"]
+    if not open_findings:
         return None
     if post_mode == "draft":
-        console.hint(f"Walk or post drafted comments later: magoo post {result.run_id} --walk")
+        if any(f.priority in post_mod.DEFAULT_DRAFT_PRIORITIES for f in open_findings):
+            console.hint(f"Walk or post drafted comments later: magoo post {result.run_id} --walk")
+        elif any(f.priority == "P2" for f in open_findings):
+            console.hint(
+                "No P0/P1 drafts created; include P2 findings with: "
+                f"magoo post {result.run_id} --include-p2 --walk"
+            )
         return None
     from magoo import store
     from magoo.engine.pipeline import run_dig

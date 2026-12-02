@@ -257,6 +257,10 @@ def cmd_post(
         list[str] | None,
         typer.Option("--finding", "-f", help="Finding ID to include (repeatable)."),
     ] = None,
+    include_p2: Annotated[
+        bool,
+        typer.Option("--include-p2", help="Include P2 findings in the default batch."),
+    ] = False,
     walk: Annotated[
         bool, typer.Option("--walk", help="Interactively keep/edit/skip/elaborate/dig.")
     ] = False,
@@ -287,6 +291,7 @@ def cmd_post(
                 folder,
                 repo_root=root,
                 finding_ids=finding,
+                include_p2=include_p2,
                 walk_interactive=walk,
                 markdown_only=markdown,
                 confirm_digest=confirm,
@@ -306,7 +311,10 @@ def cmd_post(
             return
 
         if markdown:
-            console.raw(str(res.get("markdown", "")))
+            if res.get("markdown"):
+                console.raw(str(res["markdown"]))
+            elif res.get("message"):
+                console.info(str(res["message"]))
             return
 
         if res.get("posted"):

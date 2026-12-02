@@ -546,6 +546,17 @@ function keptBodies() {
 }
 
 function updateCommentCount() {
+  const p2Rows = draftRows.filter(row => row.priority === "P2");
+  const p2Toggle = $("include-p2");
+  $("comment-batch-options").hidden = !p2Rows.length;
+  if (p2Rows.length) {
+    const checkedP2 = p2Rows.filter(row => row.keep.checked).length;
+    p2Toggle.checked = checkedP2 === p2Rows.length;
+    p2Toggle.indeterminate = checkedP2 > 0 && checkedP2 < p2Rows.length;
+  } else {
+    p2Toggle.checked = false;
+    p2Toggle.indeterminate = false;
+  }
   const bodies = Object.values(keptBodies());
   const count = bodies.length;
   const blank = bodies.some(body => !body.trim());
@@ -629,7 +640,7 @@ async function openComments(id) {
     const keep = document.createElement("input");
     keep.type = "checkbox";
     const edited = edits?.drafts.get(item.id);
-    keep.checked = edited?.keep ?? index < comments.cap;
+    keep.checked = edited?.keep ?? Boolean(item.preselected);
     keep.addEventListener("change", updateCommentCount);
     const label = document.createElement("label");
     label.className = "keep";
@@ -684,12 +695,20 @@ async function openComments(id) {
     disclosure.append(summary, editor, rendered);
     article.append(disclosure, header);
     container.append(article);
-    draftRows.push({id: item.id, keep, editor, disclosure, post});
+    draftRows.push({id: item.id, priority: item.priority, keep, editor, disclosure, post});
   }
   updateCommentCount();
   page("comments");
   return draftRows;
 }
+
+$("include-p2").addEventListener("change", () => {
+  const checked = $("include-p2").checked;
+  for (const row of draftRows) {
+    if (row.priority === "P2") row.keep.checked = checked;
+  }
+  updateCommentCount();
+});
 
 command($("comment-report"), () => readReport(commentRun, true));
 command($("copy-batch"), () => copy(Object.values(keptBodies()).join("\n\n---\n\n")));
