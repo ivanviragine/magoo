@@ -407,25 +407,32 @@ def test_fetch_ci_snapshot_distinguishes_passing_failing_stale_and_missing(
             ],
         },
     ]
-    commit_status = {
-        "sha": sha,
-        "statuses": [
-            {
-                "context": "buildkite/e2e",
-                "state": "success",
-                "target_url": "javascript:alert(1)",
-                "description": "E2E passed",
-                "updated_at": "2026-12-02T10:01:00Z",
-            },
-            {
-                "context": "deploy/preview",
-                "state": "pending",
-                "target_url": "https://ci.example.test/1",
-                "description": "Deploying",
-                "updated_at": "2026-12-02T10:01:05Z",
-            },
-        ],
-    }
+    commit_status = [
+        {
+            "sha": sha,
+            "statuses": [
+                {
+                    "context": "buildkite/e2e",
+                    "state": "success",
+                    "target_url": "javascript:alert(1)",
+                    "description": "E2E passed",
+                    "updated_at": "2026-12-02T10:01:00Z",
+                },
+            ],
+        },
+        {
+            "sha": sha,
+            "statuses": [
+                {
+                    "context": "deploy/preview",
+                    "state": "pending",
+                    "target_url": "https://ci.example.test/1",
+                    "description": "Deploying",
+                    "updated_at": "2026-12-02T10:01:05Z",
+                },
+            ],
+        },
+    ]
 
     responses = iter(
         [
@@ -445,11 +452,59 @@ def test_fetch_ci_snapshot_distinguishes_passing_failing_stale_and_missing(
     assert snap.status == "failing"
     assert snap.counts() == {"passing": 2, "failing": 1, "stale": 3, "missing": 0}
     assert f"repos/acme/demo/commits/{sha}/check-runs?per_page=100" in seen_cmds[0]
-    assert f"repos/acme/demo/commits/{sha}/status" in seen_cmds[1]
+    assert f"repos/acme/demo/commits/{sha}/status?per_page=100" in seen_cmds[1]
+    assert "--paginate" in seen_cmds[1] and "--slurp" in seen_cmds[1]
     e2e = snap.find_check("buildkite/e2e")
     assert e2e is not None and e2e.status == "passing" and e2e.url == ""
     old_run = snap.find_check("CI/old-run")
     assert old_run is not None and old_run.status == "stale"
+
+    # Distinct check suites sharing the same display name do not overwrite each other.
+    from magoo.method.schemas import CIEvidenceRef
+
+    ambiguous = ci_mod.parse_ci_responses(
+        reviewed_commit_sha=sha,
+        check_runs_pages={
+            "check_runs": [
+                {
+                    "id": 10,
+                    "name": "test",
+                    "head_sha": sha,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "completed_at": "2026-12-02T10:00:00Z",
+                    "check_suite": {"id": 1001},
+                    "app": {"slug": "github-actions"},
+                },
+                {
+                    "id": 11,
+                    "name": "test",
+                    "head_sha": sha,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "completed_at": "2026-12-02T10:05:00Z",
+                    "check_suite": {"id": 1002},
+                    "app": {"slug": "github-actions"},
+                },
+            ]
+        },
+        status_payload=None,
+    )
+    assert ambiguous.status == "failing"
+    assert len(ambiguous.find_checks("test")) == 2
+    ok, errs = ci_mod.verify_ci_evidence(
+        [
+            CIEvidenceRef(
+                check_name="test",
+                status="passing",
+                commit_sha=sha,
+                addresses_trigger_path=True,
+                relevance="Second workflow passed.",
+            )
+        ],
+        ambiguous,
+    )
+    assert not ok and "failing or stale" in errs[0]
 
     # When gh api fails completely, snapshot stays read-only with status="missing".
     monkeypatch.setattr(

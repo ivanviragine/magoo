@@ -168,7 +168,7 @@ def parse_ci_responses(
     fetched_at: str = "",
 ) -> CISnapshot:
     """Parse GitHub check-runs and commit-status JSON payloads into a commit-pinned snapshot."""
-    records_by_key: dict[tuple[str, str], CICheckRecord] = {}
+    records_by_key: dict[tuple[str, ...], CICheckRecord] = {}
 
     pages: list[dict[str, object]] = []
     if isinstance(check_runs_pages, dict):
@@ -176,6 +176,7 @@ def parse_ci_responses(
     elif isinstance(check_runs_pages, list):
         pages = [p for p in check_runs_pages if isinstance(p, dict)]
 
+    run_seq = 0
     for page in pages:
         runs = page.get("check_runs")
         if not isinstance(runs, list):
@@ -186,6 +187,7 @@ def parse_ci_responses(
             name = str(item.get("name") or "").strip()
             if not name:
                 continue
+            run_seq += 1
             head_sha = str(item.get("head_sha") or "").strip()
             raw_status = str(item.get("status") or "").strip().lower()
             conclusion = str(item.get("conclusion") or "").strip().lower()
@@ -218,51 +220,75 @@ def parse_ci_responses(
                 summary=_truncate(" — ".join(summary_parts)),
                 completed_at=completed_at,
             )
-            key = ("check_run", name.casefold())
+            suite_obj = item.get("check_suite")
+            suite_id = str(suite_obj.get("id") or "") if isinstance(suite_obj, dict) else ""
+            app_obj = item.get("app")
+            app_key = (
+                str(app_obj.get("slug") or app_obj.get("id") or "")
+                if isinstance(app_obj, dict)
+                else ""
+            )
+            run_id = str(item.get("id") or "")
+            key = (
+                "check_run",
+                suite_id or run_id or f"seq-{run_seq}",
+                app_key,
+                name.casefold(),
+            )
             prev = records_by_key.get(key)
             if prev is None or record.completed_at >= prev.completed_at:
                 records_by_key[key] = record
 
+    status_pages: list[dict[str, object]] = []
     if isinstance(status_payload, dict):
-        root_sha = str(status_payload.get("sha") or "").strip()
-        statuses = status_payload.get("statuses")
-        if isinstance(statuses, list):
-            for item in statuses:
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("context") or "").strip()
-                if not name:
-                    continue
-                item_sha = str(item.get("sha") or root_sha).strip()
-                state = str(item.get("state") or "").strip().lower()
-                updated_at = str(item.get("updated_at") or "").strip()
+        status_pages = [status_payload]
+    elif isinstance(status_payload, list):
+        status_pages = [p for p in status_payload if isinstance(p, dict)]
 
-                if not item_sha or item_sha != reviewed_commit_sha:
-                    st: CIStatus = "stale"
-                elif state == "success":
-                    st = "passing"
-                elif state in {"failure", "error"}:
-                    st = "failing"
-                else:
-                    st = "stale"
+    for status_page in status_pages:
+        root_sha = str(status_page.get("sha") or "").strip()
+        statuses = status_page.get("statuses")
+        if not isinstance(statuses, list):
+            continue
+        for item in statuses:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("context") or "").strip()
+            if not name:
+                continue
+            item_sha = str(item.get("sha") or root_sha).strip()
+            state = str(item.get("state") or "").strip().lower()
+            updated_at = str(item.get("updated_at") or "").strip()
 
-                record = CICheckRecord(
-                    name=name,
-                    source="commit_status",
-                    commit_sha=item_sha,
-                    status=st,
-                    raw_status=state,
-                    conclusion=state,
-                    url=_safe_https_url(item.get("target_url")),
-                    summary=_truncate(str(item.get("description") or "")),
-                    completed_at=updated_at,
-                )
-                key = ("commit_status", name.casefold())
-                prev = records_by_key.get(key)
-                if prev is None or record.completed_at >= prev.completed_at:
-                    records_by_key[key] = record
+            if not item_sha or item_sha != reviewed_commit_sha:
+                st: CIStatus = "stale"
+            elif state == "success":
+                st = "passing"
+            elif state in {"failure", "error"}:
+                st = "failing"
+            else:
+                st = "stale"
 
-    checks = sorted(records_by_key.values(), key=lambda c: (c.name.casefold(), c.source))
+            record = CICheckRecord(
+                name=name,
+                source="commit_status",
+                commit_sha=item_sha,
+                status=st,
+                raw_status=state,
+                conclusion=state,
+                url=_safe_https_url(item.get("target_url")),
+                summary=_truncate(str(item.get("description") or "")),
+                completed_at=updated_at,
+            )
+            status_key: tuple[str, ...] = ("commit_status", name.casefold())
+            prev = records_by_key.get(status_key)
+            if prev is None or record.completed_at >= prev.completed_at:
+                records_by_key[status_key] = record
+
+    checks = sorted(
+        records_by_key.values(),
+        key=lambda c: (c.name.casefold(), c.source, c.status, c.completed_at),
+    )
     return CISnapshot(
         reviewed_commit_sha=reviewed_commit_sha,
         status=compute_snapshot_status(checks),
@@ -302,7 +328,9 @@ def fetch_ci_snapshot(
     check_runs = _call(
         f"repos/{base_nwo}/commits/{commit_sha}/check-runs?per_page=100", paginate=True
     )
-    commit_status = _call(f"repos/{base_nwo}/commits/{commit_sha}/status", paginate=False)
+    commit_status = _call(
+        f"repos/{base_nwo}/commits/{commit_sha}/status?per_page=100", paginate=True
+    )
     if check_runs is None and commit_status is None:
         return CISnapshot(
             reviewed_commit_sha=commit_sha,
@@ -352,9 +380,10 @@ def verify_ci_evidence(
                 continue
             errors.append(f"CI check `{ref.check_name}` was not found in the pinned CI snapshot")
             continue
-        if ref.status == "passing" and any(m.status == "failing" for m in matches):
+        if ref.status == "passing" and any(m.status in {"failing", "stale"} for m in matches):
             errors.append(
-                f"CI check `{ref.check_name}` has a failing result in the pinned CI snapshot"
+                f"CI check `{ref.check_name}` has a failing or stale result in the pinned CI "
+                "snapshot"
             )
             continue
         claimed = ref.commit_sha.strip().lower()
