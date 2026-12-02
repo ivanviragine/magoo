@@ -456,6 +456,7 @@ def execute_post(
         raise PostServiceError(str(exc)) from None
 
     had_items = bool(items)
+    allows_deduped_verdict = allows_empty_items or (review_event == "REQUEST_CHANGES" and had_items)
     if had_items:
         valid_drafts, dup_inline = walk_mod.deduplicate_drafts(
             [item for item in items if isinstance(item, walk_mod.DraftComment)],
@@ -480,7 +481,7 @@ def execute_post(
                 else item.body in note_bodies
             )
         ]
-        if not items and not allows_empty_items:
+        if not items and not allows_deduped_verdict:
             return {
                 "run": run.id,
                 "posted": False,
@@ -524,7 +525,12 @@ def execute_post(
             "event": review_event,
             "message": "Posting cancelled.",
         }
-    if not walk_res.kept and not walk_res.unanchored and not allows_empty_items:
+    deduped_all = had_items and not items
+    if (
+        not walk_res.kept
+        and not walk_res.unanchored
+        and not (allows_empty_items or (review_event == "REQUEST_CHANGES" and deduped_all))
+    ):
         return {
             "run": run.id,
             "posted": False,
@@ -548,7 +554,8 @@ def execute_post(
     walk_res.unanchored, _ = walk_mod.deduplicate_body_notes(
         walk_res.unanchored, latest.review_bodies
     )
-    if had_kept and not walk_res.kept and not walk_res.unanchored and not allows_empty_items:
+    deduped_verdict = deduped_all or (had_kept and not walk_res.kept and not walk_res.unanchored)
+    if had_kept and not walk_res.kept and not walk_res.unanchored and not allows_deduped_verdict:
         return {
             "run": run.id,
             "posted": False,
@@ -564,10 +571,19 @@ def execute_post(
     def _assemble(
         active_event: walk_mod.ReviewEvent,
     ) -> tuple[dict[str, object], str, list[str], str]:
+        effective_body = review_body
+        if (
+            active_event == "REQUEST_CHANGES"
+            and not effective_body.strip()
+            and not walk_res.kept
+            and not walk_res.unanchored
+            and deduped_verdict
+        ):
+            effective_body = "Requesting changes based on the existing review comments."
         built = walk_mod.build_review_payload(
             walk_res.kept,
             walk_res.unanchored,
-            review_body,
+            effective_body,
             commit_id=identity.reviewed_head_sha,
             event=active_event,
         )

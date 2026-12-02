@@ -948,6 +948,42 @@ def test_post_explicit_approve_and_request_changes_confirmation_and_safety(
     assert posted[-1]["event"] == "APPROVE"
     assert len(posted[-1]["comments"]) == 1  # type: ignore[arg-type]
 
+    # Request changes still submits its verdict even when its inline comment already exists on PR.
+    existing_comment = posted[-1]["comments"][0]  # type: ignore[index]
+    monkeypatch.setattr(
+        walk_mod,
+        "fetch_delivery_snapshot",
+        lambda *_: walk_mod.DeliverySnapshot(
+            head_state["head"], head_state["base"], [existing_comment]
+        ),
+    )
+    dedup_rc_preview = json.loads(
+        runner.invoke(app, [*base_args, "--event", "request-changes", "--json"]).stdout
+    )
+    assert dedup_rc_preview["status"] == "needs_confirmation"
+    assert dedup_rc_preview["event"] == "REQUEST_CHANGES"
+    assert dedup_rc_preview["items"] == 0
+    dedup_rc_post = runner.invoke(
+        app,
+        [
+            *base_args,
+            "--event",
+            "request-changes",
+            "--confirm",
+            dedup_rc_preview["digest"],
+            "--json",
+        ],
+    )
+    assert dedup_rc_post.exit_code == 0 and json.loads(dedup_rc_post.stdout)["posted"] is True
+    assert posted[-1]["event"] == "REQUEST_CHANGES"
+    assert posted[-1]["comments"] == []
+    assert "existing review comments" in str(posted[-1]["body"])
+    monkeypatch.setattr(
+        walk_mod,
+        "fetch_delivery_snapshot",
+        lambda *_: walk_mod.DeliverySnapshot(head_state["head"], head_state["base"], []),
+    )
+
     # Clean run (zero findings): explicit Approve with zero inline comments succeeds.
     outcome = store.read_json(folder.findings_json)
     outcome["findings"] = outcome["raw_findings"] = []
