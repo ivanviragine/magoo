@@ -1144,17 +1144,9 @@ def _location_outside_diff(location: str, diff_index: DiffIndex) -> bool:
     anchor = parse_anchor(location)
     if anchor is not None:
         path, start_line, end_line = anchor
-        if not diff_index.contains(path, start_line):
-            return True
         if end_line is None:
-            return False
-        if not diff_index.contains(path, end_line):
-            return True
-        if end_line - start_line <= 200:
-            return any(
-                not diff_index.contains(path, line) for line in range(start_line, end_line + 1)
-            )
-        return False
+            return not diff_index.contains(path, start_line)
+        return not diff_index.contains_range(path, start_line, end_line)
     cleaned = location.strip().strip("`")
     if cleaned and " " not in cleaned and ("/" in cleaned or "." in cleaned):
         return not diff_index.has_file(cleaned)

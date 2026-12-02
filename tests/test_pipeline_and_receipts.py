@@ -1249,6 +1249,26 @@ def test_verify_code_evidence_checks_worktree_related_and_safety(tmp_path: Path)
     )
     assert not ok_symlink
 
+    from magoo.report.diff import DiffIndex
+
+    split_diff = (
+        "diff --git a/a.py b/a.py\n"
+        "--- a/a.py\n"
+        "+++ b/a.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-old1\n"
+        "+new1\n"
+        "@@ -300,1 +300,1 @@\n"
+        "-old300\n"
+        "+new300\n"
+    )
+    idx = DiffIndex.parse(split_diff)
+    assert idx.contains("a.py", 1)
+    assert idx.contains("a.py", 300)
+    assert not idx.contains_range("a.py", 1, 300)
+    assert pipeline._location_outside_diff("a.py:1-300", idx)
+    assert not pipeline._location_outside_diff("a.py:1", idx)
+
 
 def test_phase9_verifies_outside_diff_evidence_for_blocking_findings(
     repo_with_branch: Path, magoo_home: Path, tmp_path: Path

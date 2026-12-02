@@ -147,6 +147,17 @@ class DiffIndex:
         """Whether ``path:line`` appears on either side of a reviewed diff hunk."""
         return (_normalize_rel_path(path), line) in self._positions
 
+    def contains_range(self, path: str, start_line: int, end_line: int) -> bool:
+        """Whether every line in ``start_line..end_line`` appears in the reviewed diff."""
+        if start_line < 1 or end_line < start_line:
+            return False
+        if end_line - start_line + 1 > len(self._positions):
+            return False
+        normalized = _normalize_rel_path(path)
+        return all(
+            (normalized, line) in self._positions for line in range(start_line, end_line + 1)
+        )
+
     def has_file(self, path: str) -> bool:
         """Whether ``path`` has any hunk in the reviewed diff."""
         normalized = _normalize_rel_path(path)
