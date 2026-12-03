@@ -19,15 +19,18 @@ privacy boundaries.
 
 Use this path for recurring tool, model, and effort choices on the built-in
 recipes. Plain `magoo setup` opens the editor in a terminal and
-`magoo setup --review-defaults` opens just the editor.
+`magoo setup --review-defaults` opens just the editor. Use **Use one tool for a
+recipe** to pick one tool, model, and effort for its seats, or edit them individually.
 
 1. Run `magoo setup --preview`. Read `configured_recipes`, `tools`, `defaults`, and
    `errors`. Prefer the proposed choices unless the user has a different provider,
    speed, or depth preference. Use detected model IDs and reuse a working tool
-   across seats when only one is available. A null `model` or `effort` leaves that
-   choice to the tool or model. A catalog suggestion may still require account access.
+   across seats when only one is available. Use the CLI's resolved model IDs.
+   A null `effort` uses the selected model's native effort. A catalog suggestion
+   may still require account access.
 2. Write the preview's `defaults` object to a temporary JSON file. Keep the recipe
-   and seat names, and edit the requested `tool`, `model`, or `effort` values. Run
+   and seat names, and edit the requested `tool`, `model`, or `effort` values. To
+   apply one choice to a whole recipe, set those values for each seat. Run
    `magoo setup --preview --defaults-file <file>` to check the edited assignments
    and recompute their provider routes. Fix reported `errors` and copy the returned
    `defaults` object back to the file so it includes the verified providers.

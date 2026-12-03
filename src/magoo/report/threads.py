@@ -681,10 +681,11 @@ def _approved_overlap_seat(plan: Plan) -> PlanSeat | None:
     for seat in plan.seats:
         if seat not in candidates:
             candidates.append(seat)
-    allowed = {p.strip().lower() for p in plan.providers} if plan.providers else None
     for seat in candidates:
-        if allowed is None:
+        limit = plan.providers_for(seat.id)
+        if limit is None:
             return seat
+        allowed = {p.strip().lower() for p in limit}
         seat_companies = {c.strip().lower() for c in seat.companies if c.strip()}
         if seat_companies and seat_companies.issubset(allowed):
             return seat
@@ -779,8 +780,9 @@ def detect_thread_overlaps(
                     f"provider route changed from {', '.join(seat.companies)} to "
                     f"{', '.join(actual.companies)}"
                 )
-            if plan.providers is not None:
-                allowed = {p.strip().lower() for p in plan.providers}
+            limit = plan.providers_for(seat.id)
+            if limit is not None:
+                allowed = {p.strip().lower() for p in limit}
                 if not {c.strip().lower() for c in actual.companies}.issubset(allowed):
                     raise routes.RouteError(
                         f"provider route {', '.join(actual.companies)} is outside allowlist"

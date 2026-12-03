@@ -93,6 +93,7 @@ class Plan(_Model):
     seats: list[PlanSeat]
     companies: list[str]
     providers: list[str] | None = None
+    provider_overrides: dict[str, list[str] | None] = Field(default_factory=dict)
     require_baseline_isolation: bool = False
     turn_timeout: float
     max_sessions: int
@@ -115,6 +116,9 @@ class Plan(_Model):
             if item.id == seat_id:
                 return item
         raise KeyError(f"Unknown seat {seat_id}")
+
+    def providers_for(self, seat_id: str) -> list[str] | None:
+        return self.provider_overrides.get(seat_id, self.providers)
 
     def final_challenge_seat(self) -> PlanSeat:
         for item in self.seats:
@@ -554,16 +558,19 @@ def build_plan(
         )
 
     companies = sorted({company for ps in seats for company in ps.companies})
-    if recipe.providers is not None:
-        allowed = set(recipe.providers)
-        for ps in seats:
-            outside = [company for company in ps.companies if company not in allowed]
-            if outside:
-                names = ", ".join(routes.display(c) for c in outside)
-                refusals.append(
-                    f"{ps.id}: would send code to {names}, which recipe `providers` "
-                    f"({', '.join(recipe.providers)}) does not allow."
-                )
+    provider_overrides = config.audit.provider_overrides
+    for ps in seats:
+        allowed = provider_overrides.get(ps.id, recipe.providers)
+        if allowed is None:
+            continue
+        outside = [company for company in ps.companies if company not in allowed]
+        if outside:
+            names = ", ".join(routes.display(c) for c in outside)
+            source = "configured" if ps.id in provider_overrides else "recipe"
+            refusals.append(
+                f"{ps.id}: would send code to {names}, which {source} `providers` "
+                f"({', '.join(allowed)}) does not allow."
+            )
 
     pr_dict = (
         {
@@ -612,6 +619,10 @@ def build_plan(
         seats=seats,
         companies=companies,
         providers=list(recipe.providers) if recipe.providers is not None else None,
+        provider_overrides={
+            seat: list(limit) if limit is not None else None
+            for seat, limit in provider_overrides.items()
+        },
         require_baseline_isolation=config.require_baseline_isolation,
         turn_timeout=recipe.turn_timeout,
         max_sessions=len(seats) * ATTEMPTS_PER_TURN,
@@ -715,6 +726,8 @@ def render_plan(plan: Plan) -> str:
         details = [routes.display(company) for company in seat.companies]
         if seat.model_source:
             details.append(f"model source: {seat.model_source}")
+        if seat.id in plan.provider_overrides:
+            details.append("per-run backend choice; configured provider limits apply")
         details.extend(f"{name}: {state}" for name, state in seat.restrictions.items())
         if (
             seat.stage == "baseline"

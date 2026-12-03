@@ -1249,6 +1249,10 @@ def test_post_detects_semantic_and_historical_thread_overlaps_and_confirms_threa
     from magoo.report.threads import ReviewThread, ThreadReply
 
     folder = _seed_pr_run(repo_with_branch, tmp_path, priority="P1")
+    saved_plan = store.read_json(folder.plan)
+    saved_plan["providers"] = ["cursor"]
+    saved_plan["provider_overrides"] = {seat["id"]: ["anthropic"] for seat in saved_plan["seats"]}
+    store.write_json(folder.plan, saved_plan)
     open_thread = ReviewThread(
         thread_id="PRRT_open",
         url="https://github.com/acme/demo/pull/42#discussion_r10",
@@ -1359,6 +1363,24 @@ def test_post_detects_semantic_and_historical_thread_overlaps_and_confirms_threa
     assert overlaps[1]["state"] == "resolved, outdated"
     assert "Historical thread" in overlaps[1]["context_note"]
     assert "Likely overlap with existing PR review threads" in preview["markdown"]
+
+    assert overlaps[0]["source"] == "semantic"
+
+    blocked_plan = {
+        **saved_plan,
+        "provider_overrides": {seat["id"]: [] for seat in saved_plan["seats"]},
+    }
+    store.write_json(folder.plan, blocked_plan)
+    blocked = post_mod.execute_post(
+        folder,
+        repo_root=repo_with_branch,
+        preview_only=True,
+        overlap_ask=fake_overlap_ask,
+    )
+    assert len(seen_prompts) == 1
+    assert any("No approved provider route" in warning for warning in blocked["warnings"])
+    assert blocked["overlaps"]["F1"][0]["source"] == "heuristic"
+    store.write_json(folder.plan, saved_plan)
 
     # CLI --reply binds outbound thread reply into preview, digest, confirmation, and audit log.
     runner = CliRunner()

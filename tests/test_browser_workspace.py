@@ -12,6 +12,7 @@ from threading import Event, Thread
 from typing import Any
 
 import pytest
+from crossby import api
 from crossby.api import AskRequest, AskResult
 from tests.test_pipeline_and_receipts import (
     _baseline_payload,
@@ -27,6 +28,7 @@ from magoo import store
 from magoo.engine import pipeline
 from magoo.findings.evidence import load_outcome
 from magoo.method.lenses import LENSES
+from magoo.recipes import loader, starter_defaults
 from magoo.report import walk
 from magoo.targets import branch
 from magoo.targets.base import PullRequestIdentity
@@ -144,6 +146,31 @@ def _wait_for_worker(server: ReviewServer, tab: int = 1) -> None:
     assert worker is not None
     worker.join(timeout=10)
     assert not worker.is_alive()
+
+
+def test_browser_preview_can_change_a_saved_backend(server: ReviewServer, magoo_home: Path) -> None:
+    quick = loader.parse_recipe(loader.starters()["quick"], name="quick")
+    choice = starter_defaults.BackendChoice(tool=api.AIToolID.CURSOR, model="composer-2.5")
+    defaults = starter_defaults.StarterDefaults(
+        seats=dict.fromkeys(starter_defaults.seats_for(quick), choice),
+        providers=("cursor",),
+    )
+    store.write_json(starter_defaults.path(magoo_home), {"quick": defaults.model_dump(mode="json")})
+
+    status, _ = _request(
+        server,
+        "/api/preview",
+        {"tab": 1, "target": "123", "recipe": "quick", "tool": "claude"},
+    )
+    assert status == 202
+    _wait_for_worker(server)
+    job = server.workspace.tabs[1].snapshot()
+    assert job["status"] == "ready", job
+    assert "Companies on route: Anthropic" in job["plan"]
+    assert "per-run backend choice; configured provider limits apply" in job["plan"]
+    saved = starter_defaults.read(magoo_home)["quick"]
+    assert saved["providers"] == ["cursor"]
+    assert saved["seats"]["baseline"]["tool"] == "cursor"
 
 
 def test_browser_recipe_review_and_exact_post_workflow(

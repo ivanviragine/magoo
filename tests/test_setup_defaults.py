@@ -101,6 +101,87 @@ def test_setup_saves_all_built_in_recipes_from_detected_models(
     assert cursor_only
 
 
+def test_setup_assigns_one_backend_to_a_recipe_with_multiple_tools(
+    repo_with_branch: Path,
+    magoo_home: Path,
+    cursor_only: list[api.AskRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installed = catalog.installed_tools()
+    installed.append(
+        {
+            "id": "codex",
+            "name": "Codex",
+            "takes_model": True,
+            "efforts": ["medium", "high", "xhigh"],
+            "models": [{"id": "gpt-6.2-sol"}],
+        }
+    )
+    monkeypatch.setattr(catalog, "installed_tools", lambda: installed)
+    cursor_preflight = api.preflight
+
+    def preflight(request: api.AskRequest) -> api.PreflightReport:
+        if request.backend.tool is api.AIToolID.CURSOR:
+            return cursor_preflight(request)
+        assert request.backend.tool is api.AIToolID.CODEX
+        assert request.backend.model in {"gpt-6.2-sol", "gpt-6.2-astra"}
+        return api.PreflightReport(
+            provenance=api.CliProvenance(tool=request.backend.tool), restrictions=(), unmet=()
+        )
+
+    monkeypatch.setattr(api, "preflight", preflight)
+    edited = False
+
+    def select(title: str, options: list[str], default: int = 0) -> int:
+        nonlocal edited
+        if title == "Configure built-in review recipes":
+            action = "Save review defaults" if edited else "Use one tool for a recipe"
+            return options.index(action)
+        if title == "Recipe to edit":
+            return options.index("deep")
+        if title == "AI tool for deep / all seats":
+            return options.index("Codex")
+        if title == "Model for deep / all seats":
+            return options.index("gpt-6.2-sol")
+        if title == "Effort for deep / all seats":
+            edited = True
+            return options.index("xhigh")
+        return default
+
+    monkeypatch.setattr(prompts, "select", select)
+    result = CliRunner().invoke(app, ["setup", "--review-defaults"])
+    assert result.exit_code == 0, result.output
+    saved = starter_defaults.read(magoo_home)
+    assert {choice["tool"] for choice in saved["quick"]["seats"].values()} == {"cursor"}
+    assert saved["deep"]["providers"] == ["openai"]
+    all_deep_seats = saved["deep"]["seats"].values()
+    assert {(choice["tool"], choice["model"], choice["effort"]) for choice in all_deep_seats} == {
+        ("codex", "gpt-6.2-sol", "xhigh")
+    }
+
+    config = loader.resolve_run_config(repo_root=repo_with_branch, recipe_ref="deep")
+    assert [r.resolved_lenses() for r in config.recipe.reviewers] == [
+        r.resolved_lenses() for r in loader.load_recipe(repo_with_branch, "deep").recipe.reviewers
+    ]
+    assert cursor_only
+
+
+def test_setup_explains_when_no_tools_are_installed(
+    magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(catalog, "installed_tools", lambda: [])
+    runner = CliRunner()
+    result = runner.invoke(app, ["setup", "--review-defaults"])
+    assert result.exit_code == 0, result.output
+    assert "Install a supported AI CLI" in result.output
+    preview = runner.invoke(app, ["setup", "--preview"])
+    assert preview.exit_code == 0, preview.output
+    data = json.loads(preview.stdout)
+    assert data["tools"] == []
+    assert "install a supported AI CLI" in data["errors"]["deep/baseline"]
+    assert not starter_defaults.path(magoo_home).exists()
+
+
 def test_reconfigure_edits_one_seat_and_preserves_existing_project_policy(
     repo: Path,
     magoo_home: Path,
@@ -148,6 +229,94 @@ def test_reconfigure_edits_one_seat_and_preserves_existing_project_policy(
     explicit.write_text("challenger: {tool: claude, effort: high}\n", encoding="utf-8")
     custom = loader.resolve_run_config(repo_root=repo, recipe_ref=str(explicit))
     assert custom.recipe.challenger.tool == "claude"
+
+
+def test_per_seat_override_keeps_other_saved_routes_and_configured_limits(
+    repo_with_branch: Path,
+    magoo_home: Path,
+    tmp_path: Path,
+) -> None:
+    from magoo import store
+
+    recipe = loader.parse_recipe(loader.starters()["quick"], name="quick")
+    choice = starter_defaults.BackendChoice(tool=api.AIToolID.CURSOR, model="composer-2.5")
+    defaults = starter_defaults.StarterDefaults(
+        seats=dict.fromkeys(starter_defaults.seats_for(recipe), choice),
+        providers=("cursor",),
+    )
+    store.write_json(starter_defaults.path(magoo_home), {"quick": defaults.model_dump(mode="json")})
+    (magoo_home / "config.yml").write_text("providers: [cursor, openai]\n", encoding="utf-8")
+    overrides = {"baseline_tool": "codex"}
+    target = branch.resolve(repo_with_branch, "feature")
+
+    def preflight(request: api.AskRequest) -> api.PreflightReport:
+        return api.PreflightReport(
+            provenance=api.CliProvenance(tool=request.backend.tool), restrictions=(), unmet=()
+        )
+
+    def preview() -> plan.Plan:
+        config = loader.resolve_run_config(
+            repo_root=repo_with_branch,
+            recipe_ref="quick",
+            trusted_source=target.trusted_source,
+            overrides=overrides,
+        )
+        built, _ = plan.build_plan(
+            repo_root=repo_with_branch,
+            config=config,
+            target=target,
+            preflight=preflight,
+            env={},
+            home=tmp_path,
+        )
+        return built
+
+    available = preview()
+    assert available.providers == ["cursor"]
+    assert available.provider_overrides == {"baseline": ["cursor", "openai"]}
+    assert available.seat("baseline").companies == ["openai"]
+    assert available.seat("reviewer").companies == ["cursor"]
+    assert not available.refusals
+
+    config_file = repo_with_branch / ".magoo.yml"
+    config_file.write_text("providers: [cursor, anthropic]\n", encoding="utf-8")
+    git("add", ".magoo.yml", cwd=repo_with_branch)
+    git("commit", "-qm", "Limit providers", cwd=repo_with_branch)
+    target = branch.resolve(repo_with_branch, "feature")
+    restricted = preview()
+    assert restricted.provider_overrides == {"baseline": ["cursor"]}
+    assert restricted.refusals == [
+        "baseline: would send code to OpenAI, which configured `providers` (cursor) does not allow."
+    ]
+
+
+def test_preflight_explains_when_a_saved_tool_disappears(
+    repo_with_branch: Path, magoo_home: Path
+) -> None:
+    from magoo import store
+
+    recipe = loader.parse_recipe(loader.starters()["quick"], name="quick")
+    choice = starter_defaults.BackendChoice(tool=api.AIToolID.CURSOR, model="composer-2.5")
+    defaults = starter_defaults.StarterDefaults(
+        seats=dict.fromkeys(starter_defaults.seats_for(recipe), choice),
+        providers=("cursor",),
+    )
+    store.write_json(starter_defaults.path(magoo_home), {"quick": defaults.model_dump(mode="json")})
+    config = loader.resolve_run_config(repo_root=repo_with_branch, recipe_ref="quick")
+
+    def preflight(request: api.AskRequest) -> api.PreflightReport:
+        assert request.backend.tool is api.AIToolID.CURSOR
+        assert request.backend.model == "composer-2.5"
+        raise api.AskUnsupportedError("Cursor CLI is not installed.")
+
+    built, _ = plan.build_plan(
+        repo_root=repo_with_branch,
+        config=config,
+        target=branch.resolve(repo_with_branch, "feature"),
+        preflight=preflight,
+    )
+    assert len(built.refusals) == len(built.seats)
+    assert all("Cursor CLI is not installed" in refusal for refusal in built.refusals)
 
 
 def test_legacy_setup_default_resolves_to_a_concrete_model(

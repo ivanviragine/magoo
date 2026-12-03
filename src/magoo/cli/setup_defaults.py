@@ -190,8 +190,9 @@ class _Setup:
                     return candidate
         return None
 
-    def edit(self, name: str, seat: str, current: BackendChoice | None) -> BackendChoice | None:
-        baseline = seat == "baseline"
+    def edit(
+        self, name: str, seat: str, current: BackendChoice | None, *, baseline: bool
+    ) -> BackendChoice | None:
         tools = list(self.tools)
         selected = current.tool.value if current else ""
         label = f"{name} / {seat}"
@@ -236,7 +237,7 @@ class _Setup:
         route, error = self.check(choice, baseline)
         if route is None:
             console.warn(error)
-            return current
+            return None
         return choice
 
     def assess(self, recipes: Selections) -> tuple[dict[str, RecipeProposal], dict[str, str]]:
@@ -247,7 +248,9 @@ class _Setup:
             resolved = choices.copy()
             for seat, choice in choices.items():
                 if choice is None:
-                    errors[f"{name}/{seat}"] = "Choose a compatible AI tool."
+                    errors[f"{name}/{seat}"] = (
+                        "Choose a compatible tool and model, or install a supported AI CLI."
+                    )
                     continue
                 if choice.model is None:
                     model = model_defaults.default_model(name, choice.tool.value)
@@ -363,7 +366,12 @@ def configure(
             if not interactive:
                 console.hint("Use magoo setup in a terminal or magoo setup --preview for JSON.")
                 return None
-            actions = ["Edit a recipe seat", "Use detected recommendations", "Skip saving"]
+            actions = [
+                "Edit a recipe seat",
+                "Use one tool for a recipe",
+                "Use detected recommendations",
+                "Skip saving",
+            ]
             if not errors:
                 actions.insert(0, "Save review defaults")
             action = actions[prompts.select("Configure built-in review recipes", actions)]
@@ -376,9 +384,17 @@ def configure(
                 continue
             names = list(selected)
             name = names[prompts.select("Recipe to edit", names)]
-            seats = list(selected[name])
-            seat = seats[prompts.select("Seat to edit", seats)]
-            selected[name][seat] = setup.edit(name, seat, selected[name][seat])
+            seats = selected[name]
+            if action == "Use one tool for a recipe":
+                choice = setup.edit(name, "all seats", seats.get("baseline"), baseline=True)
+                if choice is not None:
+                    selected[name] = dict.fromkeys(seats, choice)
+                continue
+            seat_ids = list(seats)
+            seat = seat_ids[prompts.select("Seat to edit", seat_ids)]
+            choice = setup.edit(name, seat, seats[seat], baseline=seat == "baseline")
+            if choice is not None:
+                seats[seat] = choice
 
 
 def _print_json(

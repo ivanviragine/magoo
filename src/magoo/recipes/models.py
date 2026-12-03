@@ -220,6 +220,7 @@ class ResolutionAudit(BaseModel):
     recipe_source: str = "built-in starter"
     settings: dict[str, str] = Field(default_factory=dict)
     model_sources: dict[str, str] = Field(default_factory=dict)
+    provider_overrides: dict[str, tuple[str, ...] | None] = Field(default_factory=dict)
     context_sources: list[str] = Field(default_factory=list)
 
 

@@ -12,7 +12,9 @@ Setup proposes assignments from your installed AI CLIs. It uses model lists
 from Cursor and OpenCode when available and offers concrete Magoo defaults and
 catalog suggestions. It preflights the local CLI and reasoning
 effort, then shows which providers each recipe would use. In a terminal,
-save the proposal or edit any seat. In a non-interactive shell, setup displays
+save the proposal, edit any seat, or use one tool, model, and compatible
+effort on all seats in a recipe. The recipe keeps its review stages and lenses.
+In a non-interactive shell, setup displays
 the proposal. Use `magoo setup --review-defaults` to configure just the recipes
 or `magoo setup --skills-only` to install just the skills.
 
@@ -25,9 +27,12 @@ verified `defaults` object from that preview with
 Choices live in `~/.magoo/starter-defaults.json` or the directory set by
 `MAGOO_HOME`. The saved choices apply to bundled recipes and keep their lens
 assignments and reporting policies. Personal and project recipe files use
-their own settings. The configured provider allowlist honors any narrower
-personal or project policy. Use `magoo check` to verify the resolved providers
-and read-only requirements for a specific review.
+their own settings. Saved setup records the providers approved for those
+assignments. An explicit per-run change to a seat's tool or model may change
+its route, subject to the configured personal and project provider limits.
+Unchanged seats still use the saved provider list. The CLI and browser plan
+preview show which providers the run would use. Use `magoo check` to verify
+the routes and read-only requirements for a specific target.
 
 New plans resolve a concrete model for each seat. An explicit per-run model
 takes precedence over a compatible saved or recipe model, then an applicable
