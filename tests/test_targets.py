@@ -233,6 +233,25 @@ def test_local_discloses_skipped_vendored_directories(repo: Path) -> None:
     assert "module.exports" not in target.diff
 
 
+def test_local_discloses_untracked_nested_git_repository(repo: Path) -> None:
+    nested = repo / "nested"
+    nested.mkdir()
+    git("init", "-q", cwd=nested)
+    (nested / "private.txt").write_text("untracked nested content\n", encoding="utf-8")
+
+    target = local_target.resolve(repo)
+
+    assert not target.is_empty()
+    assert target.untracked == []
+    assert target.files == ["nested"]
+    assert [(item.relative_path, item.reason) for item in target.omissions] == [
+        (Path("nested"), "not a regular file")
+    ]
+    assert "nested: not a regular file" in target.diff
+    assert "untracked nested content" not in target.diff
+    assert local_target.resolve(repo, staged_only=True).is_empty()
+
+
 @pytest.mark.parametrize("kind", ["local", "staged", "stash"])
 def test_transport_patch_materializes_original_bytes(repo: Path, tmp_path: Path, kind: str) -> None:
     git("config", "diff.noprefix", "true", cwd=repo)
