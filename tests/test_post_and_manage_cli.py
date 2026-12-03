@@ -204,6 +204,34 @@ def test_resume_completed_review_keeps_saved_blocking_exit_code(
     assert folder.events.read_bytes() == events
 
 
+def test_reports_show_findings_held_back_by_policy(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    folder = _seed_pr_run(repo_with_branch, tmp_path, priority="P2")
+    classification = store.read_json(folder.classification_json)
+    report = store.read_json(folder.report_json)
+    assert classification["schema_version"] == 3
+    assert classification["status"] == report["status"] == "clean"
+    assert classification["findings"] == report["findings"] == []
+    held_back = report["held_back"]
+    assert len(held_back) == 1
+    assert classification["raw_findings"] == [held_back[0]["finding"]]
+    assert held_back[0]["finding"]["priority"] == "P2"
+    reason = "priority P2 is below P1"
+    assert reason in held_back[0]["reason"]
+    assert not any(report["counts"].values())
+    assert folder.read_state()["exit_code"] == 0
+
+    html = folder.report_html.read_text(encoding="utf-8")
+    markdown = folder.report_md.read_text(encoding="utf-8")
+    assert "<h1>No open findings met the reporting policy</h1>" in html
+    assert "href='#held-back'>1 finding held back by reporting policy" in html
+    assert "id='held-back'" in html
+    assert "Nothing to change to merge." not in markdown
+    assert "**Held back by reporting policy:** 1" in markdown
+    assert reason in html and reason in markdown
+
+
 def test_recipe_list_exposes_a_new_project_recipe_by_path(repo: Path, magoo_home: Path) -> None:
     runner = CliRunner()
     created = runner.invoke(app, ["recipe", "new", "triage", "--from", "ci", "-C", str(repo)])

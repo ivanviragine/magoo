@@ -48,24 +48,33 @@ def render_markdown(data: dict[str, Any]) -> str:
     target = data["target"]
     counts = data["counts"]
     blocking = counts.get("P0", 0) + counts.get("P1", 0)
-    bottom = (
-        "Nothing to change to merge."
-        if blocking == 0 and sum(counts.values()) == 0
-        else f"{blocking} item(s) to fix before merge."
-        if blocking
-        else f"{sum(counts.values())} non-blocking finding(s)."
-    )
+    open_count = sum(counts.values())
+    held_back = data.get("held_back", [])
+    if blocking:
+        bottom = f"{blocking} item(s) to fix before merge."
+    elif open_count:
+        bottom = f"{open_count} non-blocking finding(s)."
+    elif held_back:
+        bottom = "No open findings met the reporting policy."
+    else:
+        bottom = "Nothing to change to merge."
     count_str = " · ".join(f"{p}: {counts.get(p, 0)}" for p in ("P0", "P1", "P2", "P3"))
     lines = [
         f"# Magoo Run #{data['run']} — {target['kind']}: {target['label']}",
         "",
         f"- **Recipe:** `{data['recipe']}` ({data['recipe_source']})",
         f"- **Bottom line:** {bottom} ({count_str})",
-        f"- **Receipts:** {'PASSED' if data['receipts']['overall_passed'] else 'FAILED'} "
-        f"(firewall: {data['receipts']['firewall_status']})",
-        f"- **HTML report:** `{data['html']}`",
-        "",
     ]
+    if held_back:
+        lines.append(f"- **Held back by reporting policy:** {len(held_back)}")
+    lines.extend(
+        [
+            f"- **Receipts:** {'PASSED' if data['receipts']['overall_passed'] else 'FAILED'} "
+            f"(firewall: {data['receipts']['firewall_status']})",
+            f"- **HTML report:** `{data['html']}`",
+            "",
+        ]
+    )
     lines.extend(token_usage_lines(data.get("usage") or {}))
     lines.append("")
     for finding in data["findings"]:
@@ -79,6 +88,14 @@ def render_markdown(data: dict[str, Any]) -> str:
         lines.append(f"- Evidence: {finding['evidence']}")
         lines.append(f"- Impact: {finding['impact']}")
         lines.append(f"- Action: {finding['action']}")
+        lines.append("")
+    if held_back:
+        lines.append("## Held back by reporting policy")
+        for item in held_back:
+            finding = item["finding"]
+            lines.append(
+                f"- {finding['id']} [{finding['priority']}] {finding['title']} — {item['reason']}"
+            )
         lines.append("")
     if data["release_checks"]:
         lines.append("## Release checks")

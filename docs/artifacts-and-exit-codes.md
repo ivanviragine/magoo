@@ -22,7 +22,7 @@ follow-up baselines via `--prior <N|last>`.
 | `reconciliation.md` | Baseline vs. method witness-by-witness reconciliation |
 | `classification.md` | Human-readable defects, release checks, and dropped items |
 | `final-challenge.md` | Phase 9 evidence and verdicts for the proposed final report |
-| `classification.json` | Versioned canonical machine result (`schema_version: 2`) |
+| `classification.json` | Versioned classification (`schema_version: 3`). The `status` and `findings` reflect reporting policy. `raw_findings` holds the pre-policy list that version 2 stored under `findings`. |
 | `comments-draft.md` | Ready-to-post PR comment drafts (generated for PR targets) |
 | `report.md` | Full self-contained Markdown report |
 | `report.html` | Self-contained dark/light interactive HTML report (no server required) |
