@@ -9,7 +9,7 @@ from magoo.engine import routes
 from magoo.engine.plan import Plan
 from magoo.engine.receipts import RunReceipts
 from magoo.findings.models import RunOutcome
-from magoo.report.browser import render_html
+from magoo.report.browser import render_html, token_usage_lines
 
 
 def build_report_data(
@@ -66,6 +66,8 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"- **HTML report:** `{data['html']}`",
         "",
     ]
+    lines.extend(token_usage_lines(data.get("usage") or {}))
+    lines.append("")
     for finding in data["findings"]:
         lines.append(
             f"## {finding['id']} [{finding['priority']}] ({finding['status']}) — {finding['title']}"
