@@ -40,6 +40,10 @@ class StoreError(RuntimeError):
     """A run or its files cannot be found or read."""
 
 
+class RunLockBusyError(StoreError):
+    """Another process holds the run operation lock."""
+
+
 P = ParamSpec("P")
 T = TypeVar("T")
 
@@ -226,10 +230,33 @@ def run_lock(run: RunFolder, operation: str) -> Iterator[None]:
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
                 raise
-            raise StoreError(
+            raise RunLockBusyError(
                 f"Run #{run.id} already has an active {operation} operation."
             ) from None
         yield
+
+
+def listed_run_state(run: RunFolder) -> dict[str, Any]:
+    """Show an abandoned running state as interrupted without rewriting it."""
+    state = run.read_state()
+    if state.get("status") != "running":
+        return state
+    try:
+        with run_lock(run, "review"):
+            state = run.read_state()
+            if state.get("status") == "running":
+                return {
+                    **state,
+                    "status": "interrupted",
+                    "resume_command": f"magoo resume {run.id}",
+                }
+    except RunLockBusyError:
+        # The worker may have recorded a terminal state since the initial read.
+        return run.read_state()
+    except OSError:
+        # An inaccessible lock cannot establish that the worker exited.
+        return state
+    return state
 
 
 def lock_review(
