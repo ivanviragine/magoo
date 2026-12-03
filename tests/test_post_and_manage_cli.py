@@ -432,7 +432,8 @@ def test_report_opens_failed_gate_diagnostics_without_replacing_findings(
     diagnostic = folder.path / "report-incomplete.html"
     assert opened == [diagnostic.as_uri()]
     report = diagnostic.read_text(encoding="utf-8")
-    assert "Review incomplete" in report
+    assert "<h1>Review failed</h1>" in report
+    assert "Last recorded stage · Final challenge" in report
     assert "Final challenge failed &lt;during retry&gt;" in report
     assert "id='draft-comments'" not in report
     assert "<h1>No open findings reported</h1>" not in report

@@ -38,6 +38,13 @@ for (const details of document.querySelectorAll("details[data-turn]")) {
   });
 }
 
+if (window.parent !== window && document.body.hasAttribute("data-posting-available")) {
+  window.parent.postMessage({
+    type: "magoo-report-post-available",
+    run: Number(document.body.dataset.run),
+  }, "*");
+}
+
 for (const button of document.querySelectorAll("[data-post-finding]")) {
   if (window.parent !== window) {
     button.hidden = false;

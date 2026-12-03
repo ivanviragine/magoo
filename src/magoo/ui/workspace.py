@@ -331,27 +331,24 @@ class Workspace:
     def report(self, run_id: int, *, embedded: bool = False) -> str:
         run = self._run(run_id)
         plan = Plan.model_validate(store.read_json(run.plan))
-        receipts = None
-        with contextlib.suppress(store.StoreError, ValueError):
-            receipts = RunReceipts.model_validate(store.read_json(run.receipts))
-        state = run.read_state()
+        state = store.listed_run_state(run)
+        verification_error = ""
         try:
             outcome = load_completed_outcome(run)
         except FindingError as exc:
-            return render_html(
-                run,
-                plan,
-                receipts,
-                None,
-                incomplete_reason=str(state.get("reason") or exc),
-                embedded=embedded,
-            )
+            outcome = None
+            verification_error = str(exc)
+        receipts = None
+        with contextlib.suppress(store.StoreError, ValueError):
+            receipts = RunReceipts.model_validate(store.read_json(run.receipts))
         return render_html(
             run,
             plan,
             receipts,
             outcome,
-            usage=pipeline.session_usage_summary(run),
+            usage=pipeline.session_usage_summary(run) if outcome is not None else None,
+            run_state=state,
+            incomplete_reason=verification_error,
             embedded=embedded,
         )
 

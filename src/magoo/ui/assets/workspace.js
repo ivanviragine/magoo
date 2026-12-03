@@ -393,13 +393,13 @@ $("start").onclick = () => {
 
 $("stop").onclick = () => tabAction("stop");
 
-async function readReport(id, allowPost) {
+async function readReport(id) {
   const request = ++navigation;
   const {url} = await api("open-report", {run: id, embedded: true});
   if (request !== navigation) return;
   reportRun = id;
   $("report-run").textContent = "Run " + id;
-  $("report-post").hidden = !allowPost;
+  $("report-post").hidden = true;
   $("report-frame").src = url;
   page("report");
 }
@@ -420,8 +420,12 @@ command($("report-post"), () => openComments(reportRun));
 window.addEventListener("message", async event => {
   const message = event.data;
   if (event.source !== $("report-frame").contentWindow || event.origin !== "null" ||
-      $("report").hidden || $("report-post").hidden ||
-      message?.type !== "magoo-preview-finding" || message.run !== reportRun ||
+      $("report").hidden || !message || message.run !== reportRun) return;
+  if (message.type === "magoo-report-post-available") {
+    $("report-post").hidden = false;
+    return;
+  }
+  if ($("report-post").hidden || message.type !== "magoo-preview-finding" ||
       typeof message.id !== "string") return;
   try {
     const rows = await openComments(reportRun);
@@ -440,7 +444,7 @@ function runActions(run) {
   const completed = run.status === "done";
   const allowPost = completed && run.target.startsWith("pr:");
   const buttons = [makeButton(completed ? "Read report" : "Inspect run",
-    () => readReport(run.id, allowPost), completed && !allowPost)];
+    () => readReport(run.id), completed && !allowPost)];
   if (allowPost) buttons.push(makeButton("Post to GitHub", () => openComments(run.id), true));
   return buttons;
 }
@@ -1033,7 +1037,7 @@ $("include-p2").addEventListener("change", () => {
   updateCommentCount();
 });
 
-command($("comment-report"), () => readReport(commentRun, true));
+command($("comment-report"), () => readReport(commentRun));
 command($("copy-batch"), () => copy(Object.values(keptBodies()).join("\n\n---\n\n")));
 
 $("comment-form").addEventListener("submit", event => {
