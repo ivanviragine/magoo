@@ -97,7 +97,7 @@ def resolve(repo_root: Path, *, staged_only: bool = False) -> ReviewTarget:
 def _collect_untracked(
     repo_root: Path,
 ) -> tuple[list[UntrackedSnapshot], list[TargetOmission]]:
-    """Capture untracked files, disclosing inputs rejected by the size policy."""
+    """Capture untracked regular files and disclose skipped entries listed by Git."""
     out = git.run_git("ls-files", "--others", "--exclude-standard", "-z", cwd=repo_root).stdout
     collected: list[UntrackedSnapshot] = []
     omissions: list[TargetOmission] = []
@@ -127,6 +127,7 @@ def _collect_untracked(
             omissions.append(TargetOmission(relative_path=Path(rel), reason=reason))
             continue
         if not stat.S_ISREG(info.st_mode):
+            omissions.append(TargetOmission(relative_path, "not a regular file"))
             continue
         if info.st_size > _MAX_UNTRACKED_BYTES:
             limit_mib = _MAX_UNTRACKED_BYTES // 1024 // 1024
@@ -178,7 +179,7 @@ def _describe(
     if omissions:
         parts.append("\n# MAGOO REVIEW INPUT OMITTED\n")
         parts.append(
-            "# The following untracked files were not copied into the sandbox. "
+            "# The following untracked inputs were not copied into the sandbox. "
             "This review cannot assess their contents:\n"
         )
         parts.extend(f"# - {item.relative_path}: {item.reason}\n" for item in omissions)
