@@ -9,8 +9,8 @@ for the exact plan for a target.
 
 Run `magoo setup` to install the skills and configure the built-in recipes.
 Setup proposes assignments from your installed AI CLIs. It uses model lists
-from Cursor and OpenCode when available and offers catalog suggestions or the
-tool's default model otherwise. It preflights the local CLI and reasoning
+from Cursor and OpenCode when available and offers concrete Magoo defaults and
+catalog suggestions. It preflights the local CLI and reasoning
 effort, then shows which providers each recipe would use. In a terminal,
 save the proposal or edit any seat. In a non-interactive shell, setup displays
 the proposal. Use `magoo setup --review-defaults` to configure just the recipes
@@ -28,6 +28,15 @@ assignments and reporting policies. Personal and project recipe files use
 their own settings. The configured provider allowlist honors any narrower
 personal or project policy. Use `magoo check` to verify the resolved providers
 and read-only requirements for a specific review.
+
+New plans resolve a concrete model for each seat. An explicit per-run model
+takes precedence over a compatible saved or recipe model, then an applicable
+user model. A seat still missing a model uses Magoo's default for its tool and
+review profile. An older setup choice with an empty model uses that same
+default. OpenCode requires an explicit provider/model choice. Plan previews
+and `magoo explain` show each model's source.
+The event journal records the model the tool observed when available.
+Resume uses the model settings saved in the original plan.
 
 | Recipe | Review strategy | Reporting policy |
 | --- | --- | --- |

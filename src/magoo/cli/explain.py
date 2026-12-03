@@ -237,26 +237,31 @@ def explain(
         console.kv("extra repos", ", ".join(r.display() for r in config.extra_repos))
     console.empty()
     console.rule("Stage seats")
+
+    def model_description(seat_id: str, model: str | None) -> str:
+        source = config.audit.model_sources.get(seat_id)
+        return f"{model} [{source}]" if source else str(model)
+
     if config.recipe.baseline is not None:
         b = config.recipe.baseline
-        console.detail(f"baseline    : {b.tool} / {b.model or 'default'} ({b.effort or 'default'})")
+        model = model_description("baseline", b.model)
+        console.detail(f"baseline    : {b.tool} / {model} ({b.effort or 'default'})")
     for rev in config.recipe.reviewers:
+        model = model_description(rev.id, rev.model)
         console.detail(
-            f"{rev.id:<12}: {rev.tool} / {rev.model or 'default'} ({rev.effort or 'default'}) "
+            f"{rev.id:<12}: {rev.tool} / {model} ({rev.effort or 'default'}) "
             f"· lenses={','.join(rev.resolved_lenses())}"
         )
     ch = config.recipe.challenger
+    model = model_description("challenger", ch.model)
     console.detail(
-        f"challenger  : {ch.tool} / {ch.model or 'default'} ({ch.effort or 'default'}) "
-        f"· rigor={ch.rigor}"
+        f"challenger  : {ch.tool} / {model} ({ch.effort or 'default'}) · rigor={ch.rigor}"
     )
     syn = config.recipe.effective_synthesizer()
-    console.detail(
-        f"synthesizer : {syn.tool} / {syn.model or 'default'} ({syn.effort or 'default'})"
-    )
+    model = model_description("synthesizer", syn.model)
+    console.detail(f"synthesizer : {syn.tool} / {model} ({syn.effort or 'default'})")
     final = config.recipe.effective_final_challenge()
-    console.detail(
-        f"final-challenge: {final.tool} / {final.model or 'default'} ({final.effort or 'default'})"
-    )
+    model = model_description("final-challenge", final.model)
+    console.detail(f"final-challenge: {final.tool} / {model} ({final.effort or 'default'})")
     console.empty()
     console.hint("Inspect a rendered stage prompt with: magoo explain --stage reviewer")

@@ -58,9 +58,13 @@ def _pick_seat(
 
     models = list(chosen.get("models") or [])
     if models:
-        m_items = ["Tool default model", *[str(m["id"]) for m in models], "Custom model ID..."]
+        m_items = [
+            "Magoo profile default model",
+            *[str(m["id"]) for m in models],
+            "Custom model ID...",
+        ]
         m_hints = [
-            "omit model key",
+            "omit the model key and resolve it when planning",
             *[" · ".join(p for p in (m.get("family"), m.get("tier")) if p) for m in models],
             "type any model string",
         ]

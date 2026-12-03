@@ -153,6 +153,49 @@ def test_cursor_catalog_lists_only_exact_model_efforts() -> None:
     assert "max" in cursor["efforts"]
 
 
+def test_quick_plan_and_explain_show_pinned_models(
+    repo_with_branch: Path,
+    magoo_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def check_backend(request: api.AskRequest, **kwargs: object) -> PreflightReport:
+        assert request.backend.model in {"gpt-6.2-sol", "claude-sonnet-5.5"}
+        return fake_preflight(request, **kwargs)
+
+    def build_with_fake_preflight(**kwargs: object) -> tuple[plan_mod.Plan, plan_mod.PlanInputs]:
+        return real_build_plan(preflight=check_backend, env={}, home=tmp_path, **kwargs)
+
+    real_build_plan = plan_mod.build_plan
+    monkeypatch.setattr(plan_mod, "build_plan", build_with_fake_preflight)
+    root = ["-C", str(repo_with_branch), "-r", "quick", "--tool", "codex"]
+    runner = CliRunner()
+    check = runner.invoke(app, ["check", "branch", "feature", *root, "--json"])
+    assert check.exit_code == 0, check.output
+    seats = json.loads(check.stdout)["seats"]
+    assert len(seats) == 5
+    assert {seat["model"] for seat in seats} == {"gpt-6.2-sol"}
+    assert {seat["model_source"] for seat in seats} == {"Magoo profile default"}
+
+    explain = runner.invoke(app, ["explain", *root, "--baseline-model", "gpt-6.2-astra"])
+    assert explain.exit_code == 0, explain.output
+    assert "gpt-6.2-astra [per-run override]" in explain.output
+    assert "gpt-6.2-sol [Magoo profile default]" in explain.output
+
+    incompatible = runner.invoke(
+        app, ["check", "branch", "feature", *root, "--model", "claude-sonnet-5.5", "--json"]
+    )
+    assert incompatible.exit_code == 2, incompatible.output
+    assert any(
+        "Codex serves OpenAI models" in refusal
+        for refusal in json.loads(incompatible.stdout)["refusals"]
+    )
+
+    missing = runner.invoke(app, ["explain", *root[:-1], "opencode"])
+    assert missing.exit_code != 0
+    assert "Choose an explicit model for this seat or another tool" in missing.output
+
+
 def test_build_plan_computes_deterministic_id_and_enforces_providers(
     repo_with_branch: Path, tmp_path: Path
 ) -> None:

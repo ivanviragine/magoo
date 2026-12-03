@@ -150,6 +150,31 @@ def test_reconfigure_edits_one_seat_and_preserves_existing_project_policy(
     assert custom.recipe.challenger.tool == "claude"
 
 
+def test_legacy_setup_default_resolves_to_a_concrete_model(
+    repo: Path, magoo_home: Path, cursor_only: list[api.AskRequest]
+) -> None:
+    runner = CliRunner()
+    preview = runner.invoke(app, ["setup", "--preview"])
+    assert preview.exit_code == 0, preview.output
+    saved = json.loads(preview.stdout)["defaults"]
+    saved["quick"]["seats"]["baseline"]["model"] = None
+    magoo_home.mkdir(exist_ok=True)
+    starter_defaults.path(magoo_home).write_text(json.dumps(saved), encoding="utf-8")
+
+    config = loader.resolve_run_config(repo_root=repo, recipe_ref="quick")
+    assert config.recipe.baseline is not None
+    assert config.recipe.baseline.model == "composer-2.5"
+    assert config.audit.model_sources["baseline"] == "Magoo profile default"
+    assert config.audit.model_sources["reviewer"] == "saved setup"
+
+    preview = runner.invoke(app, ["setup", "--preview"])
+    assert preview.exit_code == 0, preview.output
+    proposed = json.loads(preview.stdout)
+    assert proposed["errors"] == {}
+    assert proposed["defaults"]["quick"]["seats"]["baseline"]["model"] == "composer-2.5"
+    assert starter_defaults.read(magoo_home)["quick"]["seats"]["baseline"]["model"] is None
+
+
 def test_agent_can_preview_edit_and_save_defaults_without_an_interactive_terminal(
     repo: Path,
     magoo_home: Path,

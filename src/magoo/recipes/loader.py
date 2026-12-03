@@ -18,7 +18,7 @@ from magoo.engine.catalog import model_supports_effort
 from magoo.git import repo as git
 from magoo.git.trusted import TrustedTree, TrustedTreeError, normalize_tree_path
 from magoo.method.lenses import normalize_lens
-from magoo.recipes import starter_defaults
+from magoo.recipes import model_defaults, starter_defaults
 from magoo.recipes.models import (
     DEFAULT_RECIPE,
     ChallengerSeat,
@@ -53,7 +53,7 @@ _CLI_HINTS = {
 
 _BLANK_RECIPE = """\
 # Custom Magoo review recipe.
-# Omit tool/model to inherit your default tool (--tool or ~/.magoo/config.yml).
+# Omit tool/model to inherit your tool and its Magoo review model default.
 name: {name}
 description: Custom review recipe
 baseline:
@@ -444,6 +444,7 @@ def resolve_run_config(
 
     recipe = loaded.recipe
     recipe_source = loaded.source
+    recipe_model_source = "recipe"
     if loaded.source == BUILTIN_SOURCE:
         try:
             saved_defaults = starter_defaults.read(user_home or magoo_home())
@@ -462,6 +463,7 @@ def resolve_run_config(
                 # A saved null effort deliberately uses the selected model's default.
                 user_cfg = {**user_cfg, "effort": None}
                 recipe_source += " with personal defaults"
+                recipe_model_source = "saved setup"
         except (RuntimeError, ValueError) as exc:
             raise ConfigError(f"Cannot load review defaults for `{loaded.name}`: {exc}") from exc
 
@@ -514,8 +516,10 @@ def resolve_run_config(
 
     # Apply CLI seat/lens overrides cleanly.
     try:
-        recipe = _apply_seat_overrides(
+        recipe, model_sources = _apply_seat_overrides(
             recipe,
+            profile=loaded.name if loaded.source == BUILTIN_SOURCE else DEFAULT_RECIPE,
+            recipe_model_source=recipe_model_source,
             explicit=explicit,
             user_cfg=user_cfg,
             default_tool_fn=default_tool_fn,
@@ -578,6 +582,7 @@ def resolve_run_config(
         selected_recipe=loaded.name,
         recipe_source=recipe_source,
         settings={"recipe": recipe_source},
+        model_sources=model_sources,
         context_sources=context_sources,
     )
     try:
@@ -660,10 +665,12 @@ def _parse_providers_override(raw: list[str]) -> tuple[str, ...] | None:
 def _apply_seat_overrides(
     recipe: Recipe,
     *,
+    profile: str,
+    recipe_model_source: str,
     explicit: dict[str, Any],
     user_cfg: dict[str, Any],
     default_tool_fn: Any = None,
-) -> Recipe:
+) -> tuple[Recipe, dict[str, str]]:
     """Resolve stage, reviewer, and resource overrides for this invocation."""
     global_tool: str | None = explicit.get("tool")
     global_model: str | None = explicit.get("model")
@@ -673,6 +680,29 @@ def _apply_seat_overrides(
     user_effort: str | None = user_cfg.get("effort")
 
     detected_tool: str | None = None
+    model_sources: dict[str, str] = {}
+
+    def _pin_backend(
+        seat_id: str,
+        tool: str,
+        model: str | None,
+        source: str,
+        effort: str | None,
+        *,
+        explicit_effort: bool,
+    ) -> dict[str, Any]:
+        if not model:
+            model = model_defaults.default_model(profile, tool)
+            if model is None:
+                raise ConfigError(
+                    f"{seat_id}: Magoo has no default review model for {tool!r} in "
+                    f"recipe {profile!r}. Choose an explicit model for this seat or another tool."
+                )
+            source = "Magoo profile default"
+            if not explicit_effort:
+                effort = model_defaults.default_model_effort(tool, model, effort)
+        model_sources[seat_id] = source
+        return {"tool": tool, "model": model, "effort": effort}
 
     def _resolve_default_tool() -> str:
         nonlocal detected_tool
@@ -686,8 +716,10 @@ def _apply_seat_overrides(
         return detected_tool
 
     def _update_seat(
+        seat_id: str,
         seat: Seat,
         *,
+        inherited_source: str | None = None,
         seat_tool: str | None = None,
         seat_model: str | None = None,
         seat_effort: str | None = None,
@@ -700,26 +732,27 @@ def _apply_seat_overrides(
         tool_changed = (seat_tool is not None and seat_tool != seat.tool) or (
             global_tool is not None and seat.tool is not None and global_tool != seat.tool
         )
-        model: str | None
-        if seat_model is not None:
-            model = seat_model or None
-        elif global_model is not None:
-            model = global_model or None
-        elif tool_changed:
-            model = None
-        elif seat.model is not None:
-            model = seat.model
-        elif seat.tool is None and (user_tool is None or tool == user_tool):
-            model = user_model
-        else:
-            model = None
-        effort = seat_effort or global_effort
+        model: str | None = None
+        source = inherited_source or recipe_model_source
+        if seat_model is not None or global_model is not None:
+            model = seat_model if seat_model is not None else global_model
+            source = "per-run override"
+        elif not tool_changed:
+            if seat.model is not None:
+                model = seat.model
+            elif seat.tool is None and (user_tool is None or tool == user_tool):
+                model = user_model
+                source = "user configuration"
+        assigned_effort = seat_effort or global_effort
+        effort = assigned_effort
         if not effort:
             if model_supports_effort(tool, model):
                 effort = seat.effort or user_effort
             elif seat.model == model and seat.tool in {None, tool}:
                 effort = seat.effort
-        return {"tool": tool, "model": model, "effort": effort}
+        return _pin_backend(
+            seat_id, tool, model, source, effort, explicit_effort=bool(assigned_effort)
+        )
 
     if explicit.get("no_baseline"):
         raise ConfigError("Every review requires a blind baseline. Remove --no-baseline.")
@@ -732,6 +765,7 @@ def _apply_seat_overrides(
     if raw_seat_specs:
         used_ids: set[str] = set()
         parsed_seats: list[ReviewerSeat] = []
+        seats_with_effort: set[str] = set()
         for idx, spec in enumerate(raw_seat_specs, start=1):
             parsed = parse_seat_spec(spec, index=idx)
             base_id = parsed.id
@@ -742,6 +776,8 @@ def _apply_seat_overrides(
                 suffix += 1
             used_ids.add(unique_id)
             updates: dict[str, Any] = {"id": unique_id}
+            if parsed.effort is not None or global_effort:
+                seats_with_effort.add(unique_id)
             if parsed.effort is None:
                 inherited = (
                     user_effort if model_supports_effort(parsed.tool, parsed.model) else None
@@ -761,20 +797,32 @@ def _apply_seat_overrides(
         if not new_reviewers:
             first_seat = parsed_seats[0]
             new_reviewers.append(first_seat.model_copy(update={"lenses": tuple(scoped_lenses)}))
+        new_reviewers = [
+            reviewer.model_copy(
+                update=_pin_backend(
+                    reviewer.id,
+                    reviewer.tool or _resolve_default_tool(),
+                    reviewer.model,
+                    "per-run override",
+                    reviewer.effort,
+                    explicit_effort=reviewer.id in seats_with_effort,
+                )
+            )
+            for reviewer in new_reviewers
+        ]
     else:
         for reviewer in recipe.reviewers:
-            updates = _update_seat(reviewer)
             if scoped_lenses:
                 assigned = reviewer.resolved_lenses()
                 overlap = tuple(lens for lens in assigned if lens in scoped_lenses)
                 if not overlap:
                     continue
-                updates["lenses"] = overlap
-            new_reviewers.append(reviewer.model_copy(update=updates))
+                reviewer = reviewer.model_copy(update={"lenses": overlap})
+            new_reviewers.append(reviewer.model_copy(update=_update_seat(reviewer.id, reviewer)))
         if not new_reviewers:
             # Scoped lenses didn't match a subset; attach them to the first reviewer.
             first = recipe.reviewers[0]
-            updates = _update_seat(first)
+            updates = _update_seat(first.id, first)
             updates["lenses"] = tuple(scoped_lenses)
             new_reviewers.append(first.model_copy(update=updates))
 
@@ -791,6 +839,7 @@ def _apply_seat_overrides(
 
     # Challenger seat.
     challenger_updates = _update_seat(
+        "challenger",
         recipe.challenger,
         seat_tool=explicit.get("challenge_tool"),
         seat_model=explicit.get("challenge_model"),
@@ -808,7 +857,9 @@ def _apply_seat_overrides(
     )
     new_baseline = base_baseline.model_copy(
         update=_update_seat(
+            "baseline",
             base_baseline,
+            inherited_source=model_sources["challenger"] if recipe.baseline is None else None,
             seat_tool=explicit.get("baseline_tool"),
             seat_model=explicit.get("baseline_model"),
             seat_effort=explicit.get("baseline_effort"),
@@ -834,7 +885,9 @@ def _apply_seat_overrides(
     )
     new_synth = base_synth.model_copy(
         update=_update_seat(
+            "synthesizer",
             base_synth,
+            inherited_source=model_sources["challenger"] if recipe.synthesizer is None else None,
             seat_tool=explicit.get("synthesizer_tool"),
             seat_model=explicit.get("synthesizer_model"),
             seat_effort=explicit.get("synthesizer_effort"),
@@ -846,16 +899,20 @@ def _apply_seat_overrides(
     final_spec = recipe.final_challenge or Seat()
     final_fields = final_spec.model_fields_set
     recipe_tool = (global_tool or final_spec.tool) if final_spec.tool else new_challenger.tool
-    final_tool = explicit.get("final_challenge_tool") or recipe_tool
+    final_tool = explicit.get("final_challenge_tool") or recipe_tool or _resolve_default_tool()
+    final_source = recipe_model_source
     if "final_challenge_model" in explicit:
         final_model = explicit["final_challenge_model"] or None
+        final_source = "per-run override"
     elif global_model is not None and (final_spec.tool or "model" in final_fields):
         final_model = global_model or None
+        final_source = "per-run override"
     elif "model" in final_fields:
         original_tool = final_spec.tool or recipe.challenger.tool or user_tool
         final_model = final_spec.model if original_tool in {None, final_tool} else None
     else:
         final_model = new_challenger.model if final_tool == new_challenger.tool else None
+        final_source = model_sources["challenger"]
     final_effort = (
         global_effort or final_spec.effort if "effort" in final_fields else new_challenger.effort
     )
@@ -868,12 +925,20 @@ def _apply_seat_overrides(
     base_final = recipe.model_copy(
         update={"challenger": new_challenger}
     ).effective_final_challenge()
+    final_override_effort = explicit.get("final_challenge_effort")
     new_final = base_final.model_copy(
-        update={
-            "tool": final_tool,
-            "model": final_model,
-            "effort": explicit.get("final_challenge_effort") or final_effort,
-        }
+        update=_pin_backend(
+            "final-challenge",
+            final_tool,
+            final_model,
+            final_source,
+            final_override_effort or final_effort,
+            explicit_effort=bool(
+                final_override_effort
+                or global_effort
+                or ("effort" not in final_fields and explicit.get("challenge_effort"))
+            ),
+        )
     )
 
     # Provider allowlist resolution.
@@ -881,7 +946,7 @@ def _apply_seat_overrides(
     if "providers" in explicit:
         providers = _parse_providers_override(list(explicit["providers"]))
 
-    return recipe.model_copy(
+    resolved = recipe.model_copy(
         update={
             "baseline": _with_seat_options(new_baseline, seat_options.get("baseline", {})),
             "reviewers": tuple(
@@ -896,6 +961,7 @@ def _apply_seat_overrides(
             "providers": providers,
         }
     )
+    return resolved, model_sources
 
 
 def _parse_seat_options(values: list[str], seat_ids: set[str]) -> dict[str, dict[str, Any]]:

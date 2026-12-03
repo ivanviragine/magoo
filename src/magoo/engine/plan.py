@@ -53,6 +53,7 @@ class PlanSeat(_Model):
     stage: str  # baseline, reviewer, challenger, synthesizer, or final-challenge
     tool: str
     model: str | None = None
+    model_source: str | None = None
     effort: str | None = None
     lenses: list[str] = Field(default_factory=list)
     family: str | None = None
@@ -323,6 +324,7 @@ def _preflight_seat(
     seat_id: str,
     stage: str,
     seat: Seat,
+    model_source: str | None,
     lenses: list[str],
     root: Path,
     timeout: float,
@@ -343,6 +345,7 @@ def _preflight_seat(
             stage=stage,
             tool=tool_str,
             model=seat.model,
+            model_source=model_source,
             effort=seat.effort,
             lenses=lenses,
         )
@@ -369,17 +372,17 @@ def _preflight_seat(
     version: str | None = None
     restrictions: dict[str, str] = {}
     try:
+        if not seat.model:
+            raise ValueError("Choose an explicit model for this review seat.")
         if tool_id is AIToolID.CURSOR and effort_enum is not None:
             available = catalog.cursor_efforts(seat.model)
             if effort_enum.value not in available:
                 guidance = "Omit the effort override to use native effort."
                 if available:
                     guidance += f" Available levels: {', '.join(available)}."
-                elif not seat.model:
-                    guidance += " Choose an explicit model to set effort."
                 raise ValueError(
                     f"Cursor cannot preserve effort={seat.effort!r} for "
-                    f"model {seat.model or 'default'!r}. {guidance}"
+                    f"model {seat.model!r}. {guidance}"
                 )
         with tempfile.TemporaryDirectory(prefix="magoo-preflight-") as scratch:
             probe = AskRequest(
@@ -432,6 +435,7 @@ def _preflight_seat(
         stage=stage,
         tool=tool_id.value,
         model=seat.model,
+        model_source=model_source,
         effort=seat.effort,
         lenses=lenses,
         family=family,
@@ -535,6 +539,7 @@ def build_plan(
                 seat_id=seat_id,
                 stage=stage,
                 seat=seat,
+                model_source=config.audit.model_sources.get(seat_id),
                 lenses=lenses,
                 root=repo_root,
                 timeout=recipe.turn_timeout,
@@ -708,6 +713,8 @@ def render_plan(plan: Plan) -> str:
         stage = "Phase 9" if seat.stage == "final-challenge" else seat.stage
         lines.append(f"  - {seat.id} [{stage}]: {seat.tool} / {model}{effort}{ver}{lens_info}")
         details = [routes.display(company) for company in seat.companies]
+        if seat.model_source:
+            details.append(f"model source: {seat.model_source}")
         details.extend(f"{name}: {state}" for name, state in seat.restrictions.items())
         if (
             seat.stage == "baseline"
