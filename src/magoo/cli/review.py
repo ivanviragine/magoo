@@ -304,6 +304,7 @@ def _as_json(result: Any) -> str:
             else {},
             "related_repositories": result.plan.related_repositories,
             "recipe": result.plan.recipe,
+            "seats": [seat.model_dump(mode="json") for seat in result.plan.seats],
             "plan_id": result.plan.plan_id,
             "prior": result.plan.prior,
             "receipts": result.receipts.model_dump(mode="json"),

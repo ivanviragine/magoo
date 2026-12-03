@@ -459,7 +459,11 @@ def _pick_tool_model_effort(
     model_id: str | None = None
     models = list(tool_info.get("models") or [])
     if models:
-        m_choices = ["Inherit model", *[str(m["id"]) for m in models], "Custom model ID..."]
+        m_choices = [
+            "Use recipe or Magoo default model",
+            *[str(m["id"]) for m in models],
+            "Custom model ID...",
+        ]
         m_idx = prompts.select(f"{title_prefix}: model for {tool_info['name']}", m_choices)
         if m_idx == len(m_choices) - 1:
             model_id = prompts.input_prompt("Model ID", allow_empty=True).strip() or None

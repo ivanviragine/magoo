@@ -26,7 +26,10 @@ def render_run_header(plan: Plan, target: ReviewTarget, config: ResolvedRunConfi
     console.kv("target", f"{target.kind} · base {target.base or '—'}")
     console.kv("files changed", str(len(target.files)))
     for key, value in config.summary_rows():
-        console.kv(key, value)
+        if key not in {"baseline", "reviewers", "challenger"}:
+            console.kv(key, value)
+    for seat in plan.seats:
+        console.kv(seat.id, f"{seat.tool} / {seat.model}")
     if plan.companies:
         console.kv("companies", ", ".join(routes.display(c) for c in plan.companies))
     if plan.prior is not None:

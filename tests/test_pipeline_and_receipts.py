@@ -115,6 +115,7 @@ def _ok_result(
         provenance=CliProvenance(
             tool=request.backend.tool,
             installed_version="1.0.0",
+            requested_model=request.backend.model,
             observed_model=request.backend.model or f"{request.backend.tool.value}-default",
         ),
         delivery="prompt",
@@ -331,6 +332,12 @@ def test_standard_pipeline_enforces_isolated_baseline_and_verifies_receipts(
     json_output = json.loads(_as_json(result))
     assert json_output["gate_passed"] is True
     assert json_output["classification_status"] == "findings"
+    assert {seat["model"] for seat in json_output["seats"]} == {"claude-sonnet-5.5"}
+    for event in store.read_events(run_folder.events):
+        if event.type is EventType.TURN_FINISHED:
+            provenance = event.data["provenance"]
+            assert provenance["requested_model"] == "claude-sonnet-5.5"
+            assert provenance["observed_model"] == "claude-sonnet-5.5"
     assert "Evidence/trigger" in json_output["findings"][0]["body"]
     assert result.receipts.reconciler.baseline_seal_intact is True
     assert result.receipts.baseline.sha256 != ""
@@ -1038,13 +1045,22 @@ def test_resuming_version_two_preserves_approved_empty_stage_shortcuts(
     plan, inputs = build_plan(
         repo_root=root, target=target, config=config, preflight=_preflight, env={}, home=tmp_path
     )
-    legacy_plan = plan.model_copy(update={"version": 2, "max_sessions": 8})
+    legacy_plan = plan.model_copy(
+        update={
+            "version": 2,
+            "max_sessions": 8,
+            "seats": [
+                seat.model_copy(update={"model": None, "model_source": None}) for seat in plan.seats
+            ],
+        }
+    )
     run = pipeline.prepare_run(
         repo_root=root, target=target, config=config, plan=legacy_plan, inputs=inputs
     )
     calls: list[str] = []
 
     def ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert request.backend.model is None, "Resume uses the approved legacy backend settings."
         prompt = request.prompt
         if "blind baseline code review" in prompt:
             calls.append("baseline")

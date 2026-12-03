@@ -86,11 +86,15 @@ def test_tool_override_keeps_provider_policy_and_drops_other_tools_user_model(
     )
     defaults = resolve_run_config(repo_root=repo, recipe_ref="standard")
     assert defaults.recipe.reviewers[0].model == "claude-opus-5.5"
+    assert defaults.audit.model_sources["reviewer"] == "user configuration"
 
     cfg = resolve_run_config(repo_root=repo, recipe_ref="standard", overrides={"tool": "codex"})
     seats = [cfg.recipe.baseline, *cfg.recipe.reviewers, cfg.recipe.challenger]
-    assert all(seat is not None and seat.tool == "codex" and seat.model is None for seat in seats)
-    assert cfg.recipe.effective_synthesizer().model is None
+    assert all(
+        seat is not None and seat.tool == "codex" and seat.model == "gpt-6.2-sol" for seat in seats
+    )
+    assert cfg.recipe.effective_synthesizer().model == "gpt-6.2-sol"
+    assert set(cfg.audit.model_sources.values()) == {"Magoo profile default"}
     assert cfg.recipe.providers == ("anthropic",)
 
 
@@ -258,7 +262,7 @@ def test_parse_seat_spec_and_cli_seat_synthesizer_and_provider_overrides(repo: P
     assert s1.effort == "high"
     assert s1.resolved_lenses() == ("security",)
 
-    # Empty model slot preserves effort without pinning model.
+    # An empty model slot is resolved after the seat is parsed.
     s2 = parse_seat_spec("correctness,concurrency:codex::xhigh", index=2)
     assert s2.id == "seat-2"
     assert s2.tool == "codex"
@@ -299,7 +303,9 @@ def test_parse_seat_spec_and_cli_seat_synthesizer_and_provider_overrides(repo: P
     assert [r.id for r in cfg.recipe.reviewers] == ["security", "seat-2"]
     assert cfg.recipe.reviewers[0].tool == "claude"
     assert cfg.recipe.reviewers[1].tool == "codex"
-    assert cfg.recipe.reviewers[1].model is None
+    assert cfg.recipe.reviewers[1].model == "gpt-6.2-sol"
+    assert cfg.audit.model_sources["security"] == "per-run override"
+    assert cfg.audit.model_sources["seat-2"] == "Magoo profile default"
     assert cfg.recipe.synthesizer is not None
     assert cfg.recipe.synthesizer.tool == "codex"
     assert cfg.recipe.synthesizer.model == "gpt-6.2-sol"
@@ -364,7 +370,7 @@ def test_final_challenger_inherits_draft_overrides_and_allows_resource_replaceme
         repo_root=repo, overrides={**overrides, "final_challenge_tool": "codex"}
     ).recipe.effective_final_challenge()
     assert different_backend.tool == "codex"
-    assert different_backend.model is None
+    assert different_backend.model == "gpt-6.2-sol"
 
 
 @pytest.mark.parametrize(
@@ -389,8 +395,8 @@ def test_invalid_seat_options_raise_config_error(repo: Path, option: str, messag
     ("overrides", "expected_tool", "expected_model"),
     [
         ({}, "codex", "gpt-6.2-sol"),
-        ({"tool": "claude"}, "claude", None),
-        ({"challenge_tool": "claude"}, "claude", None),
+        ({"tool": "claude"}, "claude", "claude-sonnet-5.5"),
+        ({"challenge_tool": "claude"}, "claude", "claude-sonnet-5.5"),
         ({"tool": "claude", "final_challenge_tool": "codex"}, "codex", "gpt-6.2-sol"),
         ({"tool": "claude", "model": "claude-opus-5.5"}, "claude", "claude-opus-5.5"),
         (

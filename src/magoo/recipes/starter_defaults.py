@@ -23,7 +23,7 @@ class BackendChoice(BaseModel):
 
     def label(self) -> str:
         effort = self.effort.value if self.effort else "default effort"
-        return f"{self.tool.value} / {self.model or 'tool default model'} / {effort}"
+        return f"{self.tool.value} / {self.model or 'Magoo profile default model'} / {effort}"
 
 
 class StarterDefaults(BaseModel):

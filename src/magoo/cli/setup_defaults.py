@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from magoo import store
 from magoo.engine import catalog, routes
 from magoo.engine.plan import review_restrictions
-from magoo.recipes import loader, starter_defaults
+from magoo.recipes import loader, model_defaults, starter_defaults
 from magoo.recipes.models import Recipe, Seat
 from magoo.recipes.starter_defaults import BackendChoice, StarterDefaults
 from magoo.ui.console import console
@@ -27,7 +27,6 @@ _MODEL_LISTS = {
     "cursor": (("agent", "--list-models"), re.compile(r"^([\w.-]+)\s+-\s+", re.M)),
     "opencode": (("opencode", "models", "--pure"), re.compile(r"^([\w.-]+/[\w./:-]+)$", re.M)),
 }
-_USE_TOOL_MODEL = {"claude", "codex", "antigravity-cli", "antigravity"}
 _EFFORT_LEVELS = tuple(EffortLevel)
 
 Selections: TypeAlias = dict[str, dict[str, BackendChoice | None]]
@@ -92,6 +91,8 @@ class _Setup:
     def _probe(self, choice: BackendChoice, baseline: bool) -> tuple[routes.Route | None, str]:
         if choice.tool.value not in self.tools:
             return None, f"{choice.tool.value} is not installed."
+        if not self.tools[choice.tool.value]["takes_model"] or not choice.model:
+            return None, f"Choose a tool and an explicit model for {choice.tool.value}."
         try:
             route = routes.route(choice.tool, choice.model, project=None)
             if self.allowed is not None and set(route.companies) - self.allowed:
@@ -135,6 +136,7 @@ class _Setup:
             fallback = None
             for tool in ordered:
                 candidate = self._recommend_tool(
+                    name,
                     original,
                     tool,
                     preferred_model if tool == preferred_tool else None,
@@ -159,23 +161,23 @@ class _Setup:
         return proposed
 
     def _recommend_tool(
-        self, original: Seat, tool: str, preferred_model: str | None, *, baseline: bool
+        self, name: str, original: Seat, tool: str, preferred_model: str | None, *, baseline: bool
     ) -> BackendChoice | None:
         info = self.tools[tool]
+        if not info["takes_model"]:
+            return None
         model_ids = info["model_ids"]
-        candidates: list[str | None] = []
+        candidates: list[str] = []
         user_model = self.user.get("model") if self.user.get("tool") == tool else None
         if isinstance(user_model, str) and (not info["discovered"] or user_model in model_ids):
             candidates.append(user_model)
-        if preferred_model in model_ids and (info["discovered"] or tool not in _USE_TOOL_MODEL):
+        if preferred_model and preferred_model in model_ids:
             candidates.append(preferred_model)
-        if tool in _USE_TOOL_MODEL or not info["takes_model"]:
-            candidates.append(None)
-        else:
-            if tool == "cursor" and "composer-2.5" in model_ids:
-                candidates.append("composer-2.5")
-            known = [model for model in model_ids if routes.family_of(model)]
-            candidates.extend(known[:3])
+        default = model_defaults.default_model(name, tool)
+        if default and (not info["discovered"] or default in model_ids):
+            candidates.append(default)
+        known = [model for model in model_ids if routes.family_of(model)]
+        candidates.extend(known[:3])
         for model in dict.fromkeys(candidates):
             allowed_efforts: list[EffortLevel | None] = []
             desired = original.effort or self.user.get("effort")
@@ -204,15 +206,16 @@ class _Setup:
         if info["takes_model"]:
             ids = info["model_ids"]
             existing_id = current.model if current and current.tool == tool else None
-            model_options = ["Tool default model", *ids, "Enter a model ID"]
+            suggested = existing_id or model_defaults.default_model(name, tool.value)
+            model_options = [*ids, "Enter a model ID"]
             index = prompts.select(
                 f"Model for {label}",
                 model_options,
-                default=model_options.index(existing_id) if existing_id in model_options else 0,
+                default=model_options.index(suggested) if suggested in model_options else 0,
             )
             if index == len(model_options) - 1:
-                model = prompts.input_prompt("Model ID", default=existing_id or "").strip() or None
-            elif index:
+                model = prompts.input_prompt("Model ID", default=suggested or "").strip() or None
+            else:
                 model = model_options[index]
         effort = None
         available = self.efforts(tool, model, baseline)
@@ -241,16 +244,29 @@ class _Setup:
         errors = {}
         for name, choices in recipes.items():
             companies: set[str] = set()
+            resolved = choices.copy()
             for seat, choice in choices.items():
                 if choice is None:
                     errors[f"{name}/{seat}"] = "Choose a compatible AI tool."
                     continue
+                if choice.model is None:
+                    model = model_defaults.default_model(name, choice.tool.value)
+                    if model:
+                        effort = model_defaults.default_model_effort(
+                            choice.tool.value, model, choice.effort
+                        )
+                        choice = BackendChoice(
+                            tool=choice.tool,
+                            model=model,
+                            effort=EffortLevel(effort) if effort else None,
+                        )
+                        resolved[seat] = choice
                 route, error = self.check(choice, seat == "baseline")
                 if route is None:
                     errors[f"{name}/{seat}"] = error
                     continue
                 companies.update(route.companies)
-            proposed[name] = RecipeProposal(seats=choices, providers=tuple(sorted(companies)))
+            proposed[name] = RecipeProposal(seats=resolved, providers=tuple(sorted(companies)))
         return proposed, errors
 
 
