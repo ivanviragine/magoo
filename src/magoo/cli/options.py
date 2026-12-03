@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import wraps
+from inspect import Parameter, signature
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -288,3 +291,104 @@ def collect(**kwargs: Any) -> dict[str, Any]:
             continue
         out[key] = value
     return out
+
+
+def _review_overrides(
+    tool: Tool = None,
+    model: Model = None,
+    effort: Effort = None,
+    baseline_tool: BaselineTool = None,
+    baseline_model: BaselineModel = None,
+    baseline_effort: BaselineEffort = None,
+    no_baseline: NoBaseline = None,
+    challenge_tool: ChallengeTool = None,
+    challenge_model: ChallengeModel = None,
+    challenge_effort: ChallengeEffort = None,
+    synthesizer_tool: SynthesizerTool = None,
+    synthesizer_model: SynthesizerModel = None,
+    synthesizer_effort: SynthesizerEffort = None,
+    final_challenge_tool: FinalChallengeTool = None,
+    final_challenge_model: FinalChallengeModel = None,
+    final_challenge_effort: FinalChallengeEffort = None,
+    seat: ReviewerSeatOpt = None,
+    seat_options: SeatOptions = None,
+    providers: ProvidersOpt = None,
+    require_baseline_isolation: RequireBaselineIsolation = None,
+    rigor: Rigor = None,
+    lens: Lens = None,
+    weight: Weight = None,
+    instruction: Instruction = None,
+    context: Context = None,
+    no_auto_context: NoAutoContext = False,
+    extra_repos: ExtraRepos = None,
+    release_context: ReleaseContextOpt = None,
+    min_priority: MinPriority = None,
+    confidence: Confidence = None,
+    max_findings: MaxFindings = None,
+    verbosity: VerbosityOpt = None,
+    post: Post = None,
+    max_comments: MaxComments = None,
+    timeout: Timeout = None,
+    keep_worktree: KeepWorktree = None,
+) -> dict[str, Any]:
+    return collect(**locals())
+
+
+_REVIEW_OPTIONS = signature(_review_overrides, eval_str=True).parameters
+
+
+def with_review_options(command: Callable[..., None]) -> Callable[..., None]:
+    """Expose shared options to Typer and pass their normalized values as `overrides`."""
+    original = signature(command, eval_str=True)
+    parameters = [p for p in original.parameters.values() if p.kind != Parameter.KEYWORD_ONLY]
+    controls = {
+        p.name: p.replace(kind=Parameter.POSITIONAL_OR_KEYWORD)
+        for p in original.parameters.values()
+        if p.kind == Parameter.KEYWORD_ONLY and p.name != "overrides"
+    }
+    parameters.extend(
+        p for name, p in _REVIEW_OPTIONS.items() if name not in {"timeout", "keep_worktree"}
+    )
+    keep_worktree = _REVIEW_OPTIONS["keep_worktree"]
+    if "plan_id" in controls:
+        # Review has always put the plan options before timeout and retention.
+        parameters.extend((controls.pop("prior"), controls.pop("plan_id")))
+    else:
+        keep_worktree = keep_worktree.replace(default=False)
+    parameters.extend((_REVIEW_OPTIONS["timeout"], keep_worktree, *controls.values()))
+    exposed = original.replace(parameters=parameters)
+
+    @wraps(command)
+    def invoke(*args: Any, **kwargs: Any) -> None:
+        bound = exposed.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values = bound.arguments
+        overrides = _review_overrides(**{name: values.pop(name) for name in _REVIEW_OPTIONS})
+        command(**values, overrides=overrides)
+
+    # Typer reads both the signature and the function's resolved type annotations.
+    vars(invoke)["__signature__"] = exposed
+    invoke.__annotations__ = {p.name: p.annotation for p in parameters}
+    invoke.__annotations__["return"] = exposed.return_annotation
+    return invoke
+
+
+def replay_review_options(overrides: dict[str, Any]) -> list[str]:
+    """Serialize the same options for the review command shown by `magoo check`."""
+    scalars: list[str] = []
+    switches: list[str] = []
+    repeated: list[str] = []
+    for name in _REVIEW_OPTIONS:
+        value = overrides.get(name)
+        flag = "--repo" if name == "extra_repos" else f"--{name.replace('_', '-')}"
+        if isinstance(value, bool):
+            if value:
+                switches.append(flag)
+            elif name == "require_baseline_isolation":
+                switches.append(f"--no-{flag[2:]}")
+        elif isinstance(value, list):
+            for item in value:
+                repeated.extend((flag, str(item)))
+        elif value is not None:
+            scalars.extend((flag, str(value)))
+    return scalars + switches + repeated
