@@ -1200,25 +1200,30 @@ def _location_outside_diff(location: str, diff_index: DiffIndex) -> bool:
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class _FinalEvidenceFailure:
+    priority: Priority
+    code_errors: list[str]
+
+
 def _verify_final_verdicts(
     verdicts: list[FinalChallengeVerdict],
     *,
     candidates: dict[str, Finding],
-    diff_text: str,
+    diff_index: DiffIndex,
     worktree: Path,
-    related_pairs: list[tuple[str, str]],
+    related_roots: dict[str, Path],
     ci_snapshot: CISnapshot | None = None,
-) -> tuple[list[FinalChallengeVerdict], dict[str, str]]:
+) -> tuple[list[FinalChallengeVerdict], dict[str, _FinalEvidenceFailure]]:
     """Verify structured snapshot code and CI evidence for blocking Phase 9 decisions."""
-    diff_index = DiffIndex.parse(diff_text)
-    related_roots = {snap_id: Path(snap_path) for snap_id, snap_path in related_pairs}
     verified: list[FinalChallengeVerdict] = []
-    evidence_failures: dict[str, str] = {}
+    evidence_failures: dict[str, _FinalEvidenceFailure] = {}
     for verdict in verdicts:
         finding = candidates[verdict.id]
         is_blocking = finding.rank <= 1 or verdict.priority in {"P0", "P1"}
         if is_blocking and verdict.verdict in {"confirmed", "refuted"}:
             errors: list[str] = []
+            code_errors: list[str] = []
             outside_diff = verdict.depends_on_outside_diff or _location_outside_diff(
                 finding.location, diff_index
             )
@@ -1239,17 +1244,19 @@ def _verify_final_verdicts(
                 outside_diff and not (ci_only_refute and not errors)
             )
             if need_code_check:
-                code_ok, code_errs = ev.verify_code_evidence(
+                _, code_errors = ev.verify_code_evidence(
                     verdict.code_evidence,
                     worktree=worktree,
                     related_roots=related_roots,
                 )
-                if not code_ok:
-                    errors.extend(code_errs)
+                errors.extend(code_errors)
             if errors:
                 reason = "; ".join(errors)
-                evidence_failures[verdict.id] = (
-                    verdict.priority if verdict.priority in {"P0", "P1"} else finding.priority
+                evidence_failures[verdict.id] = _FinalEvidenceFailure(
+                    priority=(
+                        verdict.priority if verdict.priority in {"P0", "P1"} else finding.priority
+                    ),
+                    code_errors=code_errors,
                 )
                 verdict = verdict.model_copy(
                     update={
@@ -1353,9 +1360,40 @@ def _run_final_challenge(
         ensure_ascii=False,
     )
     input_sha = store.sha256(basis.encode())
+    diff_index = DiffIndex.parse(diff_text)
+    related_roots = {snap_id: Path(snap_path) for snap_id, snap_path in related_pairs}
+    rejected_output: FinalChallengeOutput | None = None
+
+    def verify(
+        parsed: FinalChallengeOutput,
+    ) -> tuple[list[FinalChallengeVerdict], dict[str, _FinalEvidenceFailure]]:
+        return _verify_final_verdicts(
+            parsed.verdicts,
+            candidates=candidates,
+            diff_index=diff_index,
+            worktree=active_worktree,
+            related_roots=related_roots,
+            ci_snapshot=ci_snapshot,
+        )
 
     def validate(parsed: FinalChallengeOutput) -> list[str]:
-        return rc.validate_final_challenge(parsed, ids)
+        nonlocal rejected_output
+        errors = rc.validate_final_challenge(parsed, ids)
+        if errors:
+            return errors
+        _, failures = verify(parsed)
+        errors = [
+            f"{finding_id} code_evidence: {error}"
+            for finding_id, failure in failures.items()
+            for error in failure.code_errors
+        ]
+        if errors:
+            rejected_output = parsed
+            errors.append(
+                "Reread the pinned snapshot. Quote contiguous verbatim excerpts, including "
+                "intervening comments, and use separate references for disjoint excerpts."
+            )
+        return errors
 
     previous = receipts.final_challenge
     turn = None
@@ -1364,6 +1402,7 @@ def _run_final_challenge(
         if reused and reused.turn_id == previous.turn_id:
             turn = reused
     if turn is None:
+        rejected_output = None
         runner.emit_progress(f"Stage 4: final challenge of the report ({len(ids)} finding(s))")
         turn = runner.run_project_turn(
             seat=seat,
@@ -1389,18 +1428,14 @@ def _run_final_challenge(
         error=turn.error,
     )
     receipts.final_challenge = receipt
-    if turn.parsed is None or turn.turn_id is None:
+    # Keep rejected citations available in the failed receipt and report after retries.
+    parsed: FinalChallengeOutput | None = (
+        turn.parsed if turn.turn_id is not None else rejected_output
+    )
+    if parsed is None:
         return None
 
-    parsed: FinalChallengeOutput = turn.parsed
-    verified_verdicts, evidence_failures = _verify_final_verdicts(
-        parsed.verdicts,
-        candidates=candidates,
-        diff_text=diff_text,
-        worktree=active_worktree,
-        related_pairs=related_pairs,
-        ci_snapshot=ci_snapshot,
-    )
+    verified_verdicts, evidence_failures = verify(parsed)
     receipt.summary = parsed.summary
     receipt.verdicts = verified_verdicts
     lines = ["# Final challenge", "", parsed.summary, ""]
@@ -1426,15 +1461,21 @@ def _run_final_challenge(
     if write_final_md:
         run.final_challenge_md.write_text(rendered_md, encoding="utf-8")
 
+    blocking_priorities = {
+        finding.id: finding.priority for finding in candidates.values() if finding.rank <= 1
+    }
+    blocking_priorities.update(
+        (finding_id, failure.priority) for finding_id, failure in evidence_failures.items()
+    )
     blockers = [
-        f"{verdict.id} ({evidence_failures.get(verdict.id, candidates[verdict.id].priority)}): "
-        f"{verdict.evidence}"
+        f"{verdict.id} ({blocking_priorities[verdict.id]}): {verdict.evidence}"
         for verdict in verified_verdicts
-        if verdict.verdict == "unconfirmed"
-        and (candidates[verdict.id].rank <= 1 or verdict.id in evidence_failures)
+        if verdict.verdict == "unconfirmed" and verdict.id in blocking_priorities
     ]
     if blockers:
         receipt.error = "Unresolved blocking findings: " + "; ".join(blockers)
+        return None
+    if turn.turn_id is None:
         return None
     if not parsed.review_complete:
         receipt.error = parsed.summary
