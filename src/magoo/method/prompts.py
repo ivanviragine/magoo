@@ -786,8 +786,10 @@ permission check, or config file), and `false` when the pinned diff is self-cont
 Whenever `depends_on_outside_diff` is `true` on a P0/P1 decision—or whenever you cite files
 outside the diff—populate `code_evidence` with one or more exact `{{"path", "start_line",
 "end_line", "excerpt"}}` entries verified against the pinned checkout (or
-`<snapshot-id>/<path>` for a related repository). Magoo verifies these references against
-the pinned snapshot; unverified blocking claims are downgraded to `unconfirmed`.
+`<snapshot-id>/<path>` for a related repository). Each excerpt must be contiguous and
+verbatim, including intervening comments. Use separate references for disjoint excerpts.
+Magoo verifies these references against the pinned snapshot; unverified blocking claims
+are downgraded to `unconfirmed`.
 
 Compare the entire result with both witnesses and the reconciliation. If a material
 omission or contradiction makes the report incomplete, set review_complete to false

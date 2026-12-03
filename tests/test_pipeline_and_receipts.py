@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ from crossby.api import (
 from magoo import store
 from magoo.cli.review import _as_json
 from magoo.engine import pipeline
-from magoo.engine.plan import build_plan
+from magoo.engine.plan import ATTEMPTS_PER_TURN, build_plan
 from magoo.findings.evidence import (
     FindingError,
     add_note,
@@ -1360,7 +1361,8 @@ def test_phase9_verifies_outside_diff_evidence_for_blocking_findings(
 
     _git("checkout", "main")
     (repo_with_branch / "caller.py").write_text(
-        "from app import div\n\ndef run(x):\n    return div(x, 0)\n",
+        "from app import div\n\ndef run(x):\n"
+        "    # Keep the caller's default.\n    return div(x, 0)\n",
         encoding="utf-8",
     )
     _git("add", "caller.py")
@@ -1385,14 +1387,15 @@ def test_phase9_verifies_outside_diff_evidence_for_blocking_findings(
     )
 
     def _run_with_phase9(
-        final_payload: dict[str, Any],
-        *,
+        *final_payloads: dict[str, Any],
         reconcile_location: str = "app.py:6",
         reconcile_priority: str = "P1",
-    ) -> pipeline.SessionResult:
+    ) -> tuple[pipeline.SessionResult, list[str]]:
         run_folder = pipeline.prepare_run(
             repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
         )
+        final_prompts: list[str] = []
+        responses = iter(final_payloads)
 
         def fake_ask(request: AskRequest, **_kwargs: object) -> AskResult:
             p = request.prompt
@@ -1403,16 +1406,18 @@ def test_phase9_verifies_outside_diff_evidence_for_blocking_findings(
             if "Phase 5 (Adversarial Challenge)" in p:
                 return _ok_result(request, _challenge_payload(["F1"]))
             if "Final Challenge (Phase 9)" in p:
-                return _ok_result(request, final_payload)
+                final_prompts.append(p)
+                return _ok_result(request, next(responses, final_payloads[-1]))
             rec = _reconcile_payload(finding_ids=["F1"])
             rec["findings"][0]["location"] = reconcile_location
             rec["findings"][0]["priority"] = reconcile_priority
             return _ok_result(request, rec)
 
-        return pipeline.execute_run(run_folder, ask=fake_ask, target=target, config=config)
+        result = pipeline.execute_run(run_folder, ask=fake_ask, target=target, config=config)
+        return result, final_prompts
 
     # 1) Outside-diff P1 confirmation WITHOUT code_evidence is downgraded to unconfirmed & fails.
-    res_missing = _run_with_phase9(
+    res_missing, missing_prompts = _run_with_phase9(
         {
             "verdicts": [
                 {
@@ -1433,37 +1438,73 @@ def test_phase9_verifies_outside_diff_evidence_for_blocking_findings(
     assert res_missing.receipts.final_challenge is not None
     assert res_missing.receipts.final_challenge.verdicts[0].verdict == "unconfirmed"
     assert "Evidence verification failed" in (res_missing.receipts.final_challenge.error or "")
+    assert len(missing_prompts) == ATTEMPTS_PER_TURN
+    assert "F1 code_evidence: no code_evidence references were provided" in missing_prompts[1]
 
-    # 2) Outside-diff P1 confirmation WITH valid snapshot code_evidence passes and records citation.
-    res_verified = _run_with_phase9(
-        {
-            "verdicts": [
-                {
-                    "id": "F1",
-                    "verdict": "confirmed",
-                    "priority": "P1",
-                    "evidence": "caller.py passes 0 into div().",
-                    "depends_on_outside_diff": True,
-                    "code_evidence": [
-                        {
-                            "path": "caller.py",
-                            "start_line": 3,
-                            "end_line": 4,
-                            "excerpt": "return div(x, 0)",
-                        }
-                    ],
-                }
-            ],
-            "review_complete": True,
-            "summary": "Verified unchanged caller against snapshot.",
-        }
-    )
+    valid_excerpt = "def run(x):\n    # Keep the caller's default.\n    return div(x, 0)"
+    valid_payload = {
+        "verdicts": [
+            {
+                "id": "F1",
+                "verdict": "confirmed",
+                "priority": "P1",
+                "evidence": "caller.py passes 0 into div().",
+                "depends_on_outside_diff": True,
+                "code_evidence": [
+                    {"path": "caller.py", "start_line": 3, "end_line": 5, "excerpt": valid_excerpt}
+                ],
+            }
+        ],
+        "review_complete": True,
+        "summary": "Verified unchanged caller against snapshot.",
+    }
+    res_verified, valid_prompts = _run_with_phase9(valid_payload)
     assert res_verified.trustworthy, res_verified.receipts.reasons
+    assert len(valid_prompts) == 1
     final_md = (res_verified.run_dir / "final-challenge.md").read_text(encoding="utf-8")
-    assert "`caller.py:3-4`" in final_md
+    assert "`caller.py:3-5`" in final_md
+
+    abbreviated_payload = deepcopy(valid_payload)
+    abbreviated_payload["verdicts"][0]["code_evidence"][0]["excerpt"] = (
+        "def run(x):\n    return div(x, 0)"
+    )
+    res_repaired, repair_prompts = _run_with_phase9(abbreviated_payload, valid_payload)
+    assert res_repaired.trustworthy, res_repaired.receipts.reasons
+    assert len(repair_prompts) == 2
+    feedback = repair_prompts[1].split("## CORRECTION REQUIRED", 1)[1]
+    assert "F1 code_evidence: `caller.py:3-5` excerpt did not match" in feedback
+    assert "Reread the pinned snapshot" in feedback
+    assert "contiguous verbatim excerpts, including intervening comments" in feedback
+    assert "separate references for disjoint excerpts" in feedback
+    repaired_final = res_repaired.receipts.final_challenge
+    assert repaired_final is not None
+    assert repaired_final.verdicts[0].code_evidence[0].excerpt == valid_excerpt
+
+    # A saved final verdict is checked again before reuse after an interrupted run.
+    saved_final = res_verified.receipts.final_challenge
+    assert saved_final is not None
+    saved_run = store.RunFolder(repo_with_branch, res_verified.run_id)
+    saved_message = store.turns(saved_run)[saved_final.turn_id]
+    saved_message["text"] = json.dumps(abbreviated_payload)
+    store.EventLog(saved_run.events, str(saved_run.id)).emit(
+        EventType.MESSAGE_COMMITTED, **saved_message
+    )
+    saved_run.update_state(status="stopped")
+    resume_prompts: list[str] = []
+
+    def ask_on_resume(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert "Final Challenge (Phase 9)" in request.prompt
+        resume_prompts.append(request.prompt)
+        return _ok_result(request, valid_payload)
+
+    resumed = pipeline.execute_run(saved_run, ask=ask_on_resume, resume=True)
+    assert resumed.trustworthy, resumed.receipts.reasons
+    assert len(resume_prompts) == 1
+    assert resumed.receipts.final_challenge is not None
+    assert resumed.receipts.final_challenge.turn_id != saved_final.turn_id
 
     # 3) Finding anchored outside the diff fails even if depends_on_outside_diff is False.
-    res_out_loc = _run_with_phase9(
+    res_out_loc, _ = _run_with_phase9(
         {
             "verdicts": [
                 {
@@ -1478,40 +1519,26 @@ def test_phase9_verifies_outside_diff_evidence_for_blocking_findings(
             "review_complete": True,
             "summary": "Refuted.",
         },
-        reconcile_location="caller.py:4",
+        reconcile_location="caller.py:5",
     )
     assert not res_out_loc.trustworthy
     assert res_out_loc.exit_code == EXIT_GATE_FAILED
 
     # 4) Upgrading P2 -> P1 on an unverified outside-diff claim also blocks publication.
-    res_upgrade = _run_with_phase9(
-        {
-            "verdicts": [
-                {
-                    "id": "F1",
-                    "verdict": "confirmed",
-                    "priority": "P1",
-                    "evidence": "caller.py triggers it on every request.",
-                    "depends_on_outside_diff": True,
-                    "code_evidence": [
-                        {
-                            "path": "caller.py",
-                            "start_line": 4,
-                            "end_line": 4,
-                            "excerpt": "nonexistent_call()",
-                        }
-                    ],
-                }
-            ],
-            "review_complete": True,
-            "summary": "Upgraded to P1.",
-        },
-        reconcile_priority="P2",
-    )
+    ellipsis_excerpt = "def run(x): ... return div(x, 0)"
+    abbreviated_payload["verdicts"][0]["code_evidence"][0]["excerpt"] = ellipsis_excerpt
+    res_upgrade, invalid_prompts = _run_with_phase9(abbreviated_payload, reconcile_priority="P2")
     assert not res_upgrade.trustworthy
     assert res_upgrade.exit_code == EXIT_GATE_FAILED
+    assert len(invalid_prompts) == ATTEMPTS_PER_TURN
     assert res_upgrade.receipts.final_challenge is not None
     assert "F1 (P1)" in (res_upgrade.receipts.final_challenge.error or "")
+    rejected = res_upgrade.receipts.final_challenge.verdicts[0]
+    assert rejected.verdict == "unconfirmed"
+    assert rejected.code_evidence[0].excerpt == ellipsis_excerpt
+    assert ellipsis_excerpt in (res_upgrade.run_dir / "final-challenge.md").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_discuss_and_apply_official_revision_verifies_evidence_and_rechecks_final_gate(
