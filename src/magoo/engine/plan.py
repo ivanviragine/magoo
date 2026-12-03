@@ -117,6 +117,9 @@ class Plan(_Model):
                 return item
         raise KeyError(f"Unknown seat {seat_id}")
 
+    def providers_for(self, seat_id: str) -> list[str] | None:
+        return self.provider_overrides.get(seat_id, self.providers)
+
     def final_challenge_seat(self) -> PlanSeat:
         for item in self.seats:
             if item.stage == "final-challenge":
