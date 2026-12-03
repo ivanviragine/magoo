@@ -68,6 +68,8 @@ def test_routes_detect_native_and_gateway_companies(tmp_path: Path) -> None:
 
     with pytest.raises(routes.RouteError, match="explicit provider/model"):
         routes.route(AIToolID.OPENCODE, None, project=tmp_path, env={}, home=tmp_path)
+    with pytest.raises(routes.RouteError, match="cannot tell which company's model"):
+        routes.route(AIToolID.CURSOR, "unknown-model", project=tmp_path, env={}, home=tmp_path)
 
 
 @pytest.mark.parametrize("model", ["composer-2.5", "composer-2.5-fast"])
@@ -99,6 +101,56 @@ def test_cursor_composer_plan_uses_cursor_and_model_default_effort(
     assert not plan.refusals
     assert plan.companies == ["cursor"]
     assert all(seat.family == "cursor" and seat.effort is None for seat in plan.seats)
+    assert f"{model} (model default effort)" in plan_mod.render_plan(plan)
+
+    disallowed = config.model_copy(
+        update={"recipe": config.recipe.model_copy(update={"providers": ("openai",)})}
+    )
+    refused, _ = plan_mod.build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=disallowed,
+        preflight=preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert any("would send code to Cursor" in reason for reason in refused.refusals)
+
+
+@pytest.mark.parametrize("model", ["composer-2.5", "composer-2.5-fast"])
+def test_cursor_composer_rejects_explicit_non_native_effort(
+    repo_with_branch: Path, tmp_path: Path, model: str
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="quick",
+        overrides={"tool": "cursor", "model": model, "effort": "high"},
+    )
+    plan, _ = plan_mod.build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=fake_preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert all(seat.effort == "high" for seat in plan.seats)
+    assert len(plan.refusals) == len(plan.seats)
+    assert all(model in reason and "Omit the effort override" in reason for reason in plan.refusals)
+
+
+def test_cursor_catalog_lists_only_exact_model_efforts() -> None:
+    from magoo.engine import catalog
+
+    cursor = next(tool for tool in catalog.tools() if tool["id"] == "cursor")
+    models = {model["id"]: model for model in cursor["models"]}
+    assert models["composer-2.5"]["efforts"] == []
+    assert models["composer-2.5-fast"]["efforts"] == []
+    assert "high" in models["gpt-5.3-codex"]["efforts"]
+    assert "max" not in models["gpt-5.3-codex"]["efforts"]
+    assert "max" in cursor["efforts"]
 
 
 def test_build_plan_computes_deterministic_id_and_enforces_providers(

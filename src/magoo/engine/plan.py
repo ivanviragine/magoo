@@ -22,7 +22,7 @@ from crossby.api import (
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from magoo import store
-from magoo.engine import routes
+from magoo.engine import catalog, routes
 from magoo.findings.evidence import FindingError, load_completed_outcome
 from magoo.git.trusted import TrustedTree, TrustedTreeError, normalize_tree_path
 from magoo.method.prompts import MAX_INLINE_DIFF_BYTES
@@ -369,6 +369,18 @@ def _preflight_seat(
     version: str | None = None
     restrictions: dict[str, str] = {}
     try:
+        if tool_id is AIToolID.CURSOR and effort_enum is not None:
+            available = catalog.cursor_efforts(seat.model)
+            if effort_enum.value not in available:
+                guidance = "Omit the effort override to use native effort."
+                if available:
+                    guidance += f" Available levels: {', '.join(available)}."
+                elif not seat.model:
+                    guidance += " Choose an explicit model to set effort."
+                raise ValueError(
+                    f"Cursor cannot preserve effort={seat.effort!r} for "
+                    f"model {seat.model or 'default'!r}. {guidance}"
+                )
         with tempfile.TemporaryDirectory(prefix="magoo-preflight-") as scratch:
             probe = AskRequest(
                 backend=CliBackend(tool=tool_id, model=seat.model, effort=effort_enum),
@@ -690,7 +702,7 @@ def render_plan(plan: Plan) -> str:
     lines.append("Seats:")
     for seat in plan.seats:
         model = seat.model or f"{seat.tool} default"
-        effort = f" ({seat.effort})" if seat.effort else ""
+        effort = f" ({seat.effort or 'model default effort'})"
         lens_info = f" · lenses: {', '.join(seat.lenses)}" if seat.lenses else ""
         ver = f" · v{seat.version}" if seat.version else ""
         stage = "Phase 9" if seat.stage == "final-challenge" else seat.stage

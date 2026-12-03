@@ -134,21 +134,22 @@ function toolControls() {
   $("model-field").hidden = !tool?.takes_model;
   $("model").value = "";
   $("models").replaceChildren(...(tool?.models || []).map(model => new Option(model.id, model.id)));
-  $("effort").replaceChildren(new Option("Recipe default", ""),
-    ...(tool?.efforts || []).map(effort => new Option(effort, effort)));
-  effortControls();
+  effortControls("");
 }
 
-function effortControls() {
+function effortControls(preferred = $("effort").value) {
   const tool = config.tools.find(item => item.id === $("tool").value);
-  const model = tool?.models?.find(item => item.id === $("model").value);
-  const canSetEffort = tool?.efforts.length && model?.takes_effort !== false;
-  $("effort-field").hidden = !canSetEffort;
-  if (!canSetEffort) $("effort").value = "";
+  const modelId = $("model").value.trim();
+  const model = tool?.models?.find(item => item.id === modelId);
+  const efforts = model?.efforts ?? tool?.efforts ?? [];
+  $("effort").replaceChildren(new Option("Recipe default", ""),
+    ...efforts.map(effort => new Option(effort, effort)));
+  $("effort").value = efforts.includes(preferred) ? preferred : "";
+  $("effort-field").hidden = !efforts.length;
 }
 
 $("tool").addEventListener("change", toolControls);
-$("model").addEventListener("input", effortControls);
+$("model").addEventListener("input", () => effortControls());
 
 const statuses = {
   checking: "Checking the PR and recipe",
@@ -272,8 +273,7 @@ function restoreOptions(state) {
   $("tool").value = options.tool || "";
   toolControls();
   $("model").value = options.model || "";
-  $("effort").value = options.effort || "";
-  effortControls();
+  effortControls(options.effort || "");
   $("customize").open = state.customize ?? Boolean(options.tool);
 }
 
