@@ -1,3 +1,3 @@
 """Repeatable AI code review with independent challenges to proposed findings."""
 
-__version__ = "0.9.3"
+__version__ = "0.9.4"
