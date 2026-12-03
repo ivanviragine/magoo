@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -318,6 +320,40 @@ with store.run_lock(run, "review"):
     assert browser_run["resume_command"] == resume_command
     assert run.read_state()["status"] == "running"
     assert run.events.read_bytes() == saved_journal
+
+
+def test_review_start_retries_while_a_status_probe_holds_the_lock(
+    repo: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = store.create_run(repo)
+    probing = Event()
+    release_probe = Event()
+    probe_released = Event()
+
+    def probe() -> None:
+        with store.run_lock(run, "review"):
+            probing.set()
+            assert release_probe.wait(timeout=5)
+        probe_released.set()
+
+    def release_on_retry(_seconds: float) -> None:
+        release_probe.set()
+        assert probe_released.wait(timeout=5)
+
+    monkeypatch.setattr(store, "sleep", release_on_retry)
+
+    @store.lock_review
+    def resume(folder: store.RunFolder) -> int:
+        return folder.id
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending_probe = pool.submit(probe)
+        try:
+            assert probing.wait(timeout=5)
+            assert resume(run) == run.id
+        finally:
+            release_probe.set()
+        pending_probe.result(timeout=5)
 
 
 def test_runs_report_note_dismiss_explain_recipe_and_setup(
