@@ -226,7 +226,10 @@ def explain(
     console.kv("project config", config.audit.project_config or "(none)")
     for key, value in config.summary_rows():
         console.kv(key, value)
-    console.kv("turn timeout", f"{int(config.recipe.turn_timeout)}s")
+    timeout_description = f"{config.recipe.turn_timeout:g}s"
+    if config.auto_turn_timeout:
+        timeout_description += " baseline (scales with the target diff)"
+    console.kv("turn timeout", timeout_description)
     console.kv("verbosity", config.recipe.reporting.verbosity)
     console.kv("delivery", config.post)
     console.kv("max comments", str(config.recipe.reporting.max_comments))

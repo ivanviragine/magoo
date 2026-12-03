@@ -42,6 +42,65 @@ def fake_preflight(request: api.AskRequest, **_kwargs: object) -> PreflightRepor
     )
 
 
+@pytest.mark.parametrize(
+    ("diff", "override", "recipe_file", "expected"),
+    [
+        ("", None, False, 900),
+        ("a", None, False, 901),
+        ("é" * 512, None, False, 912),
+        ("a" * (100 * 1024), None, False, 2100),
+        ("a" * (1024 * 1024), None, False, 5400),
+        ("a" * (1024 * 1024), 7200, False, 7200),
+        ("a" * (1024 * 1024), None, True, 1200),
+    ],
+    ids=["empty", "round-up", "utf8", "large", "ceiling", "explicit", "recipe-file"],
+)
+def test_diff_sized_timeout_uses_resolved_bytes_and_preserves_fixed_settings(
+    repo_with_branch: Path,
+    magoo_home: Path,
+    tmp_path: Path,
+    diff: str,
+    override: int | None,
+    recipe_file: bool,
+    expected: int,
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    target.diff = diff
+    recipe_ref = "standard"
+    if recipe_file:
+        custom = tmp_path / "standard.yml"
+        custom.write_text("turn_timeout: 20m\n", encoding="utf-8")
+        recipe_ref = str(custom)
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref=recipe_ref,
+        overrides={"tool": "codex", "timeout": override},
+    )
+    timeouts: list[float] = []
+
+    def preflight(request: api.AskRequest) -> PreflightReport:
+        timeouts.append(request.timeout_seconds)
+        return fake_preflight(request)
+
+    plan, _ = plan_mod.build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert not plan.refusals
+    assert timeouts == [expected] * len(plan.seats)
+    assert plan.turn_timeout == expected
+    automatic = override is None and not recipe_file
+    assert plan.auto_turn_timeout is automatic
+    assert f"turn timeout {expected}s{' automatic' if automatic else ''})" in (
+        plan_mod.render_plan(plan)
+    )
+
+
 def test_routes_detect_native_and_gateway_companies(tmp_path: Path) -> None:
     r_claude = routes.route(
         AIToolID.CLAUDE, "claude-opus-5.5", project=tmp_path, env={}, home=tmp_path

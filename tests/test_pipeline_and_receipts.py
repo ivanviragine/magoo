@@ -451,6 +451,7 @@ def test_deep_recipe_parallel_lenses_and_resume_after_partial_failure(
         env={},
         home=tmp_path,
     )
+    assert plan.auto_turn_timeout and plan.turn_timeout > 1200
     run_folder = pipeline.prepare_run(
         repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
     )
@@ -459,6 +460,7 @@ def test_deep_recipe_parallel_lenses_and_resume_after_partial_failure(
     seat_calls_first: list[str] = []
 
     def ask_with_rate_limit(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert request.timeout_seconds == plan.turn_timeout
         p = request.prompt
         if "blind baseline code review" in p:
             seat_calls_first.append("baseline")
@@ -500,10 +502,17 @@ def test_deep_recipe_parallel_lenses_and_resume_after_partial_failure(
     ):
         pipeline.execute_run(run_folder, ask=ask_with_rate_limit, resume=True)
 
+    # Changing the recipe during a partial run must not change the saved budget.
+    personal_recipes = magoo_home / "recipes"
+    personal_recipes.mkdir(exist_ok=True)
+    (personal_recipes / "deep.yml").write_text("turn_timeout: 45s\n", encoding="utf-8")
+    assert store.read_json(run_folder.plan)["turn_timeout"] == plan.turn_timeout
+
     # Resume: only `design` runs in Stage 1; completed seats are reused from events.jsonl!
     seat_calls_resume: list[str] = []
 
     def ask_on_resume(request: AskRequest, **_kwargs: object) -> AskResult:
+        assert request.timeout_seconds == plan.turn_timeout
         p = request.prompt
         if "Final Challenge (Phase 9)" in p:
             seat_calls_resume.append("final challenge")
