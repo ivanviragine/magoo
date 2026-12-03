@@ -132,7 +132,7 @@ def cmd_report(
         if open_browser and not as_json and plan is not None:
             state: dict[str, object] = {}
             with contextlib.suppress(store.StoreError):
-                state = folder.read_state()
+                state = store.listed_run_state(folder)
             # Keep diagnostics separate from the artifacts written by a running review.
             diagnostic = folder.path / "report-incomplete.html"
             diagnostic.write_text(
@@ -141,7 +141,8 @@ def cmd_report(
                     plan,
                     receipts,
                     None,
-                    incomplete_reason=str(state.get("reason") or exc),
+                    run_state=state,
+                    incomplete_reason=str(exc),
                 ),
                 encoding="utf-8",
             )

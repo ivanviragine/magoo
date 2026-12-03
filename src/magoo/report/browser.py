@@ -13,6 +13,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from crossby.api import EventType
+
 from magoo import store
 from magoo.engine.plan import Plan
 from magoo.engine.receipts import (
@@ -80,11 +82,12 @@ def pr_url(pr: PullRequestIdentity | None) -> str:
     return ""
 
 
-def _copy(label: str, value: str, finding_id: str) -> str:
+def _copy(label: str, value: str, finding_id: str | None = None) -> str:
     payload = _esc(json.dumps(value))
+    accessible_label = f"{label} for {finding_id}" if finding_id else label
     return (
         f"<button type='button' hidden data-copy='{payload}' "
-        f"aria-label='{_esc(label)} for {_esc(finding_id)}'>{_esc(label)}</button>"
+        f"aria-label='{_esc(accessible_label)}'>{_esc(label)}</button>"
     )
 
 
@@ -270,7 +273,8 @@ def _review_evidence(
         "<summary>Review evidence</summary><div class='section-content'>"
     ]
     if receipts is None:
-        parts.append("<p>Stage receipts unavailable.</p>")
+        detail = "could not be read" if run.receipts.is_file() else "have not been saved"
+        parts.append(f"<p>Stage receipts {detail} (<code>receipts.json</code>).</p>")
     else:
         seal_label = "intact" if receipts.reconciler.baseline_seal_intact else "broken"
         isolation_label = "verified" if receipts.baseline.isolated else "unverified"
@@ -496,6 +500,62 @@ def _draft_section(
     return "".join(parts)
 
 
+_INCOMPLETE_STATUS = {
+    "starting": ("Review starting", "The review is preparing its workspace."),
+    "running": ("Review in progress", "Reopen this report to check for a result."),
+    "interrupted": (
+        "Review interrupted",
+        "The review worker exited before recording a final result.",
+    ),
+    "stopped": ("Review stopped", "The review was stopped before it finished."),
+    "failed": ("Review failed", "The review ended with an error."),
+    "partial": ("Review partially completed", "One or more stages did not finish."),
+}
+
+_REVIEW_STAGES = {
+    "baseline": "Baseline",
+    "reviewer": "Reviewer",
+    "quick_challenge": "Draft challenge and classification",
+    "challenger": "Draft challenge",
+    "synthesizer": "Reconciliation and classification",
+    "final-challenge": "Final challenge",
+}
+
+
+def _last_review_stage(run: store.RunFolder) -> str:
+    with contextlib.suppress(OSError):
+        for event in reversed(store.read_events(run.events)):
+            if event.type in (EventType.CONVERSATION_STARTED, EventType.CONVERSATION_CONTINUED):
+                break
+            if event.type is EventType.TURN_STARTED:
+                stage = _REVIEW_STAGES.get(str(event.data.get("phase")))
+                if stage:
+                    return stage
+    return ""
+
+
+def _incomplete_summary(
+    run: store.RunFolder, state: dict[str, Any], verification_error: str
+) -> tuple[str, str]:
+    status = str(state.get("status", "unknown"))
+    heading, detail = _INCOMPLETE_STATUS.get(
+        status,
+        ("Review could not be verified", verification_error or "No verified result is available."),
+    )
+    reason = state.get("reason") or detail
+    style = "muted" if status in {"starting", "running"} else "incomplete"
+    summary = [f"<p class='{style}'>{_esc(reason)}</p>"]
+    if stage := _last_review_stage(run):
+        summary.append(f"<p class='muted'>Last recorded stage · {_esc(stage)}</p>")
+    command = state.get("resume_command")
+    if status == "interrupted" and isinstance(command, str) and command:
+        summary.append(
+            f"<p>Resume with <code>{_esc(command)}</code> "
+            f"{_copy('Copy resume command', command)}</p>"
+        )
+    return heading, "\n".join(summary)
+
+
 def render_html(
     run: store.RunFolder,
     plan: Plan,
@@ -503,6 +563,7 @@ def render_html(
     outcome: RunOutcome | None,
     *,
     usage: dict[str, Any] | None = None,
+    run_state: dict[str, Any] | None = None,
     incomplete_reason: str = "",
     embedded: bool = False,
 ) -> str:
@@ -534,8 +595,10 @@ def render_html(
     held_back = outcome.held_back if outcome else []
     blocking = counts.get("P0", 0) + counts.get("P1", 0)
     count_labels = " · ".join(f"{n} open {priority}" for priority, n in counts.items() if n)
+    diagnostics = ""
     if not trusted:
-        heading, badge = "Review incomplete", ""
+        heading, diagnostics = _incomplete_summary(run, run_state or {}, incomplete_reason)
+        badge = ""
     elif blocking:
         noun = "finding" if blocking == 1 else "findings"
         heading, badge = f"{blocking} {noun} to fix before merge", "Review gates passed"
@@ -549,13 +612,14 @@ def render_html(
     if trusted and not plan.requires_full_phases:
         badge = "Saved review receipts passed"
 
+    posting_attr = " data-posting-available" if embedded and show_drafts and pr else ""
     parts = [
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
         "<meta name='viewport' content='width=device-width, initial-scale=1'>",
         "<meta name='referrer' content='no-referrer'>",
         f'<meta http-equiv="Content-Security-Policy" content="{policy}">',
         f"<title>Magoo PR · Run {run.id} · {_esc(title)}</title><style>{style}</style></head>",
-        f"<body class='embedded' data-run='{run.id}'>" if embedded else "<body>",
+        f"<body class='embedded' data-run='{run.id}'{posting_attr}>" if embedded else "<body>",
         "<a class='skip' href='#findings'>Skip to findings</a>"
         if trusted
         else "<a class='skip' href='#review-evidence'>Skip to review evidence</a>",
@@ -574,7 +638,7 @@ def render_html(
         f"<div class='overview'><h1>{heading}</h1>",
         f"<p class='counts'>{count_labels}</p>" if count_labels else "",
         f"<p class='gate'>{badge}</p>" if badge else "",
-        f"<p class='incomplete'>{_esc(incomplete_reason)}</p>" if incomplete_reason else "",
+        diagnostics,
     ]
     if held_back:
         noun = "finding" if len(held_back) == 1 else "findings"

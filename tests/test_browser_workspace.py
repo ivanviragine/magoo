@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from crossby import api
-from crossby.api import AskRequest, AskResult
+from crossby.api import AskRequest, AskResult, EventType
 from tests.test_pipeline_and_receipts import (
     _baseline_payload,
     _challenge_payload,
@@ -26,6 +26,7 @@ from tests.test_pipeline_and_receipts import (
 
 from magoo import store
 from magoo.engine import pipeline
+from magoo.engine.receipts import RunReceipts
 from magoo.findings.evidence import load_outcome
 from magoo.method.lenses import LENSES
 from magoo.recipes import loader, starter_defaults
@@ -235,6 +236,8 @@ def test_browser_recipe_review_and_exact_post_workflow(
     assert "<details id='draft-comments' class='report-section'>" in report
     assert "<summary>Markdown source</summary>" in report
     assert "data-post-finding='F1'" in report
+    assert "Review gates passed" in report
+    assert " data-posting-available>" in report
     assert embedded_headers["X-Frame-Options"] == "SAMEORIGIN"
     assert (
         embedded_headers["Content-Security-Policy"]
@@ -320,6 +323,85 @@ def test_browser_recipe_review_and_exact_post_workflow(
         == 400
     )
     assert len(posted) == 1
+
+
+def test_browser_report_distinguishes_incomplete_and_unverified_runs(server: ReviewServer) -> None:
+    status, _ = _request(server, "/api/preview", {"tab": 1, "target": "123", "tool": "claude"})
+    assert status == 202
+    _wait_for_worker(server)
+    prepared = server.workspace.tabs[1].prepared
+    assert prepared is not None
+    run = pipeline.prepare_run(
+        repo_root=server.workspace.root,
+        target=prepared.target,
+        config=prepared.config,
+        plan=prepared.plan,
+        inputs=prepared.inputs,
+    )
+    resume_command = f"magoo resume {run.id}"
+
+    def inspect(*, embedded: bool = True) -> str:
+        status, opened = _request(server, "/api/open-report", {"run": run.id, "embedded": embedded})
+        assert status == 200, opened
+        status, report = _request(server, opened["url"], token=False)
+        assert status == 200, report
+        assert "id='findings'" not in report
+        assert "id='draft-comments'" not in report
+        assert " data-posting-available>" not in report
+        return str(report)
+
+    assert "<h1>Review starting</h1>" in inspect()
+    journal = store.EventLog(run.events, run_id=str(run.id))
+    journal.emit(EventType.CONVERSATION_STARTED)
+    journal.emit(EventType.TURN_STARTED, phase="reviewer", participant="reviewer", turn="t1")
+    with store.run_lock(run, "review"):
+        run.update_state(status="running")
+        active = inspect()
+        assert "<h1>Review in progress</h1>" in active
+        assert "Last recorded stage · Reviewer" in active
+        assert resume_command not in active
+        assert _request(server, "/api/status")[1]["runs"][0]["status"] == "running"
+
+    # The process lock disappeared while the worker's saved state stayed running.
+    state_before = run.state.read_bytes()
+    events_before = run.events.read_bytes()
+    for embedded in (True, False):
+        interrupted = inspect(embedded=embedded)
+        assert "<h1>Review interrupted</h1>" in interrupted
+        assert "exited before recording a final result" in interrupted
+        assert "Last recorded stage · Reviewer" in interrupted
+        assert "Stage receipts have not been saved (<code>receipts.json</code>)" in interrupted
+        assert f"<code>{resume_command}</code>" in interrupted
+        assert f"data-copy='&quot;{resume_command}&quot;'" in interrupted
+    row = _request(server, "/api/status")[1]["runs"][0]
+    assert row["status"] == "interrupted" and row["resume_command"] == resume_command
+    assert run.state.read_bytes() == state_before
+    assert run.events.read_bytes() == events_before
+
+    run.update_state(status="stopped", reason="Stopped by <operator>")
+    stopped = inspect()
+    assert "<h1>Review stopped</h1>" in stopped
+    assert "Stopped by &lt;operator&gt;" in stopped
+    assert resume_command not in stopped
+
+    gate_reason = "Required reviewer receipt did not record a result."
+    RunReceipts(recipe=prepared.plan.recipe, reasons=[gate_reason]).write(run)
+    run.update_state(status="failed", reason="The reviewer tool exited early.")
+    failed = inspect()
+    assert "<h1>Review failed</h1>" in failed
+    assert "The reviewer tool exited early." in failed
+    assert gate_reason in failed
+
+    run.update_state(status="done", reason=None)
+    unverified = inspect()
+    assert "<h1>Review could not be verified</h1>" in unverified
+    assert gate_reason in unverified
+    assert _request(server, f"/api/drafts?run={run.id}")[0] == 400
+
+    run.receipts.write_text("invalid JSON", encoding="utf-8")
+    assert "Stage receipts could not be read (<code>receipts.json</code>)" in inspect()
+    run.receipts.unlink()
+    assert "Stage receipts have not been saved (<code>receipts.json</code>)" in inspect()
 
 
 def test_browser_offers_inline_drafts_for_findings_beyond_the_saved_cap(
