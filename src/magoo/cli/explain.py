@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -11,6 +11,7 @@ from magoo.cli import options as opt
 from magoo.ui.console import console
 
 
+@opt.with_review_options
 def explain(
     recipe: opt.RecipeOpt = None,
     stage: Annotated[
@@ -24,42 +25,8 @@ def explain(
         ),
     ] = None,
     repo: opt.RepoOpt = Path("."),
-    tool: opt.Tool = None,
-    model: opt.Model = None,
-    effort: opt.Effort = None,
-    baseline_tool: opt.BaselineTool = None,
-    baseline_model: opt.BaselineModel = None,
-    baseline_effort: opt.BaselineEffort = None,
-    no_baseline: opt.NoBaseline = None,
-    challenge_tool: opt.ChallengeTool = None,
-    challenge_model: opt.ChallengeModel = None,
-    challenge_effort: opt.ChallengeEffort = None,
-    synthesizer_tool: opt.SynthesizerTool = None,
-    synthesizer_model: opt.SynthesizerModel = None,
-    synthesizer_effort: opt.SynthesizerEffort = None,
-    final_challenge_tool: opt.FinalChallengeTool = None,
-    final_challenge_model: opt.FinalChallengeModel = None,
-    final_challenge_effort: opt.FinalChallengeEffort = None,
-    seat: opt.ReviewerSeatOpt = None,
-    seat_options: opt.SeatOptions = None,
-    providers: opt.ProvidersOpt = None,
-    require_baseline_isolation: opt.RequireBaselineIsolation = None,
-    rigor: opt.Rigor = None,
-    lens: opt.Lens = None,
-    weight: opt.Weight = None,
-    instruction: opt.Instruction = None,
-    context: opt.Context = None,
-    no_auto_context: opt.NoAutoContext = False,
-    extra_repos: opt.ExtraRepos = None,
-    release_context: opt.ReleaseContextOpt = None,
-    min_priority: opt.MinPriority = None,
-    confidence: opt.Confidence = None,
-    max_findings: opt.MaxFindings = None,
-    verbosity: opt.VerbosityOpt = None,
-    post: opt.Post = None,
-    max_comments: opt.MaxComments = None,
-    timeout: opt.Timeout = None,
-    keep_worktree: opt.KeepWorktree = False,
+    *,
+    overrides: dict[str, Any],
 ) -> None:
     """Show effective resolved recipe, seats, reporting policy, and stage prompts."""
     from magoo.git.repo import GitError, get_repo_root
@@ -70,45 +37,6 @@ def explain(
         repo_root = get_repo_root(repo.resolve())
     except GitError:
         repo_root = repo.resolve()
-
-    overrides = opt.collect(
-        tool=tool,
-        model=model,
-        effort=effort,
-        baseline_tool=baseline_tool,
-        baseline_model=baseline_model,
-        baseline_effort=baseline_effort,
-        no_baseline=no_baseline,
-        challenge_tool=challenge_tool,
-        challenge_model=challenge_model,
-        challenge_effort=challenge_effort,
-        synthesizer_tool=synthesizer_tool,
-        synthesizer_model=synthesizer_model,
-        synthesizer_effort=synthesizer_effort,
-        final_challenge_tool=final_challenge_tool,
-        final_challenge_model=final_challenge_model,
-        final_challenge_effort=final_challenge_effort,
-        seat=seat,
-        seat_options=seat_options,
-        providers=providers,
-        require_baseline_isolation=require_baseline_isolation,
-        rigor=rigor,
-        lens=lens,
-        weight=weight,
-        instruction=instruction,
-        context=context,
-        no_auto_context=no_auto_context,
-        extra_repos=extra_repos,
-        release_context=release_context,
-        min_priority=min_priority,
-        confidence=confidence,
-        max_findings=max_findings,
-        verbosity=verbosity,
-        post=post,
-        max_comments=max_comments,
-        timeout=timeout,
-        keep_worktree=keep_worktree,
-    )
 
     try:
         tree = trusted_tree_for_head(repo_root)
