@@ -50,7 +50,9 @@ update the baseline and correctness reviewer to `gpt-6.2-sol` or
 Use `--tool cursor --model composer-2.5` for Cursor Composer 2.5 or
 `--tool cursor --model composer-2.5-fast` for its fast variant. Both use
 Cursor as their provider and run with model-default effort when selected
-over a recipe's model. Omit `--effort` and any per-seat effort for Composer.
+over a recipe's model. The plan shows when model-default effort applies. Omit
+`--effort` and any per-seat effort for Composer. In the browser, selecting a
+Cursor model from the catalog shows the effort levels that model supports.
 
 ## Per-run CLI options
 
