@@ -146,7 +146,7 @@ class Workspace:
         latest = []
         for run_id in reversed(store.run_ids(self.root)[-30:]):
             with contextlib.suppress(store.StoreError, ValueError):
-                state = self._run(run_id).read_state()
+                state = store.listed_run_state(self._run(run_id))
                 latest.append(
                     {
                         "id": run_id,
@@ -154,6 +154,7 @@ class Workspace:
                         "recipe": state.get("recipe", ""),
                         "status": state.get("status", "unknown"),
                         "ended": state.get("ended"),
+                        "resume_command": state.get("resume_command"),
                     }
                 )
         return latest

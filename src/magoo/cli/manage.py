@@ -60,21 +60,22 @@ def cmd_runs(
     rows = []
     for run_id in store.run_ids(root):
         folder = store.RunFolder(root, run_id)
-        state = folder.read_state()
+        state = store.listed_run_state(folder)
         counts: dict[str, int] = {}
         with contextlib.suppress(FindingError):
             counts = load_outcome(folder).counts()
-        rows.append(
-            {
-                "run": run_id,
-                "status": state.get("status", "unknown"),
-                "recipe": state.get("recipe", ""),
-                "target": state.get("target", ""),
-                "started": state.get("started", ""),
-                "counts": counts,
-                "run_dir": str(folder.path),
-            }
-        )
+        row = {
+            "run": run_id,
+            "status": state.get("status", "unknown"),
+            "recipe": state.get("recipe", ""),
+            "target": state.get("target", ""),
+            "started": state.get("started", ""),
+            "counts": counts,
+            "run_dir": str(folder.path),
+        }
+        if resume_command := state.get("resume_command"):
+            row["resume_command"] = resume_command
+        rows.append(row)
     if as_json:
         console.raw(json.dumps({"runs": rows}, indent=2))
         return
@@ -89,6 +90,8 @@ def cmd_runs(
             f"#{row['run']} [{row['status']}] {row['recipe']} · {row['target']}"
             + (f" ({c_str})" if c_str else "")
         )
+        if command := row.get("resume_command"):
+            console.hint(f"Resume with: {command}")
 
 
 def cmd_report(

@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -34,6 +40,7 @@ from magoo.recipes.loader import resolve_run_config
 from magoo.report import walk as walk_mod
 from magoo.targets import branch as branch_target
 from magoo.targets.base import PullRequestIdentity
+from magoo.ui.workspace import Workspace
 
 
 def _preflight(request: AskRequest, **_kwargs: object) -> api.PreflightReport:
@@ -249,6 +256,104 @@ def test_recipe_list_exposes_a_new_project_recipe_by_path(repo: Path, magoo_home
     shown = runner.invoke(app, ["recipe", "show", recipe_path, "-C", str(repo)])
     assert shown.exit_code == 0, shown.output
     assert "name: ci" in shown.stdout
+
+
+def test_run_listings_detect_a_worker_exit(
+    repo: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = store.create_run(repo)
+    store.write_json(run.plan, {})
+    store.EventLog(run.events, str(run.id)).emit(api.EventType.CONVERSATION_STARTED)
+    saved_journal = run.events.read_bytes()
+    ready = tmp_path / "worker-ready"
+    worker_code = """
+import os
+import sys
+from pathlib import Path
+from magoo import store
+
+run = store.RunFolder(Path(sys.argv[1]), int(sys.argv[2]))
+with store.run_lock(run, "review"):
+    run.update_state(status="running", pid=os.getpid())
+    Path(sys.argv[3]).touch()
+    sys.stdin.readline()
+    os._exit(7)
+"""
+    monkeypatch.setattr("magoo.ui.workspace.catalog.tools", lambda: [])
+    workspace = Workspace(repo)
+    cli = CliRunner()
+    command = ["runs", "-C", str(repo)]
+    source = Path(__file__).resolve().parents[1] / "src"
+    with subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(repo), str(run.id), str(ready)],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(source)},
+    ) as worker:
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and worker.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists(), "The review worker did not acquire its lock."
+            active = cli.invoke(app, [*command, "--json"])
+            assert active.exit_code == 0, active.output
+            active_row = json.loads(active.stdout)["runs"][0]
+            assert active_row["status"] == "running"
+            assert "resume_command" not in active_row
+            assert workspace.runs()[0]["status"] == "running"
+            _, stderr = worker.communicate(input="exit\n", timeout=10)
+            assert worker.returncode == 7, stderr
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+
+    interrupted = cli.invoke(app, [*command, "--json"])
+    assert interrupted.exit_code == 0, interrupted.output
+    interrupted_row = json.loads(interrupted.stdout)["runs"][0]
+    assert interrupted_row["status"] == "interrupted"
+    resume_command = f"magoo resume {run.id}"
+    assert interrupted_row["resume_command"] == resume_command
+    assert resume_command in cli.invoke(app, command).output
+    browser_run = workspace.runs()[0]
+    assert browser_run["status"] == "interrupted"
+    assert browser_run["resume_command"] == resume_command
+    assert run.read_state()["status"] == "running"
+    assert run.events.read_bytes() == saved_journal
+
+
+def test_review_start_retries_while_a_status_probe_holds_the_lock(
+    repo: Path, magoo_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = store.create_run(repo)
+    probing = Event()
+    release_probe = Event()
+    probe_released = Event()
+
+    def probe() -> None:
+        with store.run_lock(run, "review"):
+            probing.set()
+            assert release_probe.wait(timeout=5)
+        probe_released.set()
+
+    def release_on_retry(_seconds: float) -> None:
+        release_probe.set()
+        assert probe_released.wait(timeout=5)
+
+    monkeypatch.setattr(store, "sleep", release_on_retry)
+
+    @store.lock_review
+    def resume(folder: store.RunFolder) -> int:
+        return folder.id
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending_probe = pool.submit(probe)
+        try:
+            assert probing.wait(timeout=5)
+            assert resume(run) == run.id
+        finally:
+            release_probe.set()
+        pending_probe.result(timeout=5)
 
 
 def test_runs_report_note_dismiss_explain_recipe_and_setup(

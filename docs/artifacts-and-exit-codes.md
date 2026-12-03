@@ -4,7 +4,9 @@ Every run is stored sequentially per repository under
 `$MAGOO_HOME/projects/<repo>-<hash>/runs/<N>/` (defaulting to
 `~/.magoo/projects/...`). Runs can be listed with `magoo runs`, inspected with
 `magoo report <N|last>`, resumed with `magoo resume <N>`, and referenced as
-follow-up baselines via `--prior <N|last>`.
+follow-up baselines via `--prior <N|last>`. If the worker exits before recording a
+final state, run listings display `interrupted` and the resume command. Resume
+reuses completed stages recorded in the journal.
 
 ## Run directory layout
 

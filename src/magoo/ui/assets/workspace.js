@@ -461,6 +461,11 @@ function showRuns(runs) {
     const detail = document.createElement("p");
     detail.className = "muted";
     detail.textContent = [run.recipe, run.status, run.ended].filter(Boolean).join(" · ");
+    if (run.resume_command) {
+      const command = document.createElement("code");
+      command.textContent = run.resume_command;
+      detail.append(" · Resume with ", command);
+    }
     info.append(heading, detail);
     const actions = document.createElement("div");
     actions.className = "actions";

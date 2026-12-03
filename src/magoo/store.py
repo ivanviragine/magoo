@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from crossby.api import ConversationEvent, EventType
@@ -38,6 +39,10 @@ _SKIPPED_DIRS = frozenset(
 
 class StoreError(RuntimeError):
     """A run or its files cannot be found or read."""
+
+
+class RunLockBusyError(StoreError):
+    """Another process holds the run operation lock."""
 
 
 P = ParamSpec("P")
@@ -214,22 +219,52 @@ def find_run(root: Path, reference: str | int = "last") -> RunFolder:
 
 
 @contextlib.contextmanager
-def run_lock(run: RunFolder, operation: str) -> Iterator[None]:
-    """Hold a process lock for one operation on a saved run."""
+def run_lock(run: RunFolder, operation: str, *, wait_seconds: float = 0) -> Iterator[None]:
+    """Hold a process lock, optionally waiting briefly for contention to clear."""
+    deadline = monotonic() + wait_seconds
     with (run.path / f".{operation}.lock").open("a", encoding="utf-8") as handle:
-        try:
-            if sys.platform == "win32":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        while True:
+            try:
+                if sys.platform == "win32":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise RunLockBusyError(
+                        f"Run #{run.id} already has an active {operation} operation."
+                    ) from None
+                sleep(min(remaining, 0.01))
             else:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                raise
-            raise StoreError(
-                f"Run #{run.id} already has an active {operation} operation."
-            ) from None
+                break
         yield
+
+
+def listed_run_state(run: RunFolder) -> dict[str, Any]:
+    """Show an abandoned running state as interrupted without rewriting it."""
+    state = run.read_state()
+    if state.get("status") != "running":
+        return state
+    try:
+        with run_lock(run, "review"):
+            state = run.read_state()
+            if state.get("status") == "running":
+                return {
+                    **state,
+                    "status": "interrupted",
+                    "resume_command": f"magoo resume {run.id}",
+                }
+    except RunLockBusyError:
+        # The worker may have recorded a terminal state since the initial read.
+        return run.read_state()
+    except OSError:
+        # An inaccessible lock cannot establish that the worker exited.
+        return state
+    return state
 
 
 def lock_review(
@@ -239,7 +274,8 @@ def lock_review(
 
     @wraps(fn)
     def locked(run: RunFolder, /, *args: P.args, **kwargs: P.kwargs) -> T:
-        with run_lock(run, "review"):
+        # A status probe holds this lock only while it re-reads state.json.
+        with run_lock(run, "review", wait_seconds=0.25):
             return fn(run, *args, **kwargs)
 
     return locked
