@@ -34,6 +34,28 @@ from magoo.targets.base import PullRequestIdentity
 StageReceipt = BaselineReceipt | ReviewerReceipt | ChallengerReceipt | ReconcilerReceipt
 
 
+def token_usage_lines(usage: dict[str, Any]) -> list[str]:
+    """Render reported counts and per-metric coverage for each tool."""
+    labels = {
+        "input_tokens": "input",
+        "output_tokens": "output",
+        "cached_tokens": "cached",
+        "total_tokens": "total",
+    }
+    lines = []
+    for tool, group in usage.get("tokens_by_tool", {}).items():
+        metrics = []
+        for field, label in labels.items():
+            value = group.get(field)
+            shown = "unavailable"
+            if value is not None:
+                covered = group["reported_turns"][field]
+                shown = f"{value:,} ({covered}/{group['turns']} turns)"
+            metrics.append(f"{label} {shown}")
+        lines.append(f"Reported tokens · {tool} · " + ", ".join(metrics))
+    return lines
+
+
 def _esc(value: object) -> str:
     return html.escape(str(value))
 
@@ -567,6 +589,8 @@ def render_html(
             f"<p class='muted'>{_esc(usage['count'])} sessions · "
             f"{_esc(usage['session_seconds'])}s model time{cost_text}</p>"
         )
+    for line in token_usage_lines(usage or {}):
+        parts.append(f"<p class='muted'>{_esc(line)}</p>")
     parts.append("</div>")
     if trusted:
         parts.append(

@@ -118,6 +118,12 @@ Findings include the location, trigger, impact, and suggested action.
 
 ## More ways to use Magoo
 
+Review reports show provider-reported input, output, cache, and total token counts
+by tool. Each metric shows how many turns reported it, including failed attempts.
+Missing counts are unavailable and reported zeros stay zero. Cache counts retain
+the tool's accounting semantics. `report.json` includes these values under
+`usage.tokens_by_tool`.
+
 - **Tune a review.** Use `-r quick` for medium-effort turns and concise findings,
   or set `--tool`, `--model`, and `--effort` on the command line.
   [Configuration and recipes](https://github.com/ivanviragine/magoo-pr/blob/main/docs/configuration.md)

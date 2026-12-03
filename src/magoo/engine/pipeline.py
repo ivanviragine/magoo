@@ -2492,12 +2492,22 @@ def session_usage_summary(run: store.RunFolder) -> dict[str, Any]:
     cost = 0.0
     cost_tools: set[str] = set()
     families: list[str] = []
+    tokens: dict[str, dict[str, Any]] = {}
     for event in store.read_events(run.events):
         if event.type is EventType.TURN_FINISHED and event.data.get("status") != "refused":
             count += 1
             seconds += float(event.data.get("duration_seconds") or 0.0)
             usage = event.data.get("usage") or {}
             prov = event.data.get("provenance") or {}
+            tool = prov.get("tool") or "unknown"
+            group = tokens.setdefault(tool, {"turns": 0, "reported_turns": {}})
+            group["turns"] += 1
+            for field in ("input_tokens", "output_tokens", "cached_tokens", "total_tokens"):
+                value = usage.get(field)
+                group.setdefault(field, None)
+                if value is not None:
+                    group[field] = (group[field] or 0) + value
+                    group["reported_turns"][field] = group["reported_turns"].get(field, 0) + 1
             if usage.get("reported_cost_usd") is not None:
                 cost += float(usage["reported_cost_usd"])
                 if prov.get("tool"):
@@ -2512,4 +2522,5 @@ def session_usage_summary(run: store.RunFolder) -> dict[str, Any]:
         "reported_cost_usd": round(cost, 4) if cost_tools else None,
         "cost_reported_by": sorted(cost_tools),
         "families": [routes.display(f) for f in families],
+        "tokens_by_tool": tokens,
     }

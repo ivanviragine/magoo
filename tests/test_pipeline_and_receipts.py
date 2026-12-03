@@ -53,6 +53,45 @@ def _preflight(request: AskRequest, **_kwargs: object) -> api.PreflightReport:
     )
 
 
+def test_token_summary_covers_failed_attempts_and_partial_fields(
+    repo_with_branch: Path, magoo_home: Path
+) -> None:
+    from magoo.report.browser import token_usage_lines
+
+    run = store.create_run(repo_with_branch)
+    log = store.EventLog(run.events, "test")
+    log.emit(
+        EventType.TURN_FINISHED,
+        turn="retry",
+        status="failed",
+        provenance={"tool": "codex"},
+        usage={"input_tokens": 100, "cached_tokens": 90},
+    )
+    log.emit(
+        EventType.TURN_FINISHED,
+        turn="retry",
+        status="succeeded",
+        provenance={"tool": "codex"},
+        usage={"input_tokens": 200, "output_tokens": 0},
+    )
+    log.emit(EventType.MESSAGE_COMMITTED, turn="retry", usage={"input_tokens": 200})
+    log.emit(EventType.TURN_FINISHED, turn="legacy", status="failed", provenance={"tool": "codex"})
+    usage = pipeline.session_usage_summary(run)
+    group = usage["tokens_by_tool"]["codex"]
+    assert group == {
+        "turns": 3,
+        "input_tokens": 300,
+        "output_tokens": 0,
+        "cached_tokens": 90,
+        "total_tokens": None,
+        "reported_turns": {"input_tokens": 2, "output_tokens": 1, "cached_tokens": 1},
+    }
+    assert token_usage_lines(usage) == [
+        "Reported tokens · codex · input 300 (2/3 turns), output 0 (1/3 turns), "
+        "cached 90 (1/3 turns), total unavailable"
+    ]
+
+
 def _ok_result(
     request: AskRequest,
     payload: dict[str, Any],
@@ -65,7 +104,14 @@ def _ok_result(
         status=AskStatus.SUCCEEDED,
         output=output,
         duration_seconds=1.2,
-        usage=UsageReport(tool_steps=tool_steps, reported_cost_usd=0.05, source="test"),
+        usage=UsageReport(
+            input_tokens=1000,
+            output_tokens=0,
+            cached_tokens=900,
+            tool_steps=tool_steps,
+            reported_cost_usd=0.05,
+            source="test",
+        ),
         provenance=CliProvenance(
             tool=request.backend.tool,
             installed_version="1.0.0",
@@ -372,6 +418,12 @@ def test_quick_recipe_runs_every_phase_even_with_no_findings(
     assert "<h1>No open findings reported</h1>" in report
     assert "<div class='markdown'><h1>Baseline Review (Blind)</h1>" in report
     assert "<h2>No concerns</h2>\n<p>No issues found.</p>" in report
+    assert "Reported tokens · claude" in report
+    assert "total unavailable" in report
+    assert "Reported tokens · claude" in run_folder.report_md.read_text()
+    summary = json.loads(run_folder.report_json.read_text())["usage"]["tokens_by_tool"]
+    assert summary["claude"]["output_tokens"] == 0
+    assert summary["claude"]["total_tokens"] is None
 
 
 def test_deep_recipe_parallel_lenses_and_resume_after_partial_failure(
