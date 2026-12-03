@@ -38,12 +38,12 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html { scroll-padding-top: 16px; }
+html { font-size: 17px; scroll-padding-top: 16px; }
 body {
   margin: 0;
   background: var(--canvas);
   color: var(--ink);
-  font: 15px/1.55 system-ui, sans-serif;
+  font: 1rem/1.55 system-ui, sans-serif;
   overflow-wrap: anywhere;
 }
 h1, h2, h3, h4, p { margin: 0; }

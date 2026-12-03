@@ -92,6 +92,7 @@ _ASSETS = {
     "/workspace.css": ("magoo.ui", "workspace.css", "text/css"),
     "/workspace.js": ("magoo.ui", "workspace.js", "text/javascript"),
     "/markdown.css": ("magoo.report", "markdown.css", "text/css"),
+    "/magoo-logo.png": ("magoo.ui", "magoo-logo.png", "image/png"),
 }
 _MAX_BODY = 512 * 1024
 
@@ -172,7 +173,12 @@ class _Handler(BaseHTTPRequestHandler):
         embedded: bool = False,
     ) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        full_content_type = (
+            f"{content_type}; charset=utf-8"
+            if content_type.startswith("text/") or content_type == "application/json"
+            else content_type
+        )
+        self.send_header("Content-Type", full_content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -187,8 +193,9 @@ class _Handler(BaseHTTPRequestHandler):
         elif content_type == "text/html":
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; frame-src 'self'",
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+                "connect-src 'self'; base-uri 'none'; form-action 'none'; "
+                "frame-ancestors 'none'; frame-src 'self'",
             )
         self.end_headers()
         self.wfile.write(body)

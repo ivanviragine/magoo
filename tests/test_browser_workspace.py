@@ -762,3 +762,22 @@ def test_browser_discuss_and_apply_official_revision_rechecks_gate_and_invalidat
     assert drafts_after["comments"][0]["priority"] == "P2"
     assert drafts_after["comments"][0]["preselected"] is False
     assert drafts_after["discussions"]["F1"][-1]["applied"] is True
+
+
+def test_logo_asset_served_and_permitted_by_csp(server: ReviewServer) -> None:
+    headers: dict[str, str] = {}
+    status, html = _request(server, "/", token=False, response_headers=headers)
+    assert status == 200
+    assert "/magoo-logo.png" in html
+    assert "img-src 'self'" in headers.get("Content-Security-Policy", "")
+
+    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+    try:
+        connection.request("GET", "/magoo-logo.png", headers={"Host": server.host})
+        response = connection.getresponse()
+        body = response.read()
+        assert response.status == 200
+        assert response.getheader("Content-Type") == "image/png"
+        assert body.startswith(b"\x89PNG\r\n\x1a\n")
+    finally:
+        connection.close()
