@@ -1,5 +1,6 @@
 ---
 name: magoo-recipe
+license: MIT
 description: >
   Design, write, customize, or debug Magoo code-review YAML recipes. Use when the user
   wants to configure built-in recipe defaults, create a custom Magoo recipe, or

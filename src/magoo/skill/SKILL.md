@@ -1,5 +1,6 @@
 ---
 name: magoo
+license: MIT
 description: >
   Run a repeatable, multi-tool code review with independent challenges to proposed findings using Magoo on local changes,
   a branch, a pull request, or a stash. Magoo itself orchestrates blind baseline,
