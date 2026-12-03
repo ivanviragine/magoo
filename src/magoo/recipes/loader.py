@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+from collections.abc import Iterable
 from importlib import resources
 from pathlib import Path
 from typing import Any, TypeVar
@@ -445,21 +446,23 @@ def resolve_run_config(
     recipe = loaded.recipe
     recipe_source = loaded.source
     recipe_model_source = "recipe"
+    saved_backend_defaults: starter_defaults.StarterDefaults | None = None
+    configured_provider_limit: tuple[str, ...] | None = None
     if loaded.source == BUILTIN_SOURCE:
         try:
             saved_defaults = starter_defaults.read(user_home or magoo_home())
             if loaded.name in saved_defaults:
-                defaults = starter_defaults.StarterDefaults.model_validate(
+                saved_backend_defaults = starter_defaults.StarterDefaults.model_validate(
                     saved_defaults[loaded.name]
                 )
-                recipe = starter_defaults.apply(recipe, defaults)
-                allowed = set(defaults.providers)
-                for limit in (user_cfg.get("providers"), project_cfg.get("providers")):
-                    if limit is not None:
-                        allowed.intersection_update(
-                            str(company).strip().lower() for company in limit
-                        )
-                recipe = recipe.model_copy(update={"providers": tuple(sorted(allowed))})
+                recipe = starter_defaults.apply(recipe, saved_backend_defaults)
+                configured_provider_limit = _intersect_provider_limits(
+                    user_cfg.get("providers"), project_cfg.get("providers")
+                )
+                allowed = _intersect_provider_limits(
+                    saved_backend_defaults.providers, configured_provider_limit
+                )
+                recipe = recipe.model_copy(update={"providers": allowed})
                 # A saved null effort deliberately uses the selected model's default.
                 user_cfg = {**user_cfg, "effort": None}
                 recipe_source += " with personal defaults"
@@ -583,6 +586,9 @@ def resolve_run_config(
         recipe_source=recipe_source,
         settings={"recipe": recipe_source},
         model_sources=model_sources,
+        provider_overrides=_provider_overrides(
+            loaded.name, recipe, saved_backend_defaults, explicit, configured_provider_limit
+        ),
         context_sources=context_sources,
     )
     try:
@@ -651,6 +657,52 @@ def parse_seat_spec(spec: str, index: int = 1) -> ReviewerSeat:
         )
     except ValidationError as exc:
         raise ConfigError(f"Invalid --seat spec `{spec}`: {_format_validation_error(exc)}") from exc
+
+
+def _intersect_provider_limits(*limits: Iterable[str] | None) -> tuple[str, ...] | None:
+    sets = [
+        {str(company).strip().lower() for company in limit} for limit in limits if limit is not None
+    ]
+    return tuple(sorted(set.intersection(*sets))) if sets else None
+
+
+def _provider_overrides(
+    profile: str,
+    recipe: Recipe,
+    saved: starter_defaults.StarterDefaults | None,
+    explicit: dict[str, Any],
+    configured_limit: tuple[str, ...] | None,
+) -> dict[str, tuple[str, ...] | None]:
+    """Use configured policy for explicitly changed seats in a saved setup."""
+    if saved is None or "providers" in explicit:
+        return {}
+
+    stage_overrides = {
+        "baseline": "baseline",
+        "challenger": "challenge",
+        "synthesizer": "synthesizer",
+        "final-challenge": "final_challenge",
+    }
+    global_override = bool(explicit.get("tool") or explicit.get("model"))
+    overrides = {}
+    for seat_id, seat in starter_defaults.seats_for(recipe).items():
+        stage = stage_overrides.get(seat_id)
+        if stage:
+            requested = (
+                global_override or explicit.get(f"{stage}_tool") or explicit.get(f"{stage}_model")
+            )
+        else:
+            requested = global_override or explicit.get("seat")
+        if not requested:
+            continue
+        prior = saved.seats.get(seat_id)
+        if prior is None:
+            overrides[seat_id] = configured_limit
+            continue
+        prior_model = prior.model or model_defaults.default_model(profile, prior.tool.value)
+        if (seat.tool, seat.model) != (prior.tool.value, prior_model):
+            overrides[seat_id] = configured_limit
+    return overrides
 
 
 def _parse_providers_override(raw: list[str]) -> tuple[str, ...] | None:

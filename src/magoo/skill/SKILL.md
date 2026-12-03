@@ -24,8 +24,10 @@ the session.
 ## Set up review defaults
 
 `magoo setup` installs both skills and opens the built-in recipe configurator in a
-terminal. For agent-assisted setup, run `magoo setup --preview` to see installed
-tools, available model IDs, proposed seats, and provider routes. Check the selected
+terminal. The editor can assign one backend to all seats in a recipe or edit
+individual stages and reviewers. For agent-assisted setup, run
+`magoo setup --preview` to see installed tools, available model IDs, proposed
+seats, and provider routes. Check the selected
 recipe's source with `magoo explain`. When it says `built-in starter`, start by
 helping the user choose personal defaults for future reviews.
 
