@@ -366,15 +366,6 @@ def _review_evidence(
             )
     if outcome is not None:
         parts.append(_list("Release checks", outcome.release_checks))
-        parts.append(
-            _list(
-                "Held back by reporting policy",
-                [
-                    f"{h.finding.id} · {h.finding.priority} · {h.finding.title} · {h.reason}"
-                    for h in outcome.held_back
-                ],
-            )
-        )
         parts.append(_list("Refuted, unconfirmed, and dropped candidates", outcome.dropped))
         for item in outcome.disagreements:
             positions = "".join(
@@ -540,6 +531,7 @@ def render_html(
     show_drafts = trusted and plan.target.kind == "pr"
     counts = outcome.counts() if outcome else {}
     open_count = sum(counts.values())
+    held_back = outcome.held_back if outcome else []
     blocking = counts.get("P0", 0) + counts.get("P1", 0)
     count_labels = " · ".join(f"{n} open {priority}" for priority, n in counts.items() if n)
     if not trusted:
@@ -550,6 +542,8 @@ def render_html(
     elif open_count:
         noun = "finding" if open_count == 1 else "findings"
         heading, badge = f"{open_count} open {noun}", "Review gates passed"
+    elif held_back:
+        heading, badge = "No open findings met the reporting policy", "Review gates passed"
     else:
         heading, badge = "No open findings reported", "Review gates passed"
     if trusted and not plan.requires_full_phases:
@@ -582,6 +576,11 @@ def render_html(
         f"<p class='gate'>{badge}</p>" if badge else "",
         f"<p class='incomplete'>{_esc(incomplete_reason)}</p>" if incomplete_reason else "",
     ]
+    if held_back:
+        noun = "finding" if len(held_back) == 1 else "findings"
+        parts.append(
+            f"<p><a href='#held-back'>{len(held_back)} {noun} held back by reporting policy</a></p>"
+        )
     if usage and usage.get("count"):
         cost = usage.get("reported_cost_usd")
         cost_text = f" · ${cost:.2f} reported" if cost is not None else ""
@@ -659,6 +658,13 @@ def render_html(
         parts.append("</div>")
     elif trusted:
         parts.append("<p class='muted'>No open findings reported.</p>")
+    if held_back:
+        reasons = [
+            f"{item.finding.id} · {item.finding.priority} · {item.finding.title} · {item.reason}"
+            for item in held_back
+        ]
+        details = _list("Held back by reporting policy", reasons)
+        parts.append(f"<section id='held-back'>{details}</section>")
     if trusted:
         parts.append("</div></details>")
     parts.append(_review_evidence(run, receipts, outcome))

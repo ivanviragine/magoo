@@ -1746,9 +1746,10 @@ def _persist_outcome_artifacts(
     store.write_json(
         run.classification_json,
         {
-            "schema_version": 2,
+            "schema_version": 3,
             "status": outcome.status,
-            "findings": [f.model_dump(mode="json") for f in outcome.raw_findings],
+            "findings": [f.model_dump(mode="json") for f in outcome.findings],
+            "raw_findings": [f.model_dump(mode="json") for f in outcome.raw_findings],
             "release_checks": outcome.release_checks,
             "dropped": outcome.dropped,
         },
