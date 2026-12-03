@@ -1,64 +1,51 @@
 # Magoo PR
 
-**Pull request review with independent challenges to proposed findings, powered by Crossby.**
+**Review local changes and pull requests with headless Claude Code, Codex, Cursor, and Antigravity CLI.**
+
+Magoo runs your installed coding-agent CLIs through Crossby. In a single review,
+you can use Codex for correctness, Claude Code for security, and a separate
+session to challenge the findings. Pick a built-in recipe or assign a review
+lens, tool, model, and supported reasoning effort to each reviewer.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/ivanviragine/magoo-pr/main/docs/images/magoo-pr.jpeg"
      width="400" alt="Magoo PR mascot inspecting code with a magnifying glass">
 </p>
 
-## Review from your coding agent
+## Quick start
 
-You’ll need Python 3.11+, Git, and a supported AI CLI signed in to its provider.
-For GitHub PRs and posting comments, also sign in with `gh auth login`. From
-your Git checkout:
+You’ll need Python 3.11+, Git, and at least one supported AI CLI signed in to
+its provider. Use `gh auth login` for GitHub PRs and posting comments.
+Run these commands from your Git checkout.
 
 ```bash
 uv tool install magoo-pr
-magoo setup
+magoo tools
+magoo local --staged
 ```
 
-`magoo setup` proposes tools, models, and effort for the built-in recipes and
-lets you edit any seat. The bundled Magoo skills can guide you through those
-choices in your coding agent. Use `magoo setup --review-defaults` to open
-just the recipe editor.
+Use `magoo tools` to see available CLIs, models, and effort levels. Run
+`magoo setup --review-defaults` to customize the built-in recipes, including
+the tool, model, and effort for each stage.
 
-Open or reload the project in your coding agent and ask:
+## Choose reviewers for your changes
 
-> Use the Magoo skill to review my staged changes. Show me the reviewer plan before running.
-
-The `magoo` skill can review local edits, branches, stashes, or PRs. It previews
-the reviewers and which providers receive the code, runs the approved plan,
-and reports the findings in your session. Ask it to recheck your fixes or
-preview comments before posting to GitHub.
-
-Preview the plan to see which providers receive the diff and what repository
-access each reviewer gets. Use a provider allowlist when the code may go only
-to particular companies. Review reports and drafts are stored locally and
-can include code excerpts. See [Trust and isolation](https://github.com/ivanviragine/magoo-pr/blob/main/docs/trust-and-isolation.md)
-before reviewing sensitive code.
-
-Use `$magoo` in Codex, `/magoo` in Claude Code or Antigravity CLI, or name the
-skill in your prompt. `magoo-recipe` helps you customize reviewer roles, models,
-and provider limits. To install for one host, use `magoo setup --tool codex`
-(also `claude`, `antigravity`, `cursor`, or `copilot`). Add `--global` to
-install into your account’s skill directories. After upgrading, rerun setup
-with `--force` if you want to replace the installed skill files.
-
-## Review in the browser
+With Codex and Claude Code installed, you can review the same staged diff
+through two lenses at different effort levels.
 
 ```bash
-magoo ui
+magoo local --staged \
+  --seat correctness:codex::medium \
+  --seat security:claude::high
 ```
 
-Paste a PR link or enter its number, choose a recipe, preview the plan, and
-start the review. Use **New review** to run another PR in its own tab. Each tab
-shows its own progress and can be stopped independently. After a review finishes,
-open its report in the workspace or choose **Post to GitHub**. Keep, edit, or
-copy drafts, then preview and confirm one GitHub review.
-Use **Recipes** to read existing YAML or save a project draft from a template.
+This example uses each CLI’s default model. Use
+`--seat LENSES:TOOL:MODEL:EFFORT` to select a model for a reviewer. You can
+also set `--tool`, `--model`, and `--effort` across a run or save your choices
+in a recipe.
+[Configuration and recipes](https://github.com/ivanviragine/magoo-pr/blob/main/docs/configuration.md)
 
-## Review from the terminal
+## Review a pull request
 
 To review a PR from the terminal, pass its URL.
 
@@ -89,11 +76,12 @@ For a guided setup, run `magoo start`, select **Pull request**, and paste the
 link. After choosing a recipe, use **Change global tool / model / effort**
 to customize the run before you confirm it.
 
-## What does `magoo check` do?
+## Preview a review
 
-`magoo check` is an optional preview. It resolves the PR and shows which
-recipe, tools, models, and providers Magoo will use. It flags configuration
-problems and stops before starting any AI review sessions.
+`magoo check` shows the recipe, lenses, tools, models, effort levels, and
+providers Magoo will use for a local change or PR. It also shows what
+repository access each reviewer gets and flags configuration problems before
+any AI review sessions start.
 
 ```bash
 magoo check pr https://github.com/OWNER/REPO/pull/123 --post draft
@@ -102,11 +90,48 @@ magoo check pr https://github.com/OWNER/REPO/pull/123 --post draft
 Use the `magoo pr ... --plan ...` command it prints to require the review
 inputs and settings to match the preview.
 
+Use a provider allowlist when the code may go only to particular companies.
+Review reports and drafts are stored locally and can include code excerpts.
+[Trust and isolation](https://github.com/ivanviragine/magoo-pr/blob/main/docs/trust-and-isolation.md)
+
+## Review in the browser
+
+```bash
+magoo ui
+```
+
+Paste a PR link or enter its number, choose a recipe, preview the plan, and
+start the review. Use **New review** to run another PR in its own tab. Each tab
+shows its own progress and can be stopped independently. After a review finishes,
+open its report in the workspace or choose **Post to GitHub**. Keep, edit, or
+copy drafts, then preview and confirm one GitHub review.
+Use **Recipes** to read existing YAML or save a project draft from a template.
+
+## Optional coding-agent skills
+
+Install the bundled skills to start a Magoo review or configure a recipe
+from an existing coding-agent session.
+
+```bash
+magoo setup --skills-only
+```
+
+Open or reload the project in your coding agent and ask it to review your
+staged changes with the Magoo skill and show the reviewer plan before running.
+The skill runs the same Magoo commands and reports the findings in your
+session. Ask it to recheck your fixes or preview comments before posting to
+GitHub.
+
+Use `$magoo` in Codex, `/magoo` in Claude Code or Antigravity CLI, or name the
+skill in your prompt. `magoo-recipe` helps you customize reviewer roles, models,
+and provider limits. To install for one host, add `--tool codex` (or
+`claude`, `antigravity`, `cursor`, or `copilot`). Add `--global` to install
+into your account’s skill directories or `--force` to replace installed skill
+files after an upgrade.
+
 ## How Magoo reviews
 
-Magoo uses Crossby to run Codex, Claude Code, Antigravity CLI, Cursor, Copilot,
-or OpenCode. A recipe assigns tools and models to review stages and specialist
-lenses, so one PR can get independent perspectives from different providers.
+Crossby also supports GitHub Copilot CLI and OpenCode as Magoo review backends.
 [Crossby](https://github.com/ivanviragine/crossby)
 
 Every review starts with a blind, diff-only baseline and a lens-focused pass.
