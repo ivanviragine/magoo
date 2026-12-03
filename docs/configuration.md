@@ -68,6 +68,19 @@ over a recipe's model. The plan shows when model-default effort applies. Omit
 `--effort` and any per-seat effort for Composer. In the browser, selecting a
 Cursor model from the catalog shows the effort levels that model supports.
 
+### Review timeouts
+
+Bundled recipes size the per-turn timeout automatically, including when you
+save tool choices with `magoo setup`. The baseline is 10 minutes for `quick`,
+15 for `standard` and `ci`, 20 for `deep`, and 25 for `paranoid`. Magoo adds
+12 seconds per KiB of the resolved UTF-8 diff, rounding the added time up to
+whole seconds. The total is capped at 90 minutes. `magoo check` shows the
+effective budget, which is saved in the plan and reused on resume.
+
+A personal, project, or explicitly selected recipe file uses its fixed
+`turn_timeout` (15 minutes if omitted). `--timeout SECONDS` sets a fixed
+budget for any recipe and accepts up to 21,600 seconds.
+
 ## Per-run CLI options
 
 The same review options work on `pr`, `branch`, `local`, and `stash` and on their

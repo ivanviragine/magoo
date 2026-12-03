@@ -232,6 +232,7 @@ class ResolvedRunConfig(BaseModel):
     recipe: Recipe
     recipe_name: str = DEFAULT_RECIPE
     recipe_source: str = "built-in starter"
+    auto_turn_timeout: bool = False
     instruction: list[str] = Field(default_factory=list)
     weight: list[str] = Field(default_factory=list)
     scoped_lenses: list[str] = Field(default_factory=list)

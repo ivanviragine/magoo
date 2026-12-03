@@ -7,6 +7,7 @@ import hashlib
 import json
 import tempfile
 from collections.abc import Callable, Mapping
+from math import ceil
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,8 @@ from magoo.targets.ci import CIStatus
 FULL_PHASES_VERSION = 3
 PLAN_VERSION = FULL_PHASES_VERSION
 ATTEMPTS_PER_TURN = 2
+_AUTO_TIMEOUT_SECONDS_PER_KIB = 12
+_AUTO_TIMEOUT_CEILING_SECONDS = 90 * 60
 READ_ONLY = frozenset({RestrictionChannel.FILE_EDITS, RestrictionChannel.SHELL_WRITES})
 MCP_FILE = ".mcp.json"
 _MATERIAL_FIELDS = ("intent", "patch", "files", "omissions", "untracked", "ci_snapshot")
@@ -96,6 +99,7 @@ class Plan(_Model):
     provider_overrides: dict[str, list[str] | None] = Field(default_factory=dict)
     require_baseline_isolation: bool = False
     turn_timeout: float
+    auto_turn_timeout: bool = False
     max_sessions: int
     prior: int | None = None
     scoped_lenses: list[str] = Field(default_factory=list)
@@ -467,6 +471,11 @@ def build_plan(
     recipe = config.recipe
     if recipe.baseline is None or recipe.combine_challenge_and_classify:
         raise PlanError("A review plan requires the baseline, challenger, and synthesizer.")
+    diff_bytes = target.diff.encode("utf-8")
+    turn_timeout = recipe.turn_timeout
+    if config.auto_turn_timeout:
+        extra_seconds = ceil(len(diff_bytes) * _AUTO_TIMEOUT_SECONDS_PER_KIB / 1024)
+        turn_timeout = min(turn_timeout + extra_seconds, _AUTO_TIMEOUT_CEILING_SECONDS)
     preflight = preflight or api.preflight
     prior_run = _resolve_prior(repo_root, prior)
     refusals: list[str] = []
@@ -546,13 +555,13 @@ def build_plan(
                 model_source=config.audit.model_sources.get(seat_id),
                 lenses=lenses,
                 root=repo_root,
-                timeout=recipe.turn_timeout,
+                timeout=turn_timeout,
                 preflight=preflight,
                 env=env,
                 home=home,
                 refusals=refusals,
                 has_extra_repos=bool(config.extra_repos or seat.skills or seat.mcp)
-                or len(target.diff.encode("utf-8")) > MAX_INLINE_DIFF_BYTES,
+                or len(diff_bytes) > MAX_INLINE_DIFF_BYTES,
                 require_baseline_isolation=config.require_baseline_isolation,
             )
         )
@@ -591,7 +600,7 @@ def build_plan(
         slug=target.slug,
         base=target.base,
         files_changed=len(target.files),
-        diff_sha256=store.sha256(target.diff.encode("utf-8")),
+        diff_sha256=store.sha256(diff_bytes),
         checkout_revision=target.checkout_ref,
         base_revision=target.trusted_source.revision,
         material_digest=_digest(_canonical_material(capture_target_material(target))),
@@ -624,7 +633,8 @@ def build_plan(
             for seat, limit in provider_overrides.items()
         },
         require_baseline_isolation=config.require_baseline_isolation,
-        turn_timeout=recipe.turn_timeout,
+        turn_timeout=turn_timeout,
+        auto_turn_timeout=config.auto_turn_timeout,
         max_sessions=len(seats) * ATTEMPTS_PER_TURN,
         prior=prior_run,
         scoped_lenses=list(config.scoped_lenses),
@@ -708,7 +718,10 @@ def render_plan(plan: Plan) -> str:
     lines.append(f"Companies on route: {companies}")
     if plan.require_baseline_isolation:
         lines.append("Baseline read isolation: required (reads outside workspace must be enforced)")
-    lines.append(f"Max sessions: {plan.max_sessions} (turn timeout {int(plan.turn_timeout)}s)")
+    timeout_mode = " automatic" if plan.auto_turn_timeout else ""
+    lines.append(
+        f"Max sessions: {plan.max_sessions} (turn timeout {plan.turn_timeout:g}s{timeout_mode})"
+    )
     max_comments = plan.reporting.get("max_comments")
     cap = f" (up to {max_comments} comments)" if max_comments and plan.post != "never" else ""
     lines.append(f"GitHub delivery: {plan.post}{cap}")

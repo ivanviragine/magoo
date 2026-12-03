@@ -596,6 +596,7 @@ def resolve_run_config(
             recipe=recipe,
             recipe_name=loaded.name,
             recipe_source=recipe_source,
+            auto_turn_timeout=loaded.source == BUILTIN_SOURCE and "timeout" not in explicit,
             instruction=list(explicit.get("instruction") or []),
             weight=weight,
             scoped_lenses=scoped_lenses,
