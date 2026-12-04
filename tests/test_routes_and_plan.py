@@ -131,6 +131,69 @@ def test_routes_detect_native_and_gateway_companies(tmp_path: Path) -> None:
         routes.route(AIToolID.CURSOR, "unknown-model", project=tmp_path, env={}, home=tmp_path)
 
 
+def test_plan_keeps_cursor_and_grok_seats_on_distinct_routes(
+    repo_with_branch: Path, tmp_path: Path
+) -> None:
+    root = repo_with_branch
+    target = branch_target.resolve(root, "feature")
+    config = resolve_run_config(
+        repo_root=root,
+        trusted_source=target.trusted_source,
+        recipe_ref="standard",
+        overrides={
+            "tool": "cursor",
+            "model": "composer-2.5",
+            "synthesizer_tool": "grok",
+            "synthesizer_model": "grok-4.7",
+            "synthesizer_effort": "high",
+            "providers": ["cursor", "xai"],
+        },
+    )
+    plan, _ = plan_mod.build_plan(
+        repo_root=root,
+        target=target,
+        config=config,
+        preflight=fake_preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert not plan.refusals
+    assert set(plan.companies) == {"cursor", "xai"}
+    assert plan.seat("reviewer").companies == ["cursor"]
+    synthesizer = plan.seat("synthesizer")
+    assert (synthesizer.tool, synthesizer.model, synthesizer.effort) == ("grok", "grok-4.7", "high")
+    assert synthesizer.companies == ["xai"]
+    assert (
+        routes.route(AIToolID.GROK, "composer-2.5", project=None, env={}, home=tmp_path).family
+        == "xai"
+    )
+    with pytest.raises(routes.RouteError, match=r"outside x\.ai"):
+        routes.route(
+            AIToolID.GROK,
+            "grok-4.7",
+            project=None,
+            env={"GROK_MODELS_BASE_URL": "https://proxy.example.org"},
+            home=tmp_path,
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool", "hook_file"),
+    [(AIToolID.CURSOR, ".cursor/hooks.json"), (AIToolID.GROK, ".grok/hooks/project.json")],
+)
+def test_review_requires_hook_block_for_projects_with_hooks(
+    tool: AIToolID, hook_file: str, tmp_path: Path
+) -> None:
+    hooks = tmp_path / hook_file
+    hooks.parent.mkdir(parents=True)
+    assert (
+        plan_mod.review_restrictions(tool, baseline=False, project=tmp_path) == plan_mod.READ_ONLY
+    )
+    hooks.write_text('{"hooks":{"preToolUse":[{"command":"true"}]}}', encoding="utf-8")
+    required = plan_mod.review_restrictions(tool, baseline=False, project=tmp_path)
+    assert required == plan_mod.READ_ONLY | {RestrictionChannel.HOOKS}
+
+
 @pytest.mark.parametrize("model", ["composer-2.5", "composer-2.5-fast"])
 def test_cursor_composer_plan_uses_cursor_and_model_default_effort(
     repo_with_branch: Path, tmp_path: Path, model: str

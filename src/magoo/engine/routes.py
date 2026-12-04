@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from crossby import api
 from crossby.api import AIToolID
 
 from magoo.engine.catalog import CURSOR_COMPOSER_MODELS
@@ -222,6 +223,19 @@ def route(
         return _claude(model, environment, user_home, project)
     if tool is AIToolID.CODEX:
         return _codex(model, environment, user_home)
+    if tool is AIToolID.GROK:
+        # A seat with its own workspace has no project configuration at planning time.
+        try:
+            resolved = api.route(
+                tool,
+                model,
+                project=project if project is not None else Path(os.devnull).absolute(),
+                env=environment,
+                home=user_home,
+            )
+        except api.RouteError as exc:
+            raise RouteError(str(exc)) from exc
+        return Route(resolved.family, resolved.companies, resolved.source)
     if tool in {AIToolID.ANTIGRAVITY_CLI, AIToolID.ANTIGRAVITY}:
         return _antigravity(model)
     if tool in _GATEWAY_COMPANY:

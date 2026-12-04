@@ -1,6 +1,6 @@
 # Magoo PR
 
-**Review local changes and pull requests with headless Claude Code, Codex, Cursor, and Antigravity CLI.**
+**Review local changes and pull requests with headless Claude Code, Codex, Cursor, Grok Build, and Antigravity CLI.**
 
 Magoo runs your installed coding-agent CLIs through Crossby. In a single review,
 you can use Codex for correctness, Claude Code for security, and a separate
@@ -125,13 +125,15 @@ GitHub.
 Use `$magoo` in Codex, `/magoo` in Claude Code or Antigravity CLI, or name the
 skill in your prompt. `magoo-recipe` helps you customize reviewer roles, models,
 and provider limits. To install for one host, add `--tool codex` (or
-`claude`, `antigravity`, `cursor`, or `copilot`). Add `--global` to install
+`claude`, `antigravity`, `cursor`, `grok`, or `copilot`). Add `--global` to install
 into your account’s skill directories or `--force` to replace installed skill
 files after an upgrade.
 
 ## How Magoo reviews
 
-Crossby also supports GitHub Copilot CLI and OpenCode as Magoo review backends.
+Select `grok` for Grok Build and `cursor` for legacy Cursor. `magoo tools`
+lists each tool with its own models and effort options. Crossby also supports
+GitHub Copilot CLI and OpenCode as Magoo review backends.
 [Crossby](https://github.com/ivanviragine/crossby)
 
 Every review starts with a blind, diff-only baseline and a lens-focused pass.

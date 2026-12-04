@@ -321,10 +321,17 @@ def review_restrictions(
     *,
     baseline: bool,
     require_baseline_isolation: bool = False,
+    project: Path | None = None,
 ) -> frozenset[RestrictionChannel]:
+    from crossby.ai_tools.hook_inspection import project_hook_sources
+
+    required = READ_ONLY
     if baseline and (require_baseline_isolation or tool is AIToolID.CLAUDE):
-        return READ_ONLY | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
-    return READ_ONLY
+        required = required | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
+    # Keep the refusal for existing project hooks. Crossby 0.80 warns by default.
+    if project is not None and not project_hook_sources(tool, project).clear:
+        required = required | {RestrictionChannel.HOOKS}
+    return required
 
 
 def _preflight_seat(

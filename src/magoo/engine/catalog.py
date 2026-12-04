@@ -15,6 +15,7 @@ _DEFAULT_PREFERENCE: tuple[str, ...] = (
     "codex",
     "antigravity-cli",
     "cursor",
+    "grok",
     "copilot",
     "opencode",
 )
@@ -22,6 +23,8 @@ _DEFAULT_PREFERENCE: tuple[str, ...] = (
 
 def model_supports_effort(tool: str | None, model: str | None) -> bool:
     """Whether the model can use the tool's ordinary effort setting."""
+    if tool == "grok" and not model:
+        return False
     return not tool or not model or bool(model_efforts(tool, model))
 
 
@@ -40,8 +43,7 @@ def model_efforts(tool: str, model: str) -> tuple[str, ...]:
     efforts = []
     for effort in caps.supported_efforts:
         try:
-            # Crossby 0.63 uses this same static check during preflight. Listing
-            # a catalog does not need to probe the installed binary per model.
+            # Use the same static validation as Crossby preflight.
             adapter._validate_headless_requirements(request.model_copy(update={"effort": effort}))
         except HeadlessRequestError:
             continue
@@ -70,11 +72,17 @@ def tools() -> list[dict[str, Any]]:
             if caps.supports_model_flag:
                 for model in adapter.get_models():
                     choices = list(model_efforts(tool.value, model.id))
+                    family = routes.family_of(model.id)
+                    if tool is AIToolID.GROK:
+                        try:
+                            family = routes.route(tool, model.id, project=None).family
+                        except routes.RouteError:
+                            family = None
                     models.append(
                         {
                             "id": model.id,
                             "tier": model.tier.value if model.tier else None,
-                            "family": routes.family_of(model.id),
+                            "family": family,
                             "takes_effort": bool(choices),
                             "efforts": choices,
                         }
@@ -86,6 +94,7 @@ def tools() -> list[dict[str, Any]]:
                     "installed": shutil.which(caps.binary) is not None,
                     "models": models,
                     "takes_model": bool(caps.supports_model_flag),
+                    "effort_requires_model": tool is AIToolID.GROK,
                     "efforts": efforts,
                 }
             )

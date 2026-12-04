@@ -21,6 +21,7 @@ _KNOWN_COMPANIES: tuple[str, ...] = (
     "microsoft",
     "github",
     "cursor",
+    "xai",
 )
 
 

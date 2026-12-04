@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, TypeAlias
 
 from crossby import api
+from crossby.ai_tools import AbstractAITool
 from crossby.api import AIToolID, EffortLevel
 from crossby.ui import prompts
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -24,8 +25,8 @@ from magoo.recipes.starter_defaults import BackendChoice, StarterDefaults
 from magoo.ui.console import console
 
 _MODEL_LISTS = {
-    "cursor": (("agent", "--list-models"), re.compile(r"^([\w.-]+)\s+-\s+", re.M)),
-    "opencode": (("opencode", "models", "--pure"), re.compile(r"^([\w.-]+/[\w./:-]+)$", re.M)),
+    "cursor": (("--list-models",), re.compile(r"^([\w.-]+)\s+-\s+", re.M)),
+    "opencode": (("models", "--pure"), re.compile(r"^([\w.-]+/[\w./:-]+)$", re.M)),
 }
 _EFFORT_LEVELS = tuple(EffortLevel)
 
@@ -46,12 +47,14 @@ def _available_tools(scratch: Path) -> list[dict[str, Any]]:
     available = []
     for tool in catalog.installed_tools():
         ids = [model["id"] for model in tool["models"]]
-        discovered = False
+        # Crossby already supplies Grok Build's account model list.
+        discovered = tool["id"] == "grok" and bool(ids)
         if tool["id"] in _MODEL_LISTS:
-            command, pattern = _MODEL_LISTS[tool["id"]]
+            args, pattern = _MODEL_LISTS[tool["id"]]
+            binary = AbstractAITool.get(tool["id"]).capabilities().binary
             try:
                 result = subprocess.run(
-                    command,
+                    (binary, *args),
                     cwd=scratch,
                     env={**os.environ, "NO_COLOR": "1"},
                     stdin=subprocess.DEVNULL,
@@ -181,7 +184,11 @@ class _Setup:
         for model in dict.fromkeys(candidates):
             allowed_efforts: list[EffortLevel | None] = []
             desired = original.effort or self.user.get("effort")
-            if desired in info["efforts"] and catalog.model_supports_effort(tool, model):
+            if (
+                isinstance(desired, str)
+                and desired in info["efforts"]
+                and catalog.model_supports_effort(tool, model)
+            ):
                 allowed_efforts.append(EffortLevel(desired))
             allowed_efforts.append(None)
             for effort in allowed_efforts:

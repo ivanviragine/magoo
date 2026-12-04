@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,7 +40,7 @@ def cursor_only(monkeypatch: pytest.MonkeyPatch) -> list[api.AskRequest]:
     def models(
         command: tuple[str, ...], *, cwd: Path, **_kwargs: object
     ) -> subprocess.CompletedProcess[str]:
-        assert command == ("agent", "--list-models")
+        assert command == ("/legacy/cursor-agent", "--list-models")
         assert cwd.is_dir() and not any(cwd.iterdir())
         return subprocess.CompletedProcess(
             command,
@@ -47,6 +48,15 @@ def cursor_only(monkeypatch: pytest.MonkeyPatch) -> list[api.AskRequest]:
             stdout="Available models\n\ncomposer-2.5 - Composer 2.5\ncomposer-2.5-fast - Fast\n",
         )
 
+    monkeypatch.setattr(
+        setup_defaults,
+        "AbstractAITool",
+        SimpleNamespace(
+            get=lambda _tool: SimpleNamespace(
+                capabilities=lambda: SimpleNamespace(binary="/legacy/cursor-agent")
+            )
+        ),
+    )
     # Avoid patching the subprocess module shared by the Git fixtures.
     monkeypatch.setattr(
         setup_defaults,
@@ -71,6 +81,56 @@ def cursor_only(monkeypatch: pytest.MonkeyPatch) -> list[api.AskRequest]:
 
     monkeypatch.setattr(api, "preflight", preflight)
     return requests
+
+
+def test_setup_discovers_both_agent_products_and_their_own_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    cursor = binaries / "cursor-agent"
+    cursor.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  --version) echo '2026.11.05-86047df' ;;\n"
+        "  --list-models) echo 'composer-2.5-fast - Cursor Composer' ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    grok = binaries / "grok"
+    grok.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  --version) echo 'Grok 2.0.9' ;;\n"
+        "  models) printf 'Available models:\\n* grok-4.7 Default\\n"
+        "- composer-2.5 Composer\\n' ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    cursor.chmod(0o755)
+    grok.chmod(0o755)
+    (binaries / "agent").symlink_to(grok)
+    monkeypatch.setenv("PATH", f"{binaries}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / ".grok"))
+
+    entries = {item["id"]: item for item in setup_defaults._available_tools(tmp_path)}
+    assert entries["cursor"]["model_ids"] == ["composer-2.5-fast"]
+    assert entries["grok"]["model_ids"] == ["grok-4.7", "composer-2.5"]
+    assert entries["cursor"]["discovered"] and entries["grok"]["discovered"]
+    assert entries["cursor"]["name"] != entries["grok"]["name"]
+    grok_models = {model["id"]: model for model in entries["grok"]["models"]}
+    assert grok_models["composer-2.5"]["family"] == "xai"
+    assert "high" in grok_models["grok-4.7"]["efforts"]
+    assert not catalog.model_supports_effort("grok", None)
+
+    result = CliRunner().invoke(
+        app, ["setup", "--skills-only", "--tool", "grok", "-C", str(tmp_path)]
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / ".grok" / "skills" / "magoo" / "SKILL.md").is_file()
+    assert not (tmp_path / ".cursor").exists()
 
 
 def test_setup_saves_all_built_in_recipes_from_detected_models(

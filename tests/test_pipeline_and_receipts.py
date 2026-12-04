@@ -675,8 +675,9 @@ def test_unexpected_run_failure_records_receipts_and_terminal_state(
     assert not run.worktree.exists()
 
 
-def test_repair_retry_catches_missing_challenge_id(
-    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+@pytest.mark.parametrize("invalid_output", [False, True])
+def test_repair_retry_catches_invalid_challenge_output(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, invalid_output: bool
 ) -> None:
     target = branch_target.resolve(repo_with_branch, "feature")
     config = resolve_run_config(
@@ -711,7 +712,15 @@ def test_repair_retry_catches_missing_challenge_id(
         if "Phase 5 (Adversarial Challenge)" in p:
             challenge_attempts += 1
             if challenge_attempts == 1:
-                # Omit F1 to trigger repair retry!
+                if invalid_output:
+                    return AskResult(
+                        status=AskStatus.INVALID_OUTPUT,
+                        output=TextOutput(text="{"),
+                        error="Malformed native output.",
+                        duration_seconds=0.1,
+                        provenance=CliProvenance(tool=request.backend.tool),
+                        delivery="prompt",
+                    )
                 return _ok_result(request, {"verdicts": []})
             assert "CORRECTION REQUIRED" in p
             return _ok_result(request, _challenge_payload(["F1"]))
