@@ -323,10 +323,17 @@ def review_restrictions(
     *,
     baseline: bool,
     require_baseline_isolation: bool = False,
+    project: Path | None = None,
 ) -> frozenset[RestrictionChannel]:
+    from crossby.ai_tools.hook_inspection import project_hook_sources
+
+    required = READ_ONLY
     if baseline and (require_baseline_isolation or tool is AIToolID.CLAUDE):
-        return READ_ONLY | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
-    return READ_ONLY
+        required = required | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
+    # Keep the refusal for existing project hooks. Crossby 0.80 warns by default.
+    if project is not None and not project_hook_sources(tool, project).clear:
+        required = required | {RestrictionChannel.HOOKS}
+    return required
 
 
 def _preflight_seat(
@@ -392,15 +399,14 @@ def _preflight_seat(
     try:
         if not seat.model:
             raise ValueError("Choose an explicit model for this review seat.")
-        if tool_id is AIToolID.CURSOR and effort_enum is not None:
-            available = catalog.cursor_efforts(seat.model)
+        if effort_enum is not None:
+            available = catalog.model_efforts(tool_id.value, seat.model)
             if effort_enum.value not in available:
                 guidance = "Omit the effort override to use native effort."
                 if available:
                     guidance += f" Available levels: {', '.join(available)}."
                 raise ValueError(
-                    f"Cursor cannot preserve effort={seat.effort!r} for "
-                    f"model {seat.model!r}. {guidance}"
+                    f"Model {seat.model!r} cannot preserve effort={seat.effort!r}. {guidance}"
                 )
         with contextlib.ExitStack() as stack:
             workspace: api.Workspace
@@ -423,6 +429,7 @@ def _preflight_seat(
                     tool_id,
                     baseline=stage == "baseline",
                     require_baseline_isolation=require_baseline_isolation,
+                    project=workspace.path,
                 ),
                 readable_dirs=readable_dirs,
                 allow_search_commands=seat.search_commands,

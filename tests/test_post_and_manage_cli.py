@@ -38,6 +38,7 @@ from magoo.method.artifacts import render_comments_draft_md
 from magoo.method.lenses import LENSES
 from magoo.recipes.loader import resolve_run_config
 from magoo.report import walk as walk_mod
+from magoo.review_events import EventType
 from magoo.targets import branch as branch_target
 from magoo.targets.base import PullRequestIdentity
 from magoo.ui.workspace import Workspace
@@ -263,7 +264,7 @@ def test_run_listings_detect_a_worker_exit(
 ) -> None:
     run = store.create_run(repo)
     store.write_json(run.plan, {})
-    store.EventLog(run.events, str(run.id)).emit(store.EventType.CONVERSATION_STARTED)
+    store.EventLog(run.events, str(run.id)).emit(EventType.CONVERSATION_STARTED)
     saved_journal = run.events.read_bytes()
     ready = tmp_path / "worker-ready"
     worker_code = """

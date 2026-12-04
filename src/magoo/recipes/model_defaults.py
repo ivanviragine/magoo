@@ -18,23 +18,28 @@ _PROFILE_MODELS = {
 
 def default_model(recipe: str, tool: str) -> str | None:
     """Return a concrete catalog ID; custom recipes use the standard defaults."""
+    from crossby.ai_tools import AbstractAITool
     from crossby.data import get_models_for_tool
 
+    if tool == "grok":
+        models = [entry.id for entry in AbstractAITool.get(tool).get_models()]
+        return "grok-4.7" if "grok-4.7" in models else next(iter(models), None)
     model = _PROFILE_MODELS.get(recipe, {}).get(tool) or _DEFAULT_MODELS.get(tool)
     return model if model and model in get_models_for_tool(tool) else None
 
 
 def default_model_effort(tool: str, model: str, effort: str | None) -> str | None:
-    """Retain an inherited effort if the default model and tool can use it."""
+    """Retain an inherited effort if the selected model and tool can use it."""
     if not effort:
         return None
 
-    from crossby.ai_tools import AbstractAITool
     from crossby.api import AIToolID
 
-    from magoo.engine.catalog import cursor_efforts
+    from magoo.engine.catalog import model_efforts
 
-    if tool == "cursor":
-        return effort if effort in cursor_efforts(model) else None
-    caps = AbstractAITool.get(AIToolID(tool)).capabilities()
-    return effort if caps.supports_effort and effort in caps.supported_efforts else None
+    try:
+        tool_id = AIToolID(tool)
+    except ValueError:
+        # Preflight reports unknown tools with the seat ID.
+        return effort
+    return effort if effort in model_efforts(tool_id.value, model) else None

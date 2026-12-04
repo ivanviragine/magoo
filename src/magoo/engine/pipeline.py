@@ -77,9 +77,9 @@ from magoo.recipes.models import PRIORITY_ORDER, Priority, ReportingPolicy, Reso
 from magoo.recipes.related import RelatedRepository
 from magoo.report.diff import DiffIndex
 from magoo.report.walk import parse_anchor
+from magoo.review_events import EventType
 from magoo.sandbox import related as related_snapshots
 from magoo.sandbox.worktree import Sandbox, create_detached_worktree, write_untracked_snapshot
-from magoo.store import EventType
 from magoo.targets.base import ReviewTarget, UntrackedSnapshot
 from magoo.targets.ci import CISnapshot, verify_ci_evidence
 

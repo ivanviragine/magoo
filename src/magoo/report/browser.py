@@ -29,7 +29,7 @@ from magoo.method.schemas import FinalChallengeVerdict
 from magoo.report import post, walk
 from magoo.report.diff import DiffIndex
 from magoo.report.markdown import render_markdown
-from magoo.store import EventType
+from magoo.review_events import EventType
 from magoo.targets.base import PullRequestIdentity
 
 StageReceipt = BaselineReceipt | ReviewerReceipt | ChallengerReceipt | ReconcilerReceipt

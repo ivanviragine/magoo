@@ -49,7 +49,9 @@ recipe** to pick one tool, model, and effort for its seats, or edit them individ
    ```
    - Only pick tools with `"installed": true` (unless the user is authoring a recipe for CI or teammates).
    - Use exact model IDs from `magoo tools --json` (and note `supports_response_schema` and `efforts`).
-   - For `cursor`, `copilot`, and `opencode`, always set an explicit `model`.
+   - For `cursor`, `grok`, `copilot`, and `opencode`, set an explicit `model`.
+     Pick Grok Build models from `magoo tools` and include `xai` in the
+     provider allowlist for those seats.
 
 2. **Clarify the user's goal (keep it concise).**
    Ask only what isn't already stated:

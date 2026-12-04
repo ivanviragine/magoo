@@ -31,7 +31,7 @@ from magoo.findings.evidence import load_outcome
 from magoo.method.lenses import LENSES
 from magoo.recipes import loader, starter_defaults
 from magoo.report import walk
-from magoo.store import EventType
+from magoo.review_events import EventType
 from magoo.targets import branch
 from magoo.targets.base import PullRequestIdentity
 from magoo.ui import workspace

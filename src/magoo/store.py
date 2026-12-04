@@ -18,13 +18,12 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
-from enum import StrEnum
 from functools import wraps
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from magoo.review_events import ConversationEvent, EventType
 
 if sys.platform == "win32":
     import msvcrt
@@ -281,30 +280,8 @@ def lock_review(
     return locked
 
 
-class EventType(StrEnum):
-    CONVERSATION_STARTED = "conversation.started"
-    CONVERSATION_CONTINUED = "conversation.continued"
-    TURN_STARTED = "turn.started"
-    TURN_FINISHED = "turn.finished"
-    MESSAGE_COMMITTED = "message.committed"
-    CONVERSATION_FINISHED = "conversation.finished"
-
-
-class ConversationEvent(BaseModel):
-    """Preserve the schema of Magoo's existing run journals."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    schema_version: int = 1
-    run_id: str
-    seq: int = Field(ge=1)
-    ts: datetime
-    type: EventType
-    data: dict[str, Any] = Field(default_factory=dict)
-
-
 class EventLog:
-    """Thread-safe append-only Crossby ``events.jsonl`` writer."""
+    """Thread-safe append-only review ``events.jsonl`` writer."""
 
     def __init__(self, path: Path, run_id: str) -> None:
         self.path = path
