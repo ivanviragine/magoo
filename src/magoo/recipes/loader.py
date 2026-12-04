@@ -15,7 +15,6 @@ import structlog
 import yaml
 from pydantic import ValidationError
 
-from magoo.engine.catalog import model_supports_effort
 from magoo.git import repo as git
 from magoo.git.trusted import TrustedTree, TrustedTreeError, normalize_tree_path
 from magoo.method.lenses import normalize_lens
@@ -743,7 +742,9 @@ def _apply_seat_overrides(
         effort: str | None,
         *,
         explicit_effort: bool,
+        effort_source: Seat | None = None,
     ) -> dict[str, Any]:
+        defaulted_model = not model
         if not model:
             model = model_defaults.default_model(profile, tool)
             if model is None:
@@ -752,8 +753,16 @@ def _apply_seat_overrides(
                     f"recipe {profile!r}. Choose an explicit model for this seat or another tool."
                 )
             source = "Magoo profile default"
-            if not explicit_effort:
-                effort = model_defaults.default_model_effort(tool, model, effort)
+        # Effort paired with this backend in the recipe is intentional. Generic
+        # recipe and user defaults can be omitted when a Cursor model cannot use them.
+        paired_effort = (
+            effort_source is not None
+            and effort_source.effort is not None
+            and effort_source.model == model
+            and effort_source.tool in {None, tool}
+        )
+        if not explicit_effort and (defaulted_model or (tool == "cursor" and not paired_effort)):
+            effort = model_defaults.default_model_effort(tool, model, effort)
         model_sources[seat_id] = source
         return {"tool": tool, "model": model, "effort": effort}
 
@@ -797,14 +806,14 @@ def _apply_seat_overrides(
                 model = user_model
                 source = "user configuration"
         assigned_effort = seat_effort or global_effort
-        effort = assigned_effort
-        if not effort:
-            if model_supports_effort(tool, model):
-                effort = seat.effort or user_effort
-            elif seat.model == model and seat.tool in {None, tool}:
-                effort = seat.effort
         return _pin_backend(
-            seat_id, tool, model, source, effort, explicit_effort=bool(assigned_effort)
+            seat_id,
+            tool,
+            model,
+            source,
+            assigned_effort or seat.effort or user_effort,
+            explicit_effort=bool(assigned_effort),
+            effort_source=seat,
         )
 
     if explicit.get("no_baseline"):
@@ -831,12 +840,8 @@ def _apply_seat_overrides(
             updates: dict[str, Any] = {"id": unique_id}
             if parsed.effort is not None or global_effort:
                 seats_with_effort.add(unique_id)
-            if parsed.effort is None:
-                inherited = (
-                    user_effort if model_supports_effort(parsed.tool, parsed.model) else None
-                )
-                if global_effort or inherited:
-                    updates["effort"] = global_effort or inherited
+            if parsed.effort is None and (global_effort or user_effort):
+                updates["effort"] = global_effort or user_effort
             parsed_seats.append(parsed.model_copy(update=updates))
 
         for reviewer in parsed_seats:
@@ -969,12 +974,9 @@ def _apply_seat_overrides(
     final_effort = (
         global_effort or final_spec.effort if "effort" in final_fields else new_challenger.effort
     )
-    if not global_effort and not model_supports_effort(final_tool, final_model):
-        effort_source = (
-            recipe.effective_final_challenge() if "effort" in final_fields else new_challenger
-        )
-        if effort_source.model != final_model or effort_source.tool not in {None, final_tool}:
-            final_effort = None
+    final_effort_source = (
+        recipe.effective_final_challenge() if "effort" in final_fields else new_challenger
+    )
     base_final = recipe.model_copy(
         update={"challenger": new_challenger}
     ).effective_final_challenge()
@@ -989,8 +991,13 @@ def _apply_seat_overrides(
             explicit_effort=bool(
                 final_override_effort
                 or global_effort
-                or ("effort" not in final_fields and explicit.get("challenge_effort"))
+                or (
+                    final_tool != "cursor"
+                    and "effort" not in final_fields
+                    and explicit.get("challenge_effort")
+                )
             ),
+            effort_source=final_effort_source,
         )
     )
 

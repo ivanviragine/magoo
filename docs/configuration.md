@@ -63,10 +63,12 @@ update the baseline and correctness reviewer to `gpt-6.2-sol` or
 
 Use `--tool cursor --model composer-2.5` for Cursor Composer 2.5 or
 `--tool cursor --model composer-2.5-fast` for its fast variant. Both use
-Cursor as their provider and run with model-default effort when selected
-over a recipe's model. The plan shows when model-default effort applies. Omit
-`--effort` and any per-seat effort for Composer. In the browser, selecting a
-Cursor model from the catalog shows the effort levels that model supports.
+Cursor as their provider and use model-default effort. When a Cursor model
+cannot use an inherited effort from the recipe or user defaults, Magoo uses
+model-default effort and shows it in the plan. For an unsupported effort set
+explicitly for that model, `magoo check` explains how to use native effort and
+lists the available levels when the model offers them. The browser catalog
+also shows the supported levels for each Cursor model.
 
 ### Review timeouts
 

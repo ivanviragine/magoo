@@ -176,6 +176,41 @@ def test_cursor_composer_plan_uses_cursor_and_model_default_effort(
     assert any("would send code to Cursor" in reason for reason in refused.refusals)
 
 
+@pytest.mark.parametrize(
+    ("model", "expected_effort"),
+    [("auto", None), ("gemini-3.1-pro", None), ("gpt-5.3-codex", "medium")],
+)
+def test_cursor_quick_plan_resolves_inherited_effort(
+    repo_with_branch: Path, tmp_path: Path, model: str, expected_effort: str | None
+) -> None:
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="quick",
+        overrides={"tool": "cursor", "model": model},
+    )
+
+    def preflight(request: api.AskRequest) -> PreflightReport:
+        assert request.backend.effort == expected_effort
+        return fake_preflight(request)
+
+    plan, _ = plan_mod.build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=preflight,
+        env={},
+        home=tmp_path,
+    )
+    assert all(seat.effort == expected_effort for seat in plan.seats)
+    if model == "auto":
+        assert len(plan.refusals) == len(plan.seats)
+        assert all("route cannot be determined" in reason for reason in plan.refusals)
+    else:
+        assert not plan.refusals
+
+
 @pytest.mark.parametrize("model", ["composer-2.5", "composer-2.5-fast"])
 def test_cursor_composer_rejects_explicit_non_native_effort(
     repo_with_branch: Path, tmp_path: Path, model: str
