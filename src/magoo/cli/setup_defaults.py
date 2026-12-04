@@ -181,7 +181,11 @@ class _Setup:
         for model in dict.fromkeys(candidates):
             allowed_efforts: list[EffortLevel | None] = []
             desired = original.effort or self.user.get("effort")
-            if desired in info["efforts"] and catalog.model_supports_effort(tool, model):
+            if (
+                isinstance(desired, str)
+                and desired in info["efforts"]
+                and catalog.model_supports_effort(tool, model)
+            ):
                 allowed_efforts.append(EffortLevel(desired))
             allowed_efforts.append(None)
             for effort in allowed_efforts:

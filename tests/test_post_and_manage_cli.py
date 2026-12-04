@@ -263,7 +263,7 @@ def test_run_listings_detect_a_worker_exit(
 ) -> None:
     run = store.create_run(repo)
     store.write_json(run.plan, {})
-    store.EventLog(run.events, str(run.id)).emit(api.EventType.CONVERSATION_STARTED)
+    store.EventLog(run.events, str(run.id)).emit(store.EventType.CONVERSATION_STARTED)
     saved_journal = run.events.read_bytes()
     ready = tmp_path / "worker-ready"
     worker_code = """

@@ -248,8 +248,8 @@ toml = [
 
 [[package]]
 name = "crossby"
-version = "0.63.2"
-source = { registry = "https://pypi.org/simple" }
+version = "0.78.0"
+source = { git = "https://github.com/ivanviragine/crossby.git?rev=7f1a152059abbc0ae45b2523c5d36081dbd04824#7f1a152059abbc0ae45b2523c5d36081dbd04824" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pexpect", marker = "sys_platform != 'win32'" },
@@ -262,10 +262,6 @@ dependencies = [
     { name = "structlog" },
     { name = "tomli-w" },
     { name = "typer" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/28/e7/5450725795d4db1368c7a701908e6c460edc43dfe80e6351a73e552bc683/crossby-0.63.2.tar.gz", hash = "sha256:cc8963ee981f45f66587a3a80dc05454cb57356788fcf648e0bee945a9ca925a", size = 1593908, upload-time = "2026-11-23T00:54:46.801Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/99/33/82bcc075f582f2807779f49a38eb40f03e31e184aa0598db9b28f41ed7ef/crossby-0.63.2-py3-none-any.whl", hash = "sha256:03e73f739caa47be8a86faac4640e2b123320ec367dbda426ee21d2490b9fe17", size = 902452, upload-time = "2026-11-23T00:54:45.044Z" },
 ]
 
 [[package]]
@@ -473,7 +469,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "crossby", specifier = ">=0.63.2,<0.64.0" },
+    { name = "crossby", git = "https://github.com/ivanviragine/crossby.git?rev=7f1a152059abbc0ae45b2523c5d36081dbd04824" },
     { name = "markdown-it-py", specifier = ">=4.2,<5" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.14" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3.7" },

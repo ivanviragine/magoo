@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from crossby import api
-from crossby.api import AskRequest, AskResult, EventType
+from crossby.api import AskRequest, AskResult
 from tests.test_pipeline_and_receipts import (
     _baseline_payload,
     _challenge_payload,
@@ -31,6 +31,7 @@ from magoo.findings.evidence import load_outcome
 from magoo.method.lenses import LENSES
 from magoo.recipes import loader, starter_defaults
 from magoo.report import walk
+from magoo.store import EventType
 from magoo.targets import branch
 from magoo.targets.base import PullRequestIdentity
 from magoo.ui import workspace

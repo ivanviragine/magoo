@@ -694,12 +694,11 @@ def _approved_overlap_seat(plan: Plan) -> PlanSeat | None:
 
 def _parse_overlap_output(result: AskResult) -> ThreadOverlapOutput:
     if result.status != AskStatus.SUCCEEDED:
-        raise RuntimeError(result.error_message or f"status={result.status.value}")
-    if result.output.kind == "json" and isinstance(result.output.value, dict):
+        raise RuntimeError(result.error or f"status={result.status.value}")
+    if isinstance(result.output, api.JsonOutput) and isinstance(result.output.value, dict):
         return ThreadOverlapOutput.model_validate(result.output.value)
-    text = str(result.output.value)
     try:
-        obj = extract_json_object(text)
+        obj = extract_json_object(result.text or "")
     except JsonParseError as exc:
         raise RuntimeError(str(exc)) from exc
     return ThreadOverlapOutput.model_validate(obj)

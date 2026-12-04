@@ -18,12 +18,13 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from enum import StrEnum
 from functools import wraps
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
-from crossby.api import ConversationEvent, EventType
+from pydantic import BaseModel, ConfigDict, Field
 
 if sys.platform == "win32":
     import msvcrt
@@ -158,7 +159,6 @@ class RunFolder:
         self.report_md = self.path / "report.md"
         self.report_html = self.path / "report.html"
         self.worktree = self.path / "worktree"
-        self.participants = self.path / "participants"
 
     def exists(self) -> bool:
         return self.plan.is_file()
@@ -279,6 +279,28 @@ def lock_review(
             return fn(run, *args, **kwargs)
 
     return locked
+
+
+class EventType(StrEnum):
+    CONVERSATION_STARTED = "conversation.started"
+    CONVERSATION_CONTINUED = "conversation.continued"
+    TURN_STARTED = "turn.started"
+    TURN_FINISHED = "turn.finished"
+    MESSAGE_COMMITTED = "message.committed"
+    CONVERSATION_FINISHED = "conversation.finished"
+
+
+class ConversationEvent(BaseModel):
+    """Preserve the schema of Magoo's existing run journals."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: int = 1
+    run_id: str
+    seq: int = Field(ge=1)
+    ts: datetime
+    type: EventType
+    data: dict[str, Any] = Field(default_factory=dict)
 
 
 class EventLog:
