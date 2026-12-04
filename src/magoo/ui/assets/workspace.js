@@ -141,7 +141,8 @@ function effortControls(preferred = $("effort").value) {
   const tool = config.tools.find(item => item.id === $("tool").value);
   const modelId = $("model").value.trim();
   const model = tool?.models?.find(item => item.id === modelId);
-  const efforts = model?.efforts ?? tool?.efforts ?? [];
+  const efforts = (tool?.effort_requires_model && !modelId)
+    ? [] : (model?.efforts ?? tool?.efforts ?? []);
   $("effort").replaceChildren(new Option("Recipe default", ""),
     ...efforts.map(effort => new Option(effort, effort)));
   $("effort").value = efforts.includes(preferred) ? preferred : "";

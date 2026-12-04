@@ -23,7 +23,6 @@ from crossby.api import (
     AIToolID,
     AskRequest,
     AskResult,
-    AskStatus,
     CliBackend,
     EffortLevel,
     RestrictionChannel,
@@ -693,11 +692,13 @@ def _approved_overlap_seat(plan: Plan) -> PlanSeat | None:
 
 
 def _parse_overlap_output(result: AskResult) -> ThreadOverlapOutput:
-    if result.status != AskStatus.SUCCEEDED:
-        raise RuntimeError(result.error_message or f"status={result.status.value}")
-    if result.output.kind == "json" and isinstance(result.output.value, dict):
+    if not result.succeeded:
+        raise RuntimeError(result.error or f"status={result.status.value}")
+    if isinstance(result.output, api.JsonOutput):
         return ThreadOverlapOutput.model_validate(result.output.value)
-    text = str(result.output.value)
+    text = result.text
+    if text is None:
+        raise RuntimeError("The thread overlap check returned no output.")
     try:
         obj = extract_json_object(text)
     except JsonParseError as exc:

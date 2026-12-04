@@ -22,6 +22,7 @@ _PROJECT_SKILL_ROOTS: dict[str, Path] = {
     "codex": Path(".agents/skills"),
     "antigravity": Path(".agents/skills"),
     "cursor": Path(".cursor/skills"),
+    "grok": Path(".grok/skills"),
     "copilot": Path(".github/skills"),
 }
 
@@ -30,6 +31,7 @@ _GLOBAL_SKILL_ROOTS: dict[str, Path] = {
     "codex": Path(".agents/skills"),
     "antigravity": Path(".gemini/antigravity-cli/skills"),
     "cursor": Path(".cursor/skills"),
+    "grok": Path(".grok/skills"),
     "copilot": Path(".copilot/skills"),
 }
 
@@ -613,7 +615,7 @@ def cmd_setup(
             "-t",
             help=(
                 "Install Magoo's coding-agent skills for: "
-                "claude, codex, antigravity, cursor, copilot, or all."
+                "claude, codex, antigravity, cursor, grok, copilot, or all."
             ),
         ),
     ] = "all",

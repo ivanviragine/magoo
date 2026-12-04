@@ -19,7 +19,6 @@ from crossby.api import (
     AskStatus,
     CliBackend,
     EffortLevel,
-    EventType,
     MCPServerConfig,
     RestrictionChannel,
 )
@@ -27,14 +26,21 @@ from pydantic import BaseModel, ValidationError
 
 from magoo import store
 from magoo.engine import routes
-from magoo.engine.plan import ATTEMPTS_PER_TURN, READ_ONLY, PlanError, PlanInputs, PlanSeat
+from magoo.engine.plan import (
+    ATTEMPTS_PER_TURN,
+    PlanError,
+    PlanInputs,
+    PlanSeat,
+    review_restrictions,
+)
 from magoo.method.prompts import repair_prompt
 from magoo.method.schemas import JsonParseError, extract_json_object, strict_json_schema
+from magoo.review_events import EventType
 
 T = TypeVar("T", bound=BaseModel)
 AskFn = Callable[..., AskResult]
 
-# Tools confirmed by Crossby 0.63 to support native JSON response schemas.
+# Tools with verified native JSON response schemas.
 _DEFAULT_SCHEMA_TOOLS = frozenset(
     {
         AIToolID.CLAUDE.value,
@@ -221,15 +227,6 @@ class TurnRunner:
         tool_id = AIToolID(seat.tool)
         effort = EffortLevel(seat.effort) if seat.effort else None
         schema = strict_json_schema(model_cls) if supports_response_schema(seat.tool) else None
-        require_outside_reads = seat.stage == "baseline" and (
-            require_baseline_isolation or tool_id is AIToolID.CLAUDE
-        )
-        required = (
-            READ_ONLY | {RestrictionChannel.READS_OUTSIDE_WORKSPACE}
-            if require_outside_reads
-            else READ_ONLY
-        )
-
         sent = prompt
         last_error = "no attempt was made"
         last_model = seat.model or ""
@@ -271,7 +268,12 @@ class TurnRunner:
                 workspace=workspace,
                 timeout_seconds=self.turn_timeout,
                 response_schema=schema,
-                require_blocked=required,
+                require_blocked=review_restrictions(
+                    tool_id,
+                    baseline=seat.stage == "baseline",
+                    require_baseline_isolation=require_baseline_isolation,
+                    project=workspace.path,
+                ),
                 readable_dirs=tuple(p.resolve() for p in readable_dirs),
                 allow_search_commands=seat.search_commands,
             )
@@ -361,7 +363,7 @@ class TurnRunner:
                         duration_s=total_duration,
                         tool_steps=last_tool_steps,
                     )
-                if result.failure_reason is api.FailureReason.INVALID_OUTPUT:
+                if result.status is AskStatus.INVALID_OUTPUT:
                     sent = prompt + repair_prompt([reason], previous_output=_extract_text(result))
                 continue
 

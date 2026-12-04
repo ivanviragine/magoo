@@ -9,7 +9,7 @@ for the exact plan for a target.
 
 Run `magoo setup` to install the skills and configure the built-in recipes.
 Setup proposes assignments from your installed AI CLIs. It uses model lists
-from Cursor and OpenCode when available and offers concrete Magoo defaults and
+from Cursor, Grok Build, and OpenCode when available and offers concrete Magoo defaults and
 catalog suggestions. It preflights the local CLI and reasoning
 effort, then shows which providers each recipe would use. In a terminal,
 save the proposal, edit any seat, or use one tool, model, and compatible
@@ -64,6 +64,15 @@ update the baseline and correctness reviewer to `gpt-6.2-sol` or
 Use `--tool cursor --model composer-2.5` for Cursor Composer 2.5 or
 `--tool cursor --model composer-2.5-fast` for its fast variant. Both use
 Cursor as their provider and use model-default effort.
+
+Use `--tool grok --model grok-4.7` for Grok Build with a model available to
+your account. `magoo tools` shows the account's model list. A Grok Build seat
+with no configured model uses Grok 4.7 when available, then the first model
+in that list. With no account list, specify a model ID. An explicit effort
+applies to the resolved model. Include `xai` in a provider allowlist for
+Grok Build. If the unified CLI replaced legacy Cursor on your machine, update
+the affected choices with `magoo setup --review-defaults` or edit the recipe
+to use `tool: grok` and a Grok Build model.
 
 When the backend cannot use an inherited effort from the recipe or user defaults,
 Magoo uses model-default effort and shows it in the plan. For an unsupported

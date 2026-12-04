@@ -15,7 +15,6 @@ from crossby.api import (
     AskResult,
     AskStatus,
     CliProvenance,
-    EventType,
     JsonOutput,
     Restriction,
     RestrictionChannel,
@@ -39,6 +38,7 @@ from magoo.findings.policy import EXIT_CLEAN, EXIT_GATE_FAILED, EXIT_HARNESS_ERR
 from magoo.git.repo import GitError
 from magoo.method.lenses import LENSES
 from magoo.recipes.loader import resolve_run_config
+from magoo.review_events import EventType
 from magoo.targets import branch as branch_target
 from magoo.targets import local as local_target
 
@@ -581,6 +581,59 @@ def test_run_journal_can_resume_after_a_torn_record(
     assert [event.seq for event in store.read_events(run.events)] == [1, 2]
 
 
+def test_legacy_journal_renders_and_resumes(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+) -> None:
+    from magoo.report.browser import render_html
+
+    target = branch_target.resolve(repo_with_branch, "feature")
+    config = resolve_run_config(
+        repo_root=repo_with_branch,
+        trusted_source=target.trusted_source,
+        recipe_ref="quick",
+        overrides={"tool": "claude"},
+    )
+    plan, inputs = build_plan(
+        repo_root=repo_with_branch,
+        target=target,
+        config=config,
+        preflight=_preflight,
+        env={},
+        home=tmp_path,
+    )
+    run = pipeline.prepare_run(
+        repo_root=repo_with_branch, target=target, config=config, plan=plan, inputs=inputs
+    )
+    fixture = Path(__file__).parent / "fixtures" / "magoo-0.12.5-interrupted-events.jsonl"
+    original = fixture.read_bytes()
+    run.events.write_bytes(original)
+
+    events = store.read_events(run.events)
+    assert b"".join(event.model_dump_json().encode() + b"\n" for event in events) == original
+    assert set(store.turns(run)) == {"t1", "t2"}
+    report = render_html(run, plan, None, None, run_state={"status": "interrupted"})
+    assert "<h1>Review interrupted</h1>" in report
+    assert "Last recorded stage · Draft challenge" in report
+
+    def ask(request: AskRequest, **_kwargs: object) -> AskResult:
+        if "Phase 5 (Adversarial Challenge)" in request.prompt:
+            return _ok_result(request, _challenge_payload([]))
+        if "Phases 7-8" in request.prompt:
+            return _ok_result(request, _reconcile_payload(finding_ids=[], baseline_id=None))
+        assert "Final Challenge (Phase 9)" in request.prompt
+        return _ok_result(request, _final_challenge_payload(request.prompt))
+
+    result = pipeline.execute_run(run, ask=ask, resume=True)
+    assert result.trustworthy, result.receipts.reasons
+    assert result.receipts.baseline.turn_id == "t2"
+    assert result.receipts.reviewers[0].turn_id == "t1"
+    assert result.receipts.challenger.turn_id == "t4"
+    assert run.events.read_bytes().startswith(original)
+    resumed = store.read_events(run.events)[len(events) :]
+    assert resumed[0].type is EventType.CONVERSATION_CONTINUED
+    assert [event.seq for event in resumed] == list(range(9, 9 + len(resumed)))
+
+
 def test_unexpected_run_failure_records_receipts_and_terminal_state(
     repo_with_branch: Path, magoo_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -622,8 +675,9 @@ def test_unexpected_run_failure_records_receipts_and_terminal_state(
     assert not run.worktree.exists()
 
 
-def test_repair_retry_catches_missing_challenge_id(
-    repo_with_branch: Path, magoo_home: Path, tmp_path: Path
+@pytest.mark.parametrize("invalid_output", [False, True])
+def test_repair_retry_catches_invalid_challenge_output(
+    repo_with_branch: Path, magoo_home: Path, tmp_path: Path, invalid_output: bool
 ) -> None:
     target = branch_target.resolve(repo_with_branch, "feature")
     config = resolve_run_config(
@@ -658,7 +712,15 @@ def test_repair_retry_catches_missing_challenge_id(
         if "Phase 5 (Adversarial Challenge)" in p:
             challenge_attempts += 1
             if challenge_attempts == 1:
-                # Omit F1 to trigger repair retry!
+                if invalid_output:
+                    return AskResult(
+                        status=AskStatus.INVALID_OUTPUT,
+                        output=TextOutput(text="{"),
+                        error="Malformed native output.",
+                        duration_seconds=0.1,
+                        provenance=CliProvenance(tool=request.backend.tool),
+                        delivery="prompt",
+                    )
                 return _ok_result(request, {"verdicts": []})
             assert "CORRECTION REQUIRED" in p
             return _ok_result(request, _challenge_payload(["F1"]))

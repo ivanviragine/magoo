@@ -18,8 +18,12 @@ _PROFILE_MODELS = {
 
 def default_model(recipe: str, tool: str) -> str | None:
     """Return a concrete catalog ID; custom recipes use the standard defaults."""
+    from crossby.ai_tools import AbstractAITool
     from crossby.data import get_models_for_tool
 
+    if tool == "grok":
+        models = [entry.id for entry in AbstractAITool.get(tool).get_models()]
+        return "grok-4.7" if "grok-4.7" in models else next(iter(models), None)
     model = _PROFILE_MODELS.get(recipe, {}).get(tool) or _DEFAULT_MODELS.get(tool)
     return model if model and model in get_models_for_tool(tool) else None
 
