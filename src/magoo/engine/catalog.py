@@ -22,23 +22,23 @@ _DEFAULT_PREFERENCE: tuple[str, ...] = (
 
 def model_supports_effort(tool: str | None, model: str | None) -> bool:
     """Whether the model can use the tool's ordinary effort setting."""
-    return tool != "cursor" or model not in CURSOR_COMPOSER_MODELS
+    return not tool or not model or bool(model_efforts(tool, model))
 
 
 @lru_cache(maxsize=512)
-def cursor_efforts(model: str | None) -> tuple[str, ...]:
-    """Return the exact effort levels the bundled Cursor adapter can preserve."""
-    if not model:
-        return ()
+def model_efforts(tool: str, model: str) -> tuple[str, ...]:
+    """Return the effort levels accepted by the adapter's static model validation."""
     from crossby.ai_tools import AbstractAITool
     from crossby.ai_tools.headless import HeadlessRequestError
-    from crossby.api import AIToolID
     from crossby.models.ai import HeadlessSessionRequest
 
-    adapter = AbstractAITool.get(AIToolID.CURSOR)
+    adapter = AbstractAITool.get(tool)
+    caps = adapter.capabilities()
+    if not caps.supports_effort:
+        return ()
     request = HeadlessSessionRequest(prompt="preflight", working_dir=Path.cwd(), model=model)
     efforts = []
-    for effort in adapter.capabilities().supported_efforts:
+    for effort in caps.supported_efforts:
         try:
             # Crossby 0.63 uses this same static check during preflight. Listing
             # a catalog does not need to probe the installed binary per model.
@@ -69,7 +69,7 @@ def tools() -> list[dict[str, Any]]:
             models = []
             if caps.supports_model_flag:
                 for model in adapter.get_models():
-                    choices = list(cursor_efforts(model.id)) if tool is AIToolID.CURSOR else efforts
+                    choices = list(model_efforts(tool.value, model.id))
                     models.append(
                         {
                             "id": model.id,

@@ -177,18 +177,25 @@ def test_cursor_composer_plan_uses_cursor_and_model_default_effort(
 
 
 @pytest.mark.parametrize(
-    ("model", "expected_effort"),
-    [("auto", None), ("gemini-3.1-pro", None), ("gpt-5.3-codex", "medium")],
+    ("tool", "model", "expected_effort"),
+    [
+        ("cursor", "auto", None),
+        ("cursor", "gemini-3.1-pro", None),
+        ("cursor", "gpt-5.3-codex", "medium"),
+        ("antigravity-cli", "gemini-4-argon-low", None),
+        ("antigravity-cli", "gemini-4-argon", "medium"),
+        ("copilot", "gpt-6.2-sol", None),
+    ],
 )
-def test_cursor_quick_plan_resolves_inherited_effort(
-    repo_with_branch: Path, tmp_path: Path, model: str, expected_effort: str | None
+def test_quick_plan_resolves_inherited_effort(
+    repo_with_branch: Path, tmp_path: Path, tool: str, model: str, expected_effort: str | None
 ) -> None:
     target = branch_target.resolve(repo_with_branch, "feature")
     config = resolve_run_config(
         repo_root=repo_with_branch,
         trusted_source=target.trusted_source,
         recipe_ref="quick",
-        overrides={"tool": "cursor", "model": model},
+        overrides={"tool": tool, "model": model},
     )
 
     def preflight(request: api.AskRequest) -> PreflightReport:
@@ -211,16 +218,24 @@ def test_cursor_quick_plan_resolves_inherited_effort(
         assert not plan.refusals
 
 
-@pytest.mark.parametrize("model", ["composer-2.5", "composer-2.5-fast"])
-def test_cursor_composer_rejects_explicit_non_native_effort(
-    repo_with_branch: Path, tmp_path: Path, model: str
+@pytest.mark.parametrize(
+    ("tool", "model", "available_levels"),
+    [
+        ("cursor", "composer-2.5", ""),
+        ("cursor", "composer-2.5-fast", ""),
+        ("antigravity-cli", "gemini-4-argon-low", "Available levels: low."),
+        ("copilot", "gpt-6.2-sol", ""),
+    ],
+)
+def test_plan_explains_unsupported_explicit_effort(
+    repo_with_branch: Path, tmp_path: Path, tool: str, model: str, available_levels: str
 ) -> None:
     target = branch_target.resolve(repo_with_branch, "feature")
     config = resolve_run_config(
         repo_root=repo_with_branch,
         trusted_source=target.trusted_source,
         recipe_ref="quick",
-        overrides={"tool": "cursor", "model": model, "effort": "high"},
+        overrides={"tool": tool, "model": model, "effort": "high"},
     )
     plan, _ = plan_mod.build_plan(
         repo_root=repo_with_branch,
@@ -233,6 +248,8 @@ def test_cursor_composer_rejects_explicit_non_native_effort(
     assert all(seat.effort == "high" for seat in plan.seats)
     assert len(plan.refusals) == len(plan.seats)
     assert all(model in reason and "Omit the effort override" in reason for reason in plan.refusals)
+    if available_levels:
+        assert all(available_levels in reason for reason in plan.refusals)
 
 
 def test_cursor_catalog_lists_only_exact_model_efforts() -> None:

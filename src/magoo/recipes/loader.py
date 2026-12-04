@@ -753,15 +753,15 @@ def _apply_seat_overrides(
                     f"recipe {profile!r}. Choose an explicit model for this seat or another tool."
                 )
             source = "Magoo profile default"
-        # Effort paired with this backend in the recipe is intentional. Generic
-        # recipe and user defaults can be omitted when a Cursor model cannot use them.
+        # Effort paired with this backend in the recipe is intentional. Omit
+        # recipe and user defaults when the selected model cannot use them.
         paired_effort = (
             effort_source is not None
             and effort_source.effort is not None
             and effort_source.model == model
             and effort_source.tool in {None, tool}
         )
-        if not explicit_effort and (defaulted_model or (tool == "cursor" and not paired_effort)):
+        if not explicit_effort and (defaulted_model or not paired_effort):
             effort = model_defaults.default_model_effort(tool, model, effort)
         model_sources[seat_id] = source
         return {"tool": tool, "model": model, "effort": effort}
@@ -988,15 +988,7 @@ def _apply_seat_overrides(
             final_model,
             final_source,
             final_override_effort or final_effort,
-            explicit_effort=bool(
-                final_override_effort
-                or global_effort
-                or (
-                    final_tool != "cursor"
-                    and "effort" not in final_fields
-                    and explicit.get("challenge_effort")
-                )
-            ),
+            explicit_effort=bool(final_override_effort or global_effort),
             effort_source=final_effort_source,
         )
     )
