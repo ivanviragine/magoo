@@ -19,7 +19,6 @@ from crossby.api import (
     AskStatus,
     CliBackend,
     EffortLevel,
-    EventType,
     MCPServerConfig,
     RestrictionChannel,
 )
@@ -30,6 +29,7 @@ from magoo.engine import routes
 from magoo.engine.plan import ATTEMPTS_PER_TURN, READ_ONLY, PlanError, PlanInputs, PlanSeat
 from magoo.method.prompts import repair_prompt
 from magoo.method.schemas import JsonParseError, extract_json_object, strict_json_schema
+from magoo.review_events import EventType
 
 T = TypeVar("T", bound=BaseModel)
 AskFn = Callable[..., AskResult]

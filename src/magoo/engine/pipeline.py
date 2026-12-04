@@ -18,7 +18,6 @@ from typing import Any
 
 import structlog
 from crossby import api
-from crossby.api import EventType
 
 from magoo import store
 from magoo.engine import receipts as rc
@@ -78,6 +77,7 @@ from magoo.recipes.models import PRIORITY_ORDER, Priority, ReportingPolicy, Reso
 from magoo.recipes.related import RelatedRepository
 from magoo.report.diff import DiffIndex
 from magoo.report.walk import parse_anchor
+from magoo.review_events import EventType
 from magoo.sandbox import related as related_snapshots
 from magoo.sandbox.worktree import Sandbox, create_detached_worktree, write_untracked_snapshot
 from magoo.targets.base import ReviewTarget, UntrackedSnapshot

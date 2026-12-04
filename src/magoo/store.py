@@ -23,7 +23,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
-from crossby.api import ConversationEvent, EventType
+from magoo.review_events import ConversationEvent, EventType
 
 if sys.platform == "win32":
     import msvcrt
@@ -282,7 +282,7 @@ def lock_review(
 
 
 class EventLog:
-    """Thread-safe append-only Crossby ``events.jsonl`` writer."""
+    """Thread-safe append-only review ``events.jsonl`` writer."""
 
     def __init__(self, path: Path, run_id: str) -> None:
         self.path = path
